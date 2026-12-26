@@ -18,7 +18,22 @@ import (
 	"roscale64/internal/instance"
 	"roscale64/internal/notify"
 	"roscale64/internal/optimizer"
+	"roscale64/internal/telemetry"
 )
+
+// OptimizerSummary exposes non-sensitive optimizer & telemetry settings to Cloud Hub for remote control.
+type OptimizerSummary struct {
+	Preset                 string `json:"preset,omitempty"`
+	AutoTrimEnabled        bool   `json:"autoTrimEnabled"`
+	AutoTrimSec            int    `json:"autoTrimSec"`
+	LeakThresholdMB        int    `json:"leakThresholdMB"`
+	AutoRecycleOnLeak      bool   `json:"autoRecycleOnLeak"`
+	ScheduledRecycleHours  int    `json:"scheduledRecycleHours"`
+	AutoCloseBannedEnabled bool   `json:"autoCloseBannedEnabled"`
+	FpsCap                 int    `json:"fpsCap"`
+	TelemetryProfile       string `json:"telemetryProfile,omitempty"`
+	TelemetryCurrencyKey   string `json:"telemetryCurrencyKey,omitempty"`
+}
 
 // HeartbeatPayload is sent from Worker VPS -> Master Hub every 4s.
 // SECURITY: NEVER contains .ROBLOSECURITY cookies or passcodes (Zero-Cookie Network).
@@ -34,6 +49,7 @@ type HeartbeatPayload struct {
 	ClientCount      int                    `json:"clientCount"`
 	GhostModeActive  bool                   `json:"ghostModeActive"`
 	AutoRejoin       bool                   `json:"autoRejoin"`
+	OptimizerConfig  *OptimizerSummary      `json:"optimizerConfig,omitempty"`
 	AccountCounts    accounts.SummaryCounts `json:"accountCounts"`
 	Accounts         []accounts.AccountView `json:"accounts"`
 	RecentLogs       []optimizer.LogEntry   `json:"recentLogs,omitempty"`
@@ -42,7 +58,7 @@ type HeartbeatPayload struct {
 // RemoteCommand is queued by Master Hub and executed by the target Worker VPS on its next heartbeat.
 type RemoteCommand struct {
 	ID                 string   `json:"id"`
-	Action             string   `json:"action"` // "launch", "close_pid", "close_all", "close_stuck", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off", "arrange_windows", "restart_account", "remote_update", "set_group", "set_note", "remove_dead", "remove_accounts", "import_cookies", "replace_cookie", "sync_vault"
+	Action             string   `json:"action"` // "launch", "close_pid", "close_all", "close_stuck", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off", "arrange_windows", "restart_account", "remote_update", "set_group", "set_note", "remove_dead", "remove_accounts", "import_cookies", "replace_cookie", "set_optimizer", "fetch_roblox_log", "sync_vault"
 	AccountIDs         []string `json:"accountIds,omitempty"`
 	PlaceID            string   `json:"placeId,omitempty"`
 	JobID              string   `json:"jobId,omitempty"`
@@ -53,6 +69,7 @@ type RemoteCommand struct {
 	EncryptedVaultJSON string   `json:"encryptedVaultJson,omitempty"` // Ciphertext-only vault.enc.json for E2E Vault Sync
 	EncryptedCookies   string   `json:"encryptedCookies,omitempty"`   // Ephemeral AES-256-GCM encrypted cookie batch (never persisted on Hub)
 	Verify             bool     `json:"verify,omitempty"`
+	OptimizerJSON      string   `json:"optimizerJson,omitempty"` // JSON patch for remote set_optimizer command
 	CreatedAt          string   `json:"createdAt"`
 	IssuedAt           int64    `json:"issuedAt,omitempty"`
 	Nonce              string   `json:"nonce,omitempty"`
@@ -84,6 +101,7 @@ type NodeStatus struct {
 	ClientCount      int                    `json:"clientCount"`
 	GhostModeActive  bool                   `json:"ghostModeActive"`
 	AutoRejoin       bool                   `json:"autoRejoin"`
+	OptimizerConfig  *OptimizerSummary      `json:"optimizerConfig,omitempty"`
 	AccountCounts    accounts.SummaryCounts `json:"accountCounts"`
 	Accounts         []accounts.AccountView `json:"accounts"`
 	RecentLogs       []optimizer.LogEntry   `json:"recentLogs,omitempty"`
@@ -130,6 +148,7 @@ type Manager struct {
 	engine      *optimizer.Engine
 	vault       *accounts.Vault
 	notifier    *notify.Notifier
+	tele        *telemetry.Manager
 	http        *http.Client
 	httpPin     string
 	replayCache *ReplayCache
@@ -161,6 +180,13 @@ func NewManager(store *config.Store, engine *optimizer.Engine, vault *accounts.V
 		nodes:       make(map[string]*nodeEntry),
 		stopCh:      make(chan struct{}),
 	}
+}
+
+// SetTelemetry attaches the telemetry manager so remote fetch_roblox_log can read sanitized Roblox logs.
+func (m *Manager) SetTelemetry(t *telemetry.Manager) {
+	m.mu.Lock()
+	m.tele = t
+	m.mu.Unlock()
 }
 
 // SetSelfUpdateFunc registers the verified GitHub self-update trigger used by the remote_update command.
@@ -518,6 +544,10 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 	if nodeName == "" {
 		nodeName = "Worker-Node"
 	}
+	prof := strings.TrimSpace(cfg.TelemetryProfile)
+	if prof == "" {
+		prof = "auto"
+	}
 	return HeartbeatPayload{
 		NodeName:         nodeName,
 		Version:          instance.AppVersion,
@@ -530,9 +560,21 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 		ClientCount:      sys.ClientCount,
 		GhostModeActive:  sys.GhostModeActive,
 		AutoRejoin:       cfg.AutoRejoinEnabled,
-		AccountCounts:    counts,
-		Accounts:         accts,
-		RecentLogs:       logs,
+		OptimizerConfig: &OptimizerSummary{
+			Preset:                 cfg.Preset,
+			AutoTrimEnabled:        cfg.AutoTrimEnabled,
+			AutoTrimSec:            cfg.AutoTrimSec,
+			LeakThresholdMB:        cfg.LeakThresholdMB,
+			AutoRecycleOnLeak:      cfg.AutoRecycleOnLeak,
+			ScheduledRecycleHours:  cfg.ScheduledRecycleHours,
+			AutoCloseBannedEnabled: cfg.AutoCloseBannedEnabled,
+			FpsCap:                 cfg.FpsCap,
+			TelemetryProfile:       prof,
+			TelemetryCurrencyKey:   cfg.TelemetryCurrencyKey,
+		},
+		AccountCounts: counts,
+		Accounts:      accts,
+		RecentLogs:    logs,
 	}
 }
 
@@ -833,6 +875,79 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 		if err := m.vault.ReplaceCookie(cmd.AccountIDs[0], plain, cmd.Verify); err != nil {
 			m.engine.Log("error", "Remote Ganti Cookie gagal: %v", err)
 		}
+	case "set_optimizer":
+		if strings.TrimSpace(cmd.OptimizerJSON) == "" {
+			return
+		}
+		var patch struct {
+			Preset                 *string `json:"preset,omitempty"`
+			AutoTrimEnabled        *bool   `json:"autoTrimEnabled,omitempty"`
+			AutoTrimSec            *int    `json:"autoTrimSec,omitempty"`
+			LeakThresholdMB        *int    `json:"leakThresholdMB,omitempty"`
+			AutoRecycleOnLeak      *bool   `json:"autoRecycleOnLeak,omitempty"`
+			ScheduledRecycleHours  *int    `json:"scheduledRecycleHours,omitempty"`
+			AutoCloseBannedEnabled *bool   `json:"autoCloseBannedEnabled,omitempty"`
+			FpsCap                 *int    `json:"fpsCap,omitempty"`
+			TelemetryProfile       *string `json:"telemetryProfile,omitempty"`
+			TelemetryCurrencyKey   *string `json:"telemetryCurrencyKey,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(cmd.OptimizerJSON), &patch); err != nil {
+			m.engine.Log("warn", "Remote Set Optimizer gagal parse JSON: %v", err)
+			return
+		}
+		_ = m.store.Update(func(c *config.Config) {
+			if patch.Preset != nil && strings.TrimSpace(*patch.Preset) != "" && *patch.Preset != "keep" {
+				config.ApplyPreset(c, strings.TrimSpace(*patch.Preset))
+			}
+			if patch.AutoTrimEnabled != nil {
+				c.AutoTrimEnabled = *patch.AutoTrimEnabled
+			}
+			if patch.AutoTrimSec != nil && *patch.AutoTrimSec >= 5 && *patch.AutoTrimSec <= 600 {
+				c.AutoTrimSec = *patch.AutoTrimSec
+			}
+			if patch.LeakThresholdMB != nil && *patch.LeakThresholdMB >= 0 && *patch.LeakThresholdMB <= 32768 {
+				c.LeakThresholdMB = *patch.LeakThresholdMB
+			}
+			if patch.AutoRecycleOnLeak != nil {
+				c.AutoRecycleOnLeak = *patch.AutoRecycleOnLeak
+			}
+			if patch.ScheduledRecycleHours != nil && *patch.ScheduledRecycleHours >= 0 && *patch.ScheduledRecycleHours <= 168 {
+				c.ScheduledRecycleHours = *patch.ScheduledRecycleHours
+			}
+			if patch.AutoCloseBannedEnabled != nil {
+				c.AutoCloseBannedEnabled = *patch.AutoCloseBannedEnabled
+			}
+			if patch.FpsCap != nil && *patch.FpsCap >= 5 && *patch.FpsCap <= 240 {
+				c.FpsCap = *patch.FpsCap
+			}
+			if patch.TelemetryProfile != nil {
+				p := strings.ToLower(strings.TrimSpace(*patch.TelemetryProfile))
+				if p == "auto" || p == "raycity" || p == "universal" {
+					c.TelemetryProfile = p
+				}
+			}
+			if patch.TelemetryCurrencyKey != nil {
+				c.TelemetryCurrencyKey = strings.TrimSpace(*patch.TelemetryCurrencyKey)
+			}
+		})
+		go func() {
+			n, _ := m.engine.ApplyAll()
+			cur := m.store.Get()
+			m.engine.Log("info", "Remote Set Optimizer diterapkan (%d client): Preset=%s, AutoTrim=%v (%dd), Leak=%dMB, Rolling=%dj, TeleProfile=%s.",
+				n, cur.Preset, cur.AutoTrimEnabled, cur.AutoTrimSec, cur.LeakThresholdMB, cur.ScheduledRecycleHours, cur.TelemetryProfile)
+		}()
+	case "fetch_roblox_log":
+		m.mu.RLock()
+		tele := m.tele
+		m.mu.RUnlock()
+		if tele == nil || !m.vault.IsUnlocked() {
+			return
+		}
+		var accID string
+		if len(cmd.AccountIDs) > 0 {
+			accID = cmd.AccountIDs[0]
+		}
+		go m.pushRobloxLogReply(accID, cmd.PID)
 	case "sync_vault":
 		if strings.TrimSpace(cmd.EncryptedVaultJSON) == "" {
 			return
@@ -914,3 +1029,83 @@ func (m *Manager) PushEncryptedVaultToHub(targetNodeName string) error {
 	m.engine.Log("info", "Zero-Knowledge E2E Vault Sync (ciphertext AES-256-GCM) dikirim via Cloud Hub ke VPS %q.", target)
 	return nil
 }
+
+// pushRobloxLogReply reads the sanitized (zero-cookie) tail of an account's Roblox log file
+// and pushes it to Cloud Hub's ephemeral RAM log-reply endpoint (/api/cluster/log-reply).
+func (m *Manager) pushRobloxLogReply(accID string, pid uint32) {
+	m.mu.RLock()
+	tele := m.tele
+	activeURL := m.activeHubURL
+	m.mu.RUnlock()
+	if tele == nil {
+		return
+	}
+	cfg := m.store.Get()
+	hubURL := strings.TrimRight(strings.TrimSpace(activeURL), "/")
+	if hubURL == "" {
+		hubURL = strings.TrimRight(strings.TrimSpace(cfg.ClusterHubURL), "/")
+	}
+	secret := strings.TrimSpace(cfg.ClusterSecret)
+	if hubURL == "" || secret == "" {
+		return
+	}
+
+	var username string
+	var userID int64
+	var boundPID uint32
+	if accID != "" {
+		username, userID, boundPID = m.vault.LookupAccountRuntime(accID)
+	}
+	if pid == 0 {
+		pid = boundPID
+	}
+	fileName, lines := tele.GetRawLogTail(username, userID, pid, 55)
+	if lines == nil {
+		lines = []string{}
+	}
+
+	nodeName := strings.TrimSpace(cfg.ClusterNodeName)
+	if nodeName == "" {
+		nodeName = "Worker-Node"
+	}
+	payload := struct {
+		NodeName  string   `json:"nodeName"`
+		AccountID string   `json:"accountId"`
+		Username  string   `json:"username"`
+		PID       uint32   `json:"pid"`
+		File      string   `json:"file"`
+		Lines     []string `json:"lines"`
+	}{
+		NodeName:  nodeName,
+		AccountID: accID,
+		Username:  username,
+		PID:       pid,
+		File:      fileName,
+		Lines:     lines,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	ts := time.Now().Unix()
+	nonce := GenerateNonce()
+	sig := SignRequest(secret, ts, nonce, body)
+
+	req, err := http.NewRequest(http.MethodPost, hubURL+"/api/cluster/log-reply", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set(HeaderTimestamp, fmt.Sprintf("%d", ts))
+	req.Header.Set(HeaderNonce, nonce)
+	req.Header.Set(HeaderSignature, sig)
+
+	resp, err := m.getWorkerClient(cfg.ClusterHubCertSHA256).Do(req)
+	if err != nil {
+		m.engine.Log("warn", "Remote Log Reply gagal dikirim ke Hub: %v", err)
+		return
+	}
+	_ = resp.Body.Close()
+}
+

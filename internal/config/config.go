@@ -43,11 +43,13 @@ type Config struct {
 	WaveMaxCpuPct  int    `json:"waveMaxCpuPct"`
 	WaveMaxRamPct  int    `json:"waveMaxRamPct"`
 	WaveBatchSize  int    `json:"waveBatchSize"`
-	DefaultPlaceID    string `json:"defaultPlaceId"`
-	DefaultJobID      string `json:"defaultJobId"`
-	TelemetryFolder   string `json:"telemetryFolder"`
-	AutoLockMinutes   int    `json:"autoLockMinutes"`   // 0 = disabled
-	AutoRejoinEnabled bool   `json:"autoRejoinEnabled"` // Opt-in auto-relaunch on unexpected crash/disconnect
+	DefaultPlaceID       string `json:"defaultPlaceId"`
+	DefaultJobID         string `json:"defaultJobId"`
+	TelemetryFolder      string `json:"telemetryFolder"`
+	TelemetryProfile     string `json:"telemetryProfile,omitempty"`     // "auto" (default), "raycity", "universal"
+	TelemetryCurrencyKey string `json:"telemetryCurrencyKey,omitempty"` // Optional custom leaderstats stat name
+	AutoLockMinutes      int    `json:"autoLockMinutes"`                // 0 = disabled
+	AutoRejoinEnabled    bool   `json:"autoRejoinEnabled"`              // Opt-in auto-relaunch on unexpected crash/disconnect
 
 	// Multi-VPS / Multi-PC Cluster Sync (Zero-Cookie Network)
 	ClusterMode           string `json:"clusterMode"`                     // "standalone", "hub", "worker"

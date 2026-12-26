@@ -451,12 +451,20 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
       const pctTxt = (t.levelPct > 0 && !t.eta.includes("%")) ? ` (${Math.round(t.levelPct)}%)` : "";
       parts.push(`<span class="d-item d-cyan">⏳ ${escapeHtml(t.eta)}<span class="d-muted">${pctTxt}</span></span>`);
     }
+    if (t.expPerHour > 0) {
+      parts.push(`<span class="d-item d-green">📈 ${fmtNum(t.expPerHour)} EXP/h</span>`);
+    }
     if (t.fps > 0) {
       const avgTxt = t.avgFps > 0 ? ` <span class="d-muted">(avg ${Math.round(t.avgFps)})</span>` : "";
       const fpsCls = t.fps >= 30 ? "d-green" : "d-gold";
       parts.push(`<span class="d-item ${fpsCls}">⚡ ${Math.round(t.fps)}${avgTxt}</span>`);
     }
-    if (t.quest) {
+    if (t.boostTickets) {
+      parts.push(`<span class="d-item d-cyan">🎟 ${escapeHtml(t.boostTickets)}</span>`);
+    }
+    if (t.activity) {
+      parts.push(`<span class="d-item d-white">💬 ${escapeHtml(t.activity)}</span>`);
+    } else if (t.quest) {
       parts.push(`<span class="d-item d-purple">🎯 ${escapeHtml(t.quest)}</span>`);
     }
   }
@@ -649,6 +657,10 @@ function hydrateConfigForm(cfg) {
   document.getElementById("jobIdInput").value = cfg.defaultJobId || "";
   const tf = document.getElementById("cfgTelemetryFolder");
   if (tf) tf.value = cfg.telemetryFolder || "";
+  const tp = document.getElementById("cfgTelemetryProfile");
+  if (tp) tp.value = cfg.telemetryProfile || "auto";
+  const tk = document.getElementById("luaCurrencyKey");
+  if (tk) tk.value = cfg.telemetryCurrencyKey || "";
 
   // Cluster, Remote Access, Channel, Compatibility & Webhook fields
   const cm = document.getElementById("cfgClusterMode");
@@ -2733,20 +2745,66 @@ end)
 `;
 }
 
-async function copyAutoExecLua() {
-  const key = document.getElementById("luaCurrencyKey")?.value || "";
-  const lua = buildAutoExecLua(key);
-  try {
-    await navigator.clipboard.writeText(lua);
-    toast("Script AutoExec Lua berhasil disalin! Simpan di folder autoexec executor Anda.");
-  } catch (_) {
-    const box = document.getElementById("teleExampleBox");
-    if (box) {
-      box.value = lua;
-      box.select();
-      document.execCommand("copy");
-      toast("Script AutoExec Lua ditampilkan & disalin.");
+async function actionSaveTeleProfile() {
+  const profile = document.getElementById("cfgTelemetryProfile")?.value || "auto";
+  const currencyKey = document.getElementById("luaCurrencyKey")?.value.trim() || "";
+  const r = await api("/api/telemetry/profile", { profile, currencyKey });
+  if (r.ok) {
+    if (currentConfig) {
+      currentConfig.telemetryProfile = r.profile;
+      currentConfig.telemetryCurrencyKey = r.currencyKey;
     }
+    toast(`Profil Telemetri "${r.profile}" disimpan!`);
+  }
+}
+
+async function copyAutoExecLoader() {
+  const port = (currentConfig && currentConfig.port) ? currentConfig.port : 17964;
+  const loader = `-- HLMANAGER Universal AutoExec Telemetry Loader (100% Lokal, Zero-Cookie)
+-- Simpan 1x saja di folder autoexec executor Anda (mis. Volt/autoexec/hlmanager_telemetry.lua)
+task.spawn(function()
+    local url = "http://127.0.0.1:${port}/api/telemetry/script.lua"
+    for _ = 1, 8 do
+        local ok, src = pcall(function() return game:HttpGet(url) end)
+        if ok and type(src) == "string" and #src > 64 then
+            local fn = loadstring(src)
+            if fn then pcall(fn) end
+            return
+        end
+        task.wait(5)
+    end
+end)`;
+  try {
+    await navigator.clipboard.writeText(loader);
+    toast("Loader AutoExec 1-Baris berhasil disalin! Simpan di folder autoexec executor.");
+  } catch (_) {
+    toast("Gagal menyalin ke clipboard.", true);
+  }
+}
+
+async function actionInstallAutoExec() {
+  const folder = document.getElementById("autoExecFolderInput")?.value.trim() || "";
+  if (!folder) {
+    toast("Isi path folder autoexec executor terlebih dahulu (mis. C:\\Volt\\autoexec).", true);
+    return;
+  }
+  const r = await api("/api/telemetry/install-autoexec", { folder });
+  if (r.ok) {
+    toast(`Loader AutoExec berhasil dipasang di ${r.path}!`);
+  }
+}
+
+async function copyAutoExecLua() {
+  try {
+    const resp = await fetch("/api/telemetry/script.lua");
+    const lua = await resp.text();
+    await navigator.clipboard.writeText(lua);
+    toast("Full Script Telemetri Lua (v3.4) berhasil disalin!");
+  } catch (_) {
+    const key = document.getElementById("luaCurrencyKey")?.value || "";
+    const lua = buildAutoExecLua(key);
+    await navigator.clipboard.writeText(lua).catch(() => {});
+    toast("Script AutoExec Lua disalin.");
   }
 }
 

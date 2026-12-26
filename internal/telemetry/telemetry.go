@@ -40,6 +40,12 @@ type AccountTelemetry struct {
 	FPS           float64 `json:"fps,omitempty"`
 	AvgFPS        float64 `json:"avgFps,omitempty"`
 	Quest         string  `json:"quest,omitempty"`
+	Activity      string  `json:"activity,omitempty"`
+	ExpPerHour    float64 `json:"expPerHour,omitempty"`
+	QuestsDone    int     `json:"questsDone,omitempty"`
+	BoostTickets  string  `json:"boostTickets,omitempty"`
+	CapsulePoints string  `json:"capsulePoints,omitempty"`
+	SessionSec    int64   `json:"sessionSec,omitempty"`
 
 	// Official Roblox Presence & Log telemetry
 	PresenceType      int    `json:"presenceType,omitempty"` // 0=Offline, 1=Website, 2=InGame, 3=Studio
@@ -76,6 +82,12 @@ type IngestPayload struct {
 	FPS           *float64 `json:"fps,omitempty"`
 	AvgFPS        *float64 `json:"avgFps,omitempty"`
 	Quest         string   `json:"quest,omitempty"`
+	Activity      string   `json:"activity,omitempty"`
+	ExpPerHour    *float64 `json:"expPerHour,omitempty"`
+	QuestsDone    *int     `json:"questsDone,omitempty"`
+	BoostTickets  string   `json:"boostTickets,omitempty"`
+	CapsulePoints string   `json:"capsulePoints,omitempty"`
+	SessionSec    *int64   `json:"sessionSec,omitempty"`
 }
 
 type LogScanResult struct {
@@ -335,6 +347,24 @@ func (m *Manager) Ingest(p IngestPayload, source string) AccountTelemetry {
 	}
 	if strings.TrimSpace(p.ETA) != "" {
 		t.ETA = strings.TrimSpace(p.ETA)
+	}
+	if strings.TrimSpace(p.Activity) != "" {
+		t.Activity = strings.TrimSpace(p.Activity)
+	}
+	if p.ExpPerHour != nil && *p.ExpPerHour >= 0 {
+		t.ExpPerHour = *p.ExpPerHour
+	}
+	if p.QuestsDone != nil && *p.QuestsDone >= 0 {
+		t.QuestsDone = *p.QuestsDone
+	}
+	if strings.TrimSpace(p.BoostTickets) != "" {
+		t.BoostTickets = strings.TrimSpace(p.BoostTickets)
+	}
+	if strings.TrimSpace(p.CapsulePoints) != "" {
+		t.CapsulePoints = strings.TrimSpace(p.CapsulePoints)
+	}
+	if p.SessionSec != nil && *p.SessionSec >= 0 {
+		t.SessionSec = *p.SessionSec
 	}
 
 	if p.Currency != nil {
@@ -770,10 +800,15 @@ func extractPayloadFromMap(obj map[string]any, fallbackUser string) (IngestPaylo
 		ETA:           getStr("eta", "nextlevel", "next_level", "timeleft", "timer"),
 		FPS:           getFloat("fps"),
 		AvgFPS:        getFloat("avgfps", "avg_fps"),
-		Quest:         getStr("quest", "currentquest", "activity", "statustext", "task"),
+		Quest:         getStr("quest", "currentquest", "current_quest", "task"),
+		Activity:      getStr("activity", "statustext", "state", "action"),
+		ExpPerHour:    getFloat("expperhour", "exp_per_hour", "xpperhour", "xp_per_hour"),
+		QuestsDone:    getInt("questsdone", "quests_done", "completedquests"),
+		BoostTickets:  getStr("boosttickets", "boost_tickets", "boosts"),
+		CapsulePoints: getStr("capsulepoints", "capsule_points", "capsule"),
 	}
 
-	hasMetric := p.Description != "" || p.Currency != nil || p.Level != nil || p.FPS != nil || p.Quest != ""
+	hasMetric := p.Description != "" || p.Currency != nil || p.Level != nil || p.FPS != nil || p.Quest != "" || p.Activity != "" || p.ExpPerHour != nil
 	if (p.Username == "" && p.UserID == 0) || !hasMetric {
 		return p, false
 	}

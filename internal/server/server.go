@@ -674,6 +674,63 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
+	s.mux.HandleFunc("/api/telemetry/script.lua", func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r.RemoteAddr) {
+			writeErr(w, 403, "loopback only")
+			return
+		}
+		cfg := s.store.Get()
+		lua := telemetry.GenerateAutoExecLua(cfg.Port, cfg.TelemetryProfile, cfg.TelemetryCurrencyKey)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(lua))
+	})
+
+	s.mux.HandleFunc("/api/telemetry/profile", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Profile     string `json:"profile"`
+			CurrencyKey string `json:"currencyKey"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		prof := strings.ToLower(strings.TrimSpace(body.Profile))
+		if prof != "raycity" && prof != "universal" {
+			prof = "auto"
+		}
+		ckey := strings.TrimSpace(body.CurrencyKey)
+		_ = s.store.Update(func(c *config.Config) {
+			c.TelemetryProfile = prof
+			c.TelemetryCurrencyKey = ckey
+		})
+		s.engine.Log("info", "Profil Telemetri Game disetel ke %q (custom stat=%q).", prof, ckey)
+		writeJSON(w, 200, map[string]any{"ok": true, "profile": prof, "currencyKey": ckey})
+	})
+
+	s.mux.HandleFunc("/api/telemetry/install-autoexec", func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r.RemoteAddr) {
+			writeErr(w, 403, "hanya tersedia dari PC lokal")
+			return
+		}
+		var body struct {
+			Folder string `json:"folder"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		cfg := s.store.Get()
+		target, err := telemetry.InstallAutoExecLoader(body.Folder, cfg.Port)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		s.engine.Log("info", "Loader Telemetri AutoExec berhasil dipasang di %s.", target)
+		writeJSON(w, 200, map[string]any{"ok": true, "path": target})
+	})
+
 	// Direct Cookie Account Vault Routes (all guarded by requireUnlocked)
 	s.mux.HandleFunc("/api/accounts/import", func(w http.ResponseWriter, r *http.Request) {
 		if !s.requireUnlocked(w) {

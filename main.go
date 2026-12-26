@@ -98,6 +98,7 @@ func main() {
 	vault.SetNotifier(notifier)
 	bridge := rambridge.NewBridge(store, engine)
 	clust := cluster.NewManager(store, engine, vault, notifier)
+	clust.SetTelemetry(tele)
 
 	// Acquire Multi-Instance Mutex at startup unless Executor Companion Mode (Volt-Safe) or HoldMutexOnStartup=false.
 	if cfg.ExecutorCompanionMode || !cfg.HoldMutexOnStartup {
