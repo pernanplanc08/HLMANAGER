@@ -988,3 +988,17 @@ func OpenDesktopApp(url string) {
 	target, _ := syscall.UTF16PtrFromString(url)
 	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, uintptr(SWShowNormal))
 }
+
+// OpenFolderInExplorer opens a local directory directly in Windows File Explorer.
+func OpenFolderInExplorer(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	verb, _ := syscall.UTF16PtrFromString("open")
+	target, _ := syscall.UTF16PtrFromString(dir)
+	r1, _, callErr := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, uintptr(SWShowNormal))
+	if r1 <= 32 {
+		return fmt.Errorf("gagal membuka folder (code %d): %v", r1, callErr)
+	}
+	return nil
+}

@@ -152,4 +152,51 @@ func TestVaultEncryptionMigrationGroupsAndBulkSearch(t *testing.T) {
 	if err != nil || !strings.Contains(uri, "gameinfo:TICKET-XYZ-999") || !strings.Contains(uri, "RequestGameJob") {
 		t.Fatalf("unexpected launch URI: %s (err=%v)", uri, err)
 	}
+
+	// Verify v2.6 real-time OFFLINE label, AnyValidCookie, Backup/Restore, and Portable Migration
+	viewsAfter, _ := vault.ListWithLiveState()
+	foundOffline := false
+	for _, av := range viewsAfter {
+		if av.Username == "hardlinegame14837" {
+			if av.StatusLabel != "OFFLINE" {
+				t.Fatalf("expected OFFLINE status label when not running, got %q", av.StatusLabel)
+			}
+			foundOffline = true
+		}
+	}
+	if !foundOffline {
+		t.Fatalf("expected hardlinegame14837 in views")
+	}
+	if gotCookie := vault.AnyValidCookie(); gotCookie == "" {
+		t.Fatalf("expected AnyValidCookie to return a non-empty cookie while unlocked")
+	}
+
+	backupBytes, err := vault.ReadEncryptedBackup()
+	if err != nil || len(backupBytes) < 40 {
+		t.Fatalf("ReadEncryptedBackup failed: len=%d err=%v", len(backupBytes), err)
+	}
+	if err := vault.RestoreEncryptedBackup([]byte(`{"version":1}`)); err == nil {
+		t.Fatalf("expected RestoreEncryptedBackup to reject invalid version")
+	}
+	if err := vault.RestoreEncryptedBackup(backupBytes); err != nil {
+		t.Fatalf("RestoreEncryptedBackup failed: %v", err)
+	}
+	if vault.IsUnlocked() {
+		t.Fatalf("expected vault to lock immediately after RestoreEncryptedBackup")
+	}
+	if err := vault.Unlock("NewStrongPin2026"); err != nil {
+		t.Fatalf("Unlock after restore failed: %v", err)
+	}
+
+	portableExeDir := t.TempDir()
+	portableDataDir, err := vault.MigrateToPortable(portableExeDir)
+	if err != nil {
+		t.Fatalf("MigrateToPortable failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(portableDataDir, "vault.enc.json")); err != nil {
+		t.Fatalf("expected vault.enc.json in portable data dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(portableExeDir, "portable.mode")); err != nil {
+		t.Fatalf("expected portable.mode marker file: %v", err)
+	}
 }

@@ -177,7 +177,8 @@ function toggleFilter(st) {
   if (statusFilter === "all") {
     pill.classList.add("hidden");
   } else {
-    pill.textContent = `Filter: ${statusFilter.toUpperCase()} ×`;
+    const labelMap = { active: "OFFLINE", running: "ONLINE", sleep: "SLEEP", warning: "WARNING", dead: "DEAD" };
+    pill.textContent = `Filter: ${labelMap[statusFilter] || statusFilter.toUpperCase()} ×`;
     pill.classList.remove("hidden");
   }
   renderAccountsTable();
@@ -228,8 +229,10 @@ function fmtNum(v) {
 
 function buildAccountRowHTML(a, idx, showGroupTag) {
   const isSel = selectedIDs.has(a.id);
-  const stClass = "st-" + (a.status || "active");
-  const stIcon = a.status === "warning" ? "⚠ " : "";
+  let stClass = "st-" + (a.status || "active");
+  if (a.statusLabel === "OFFLINE") stClass = "st-offline";
+  else if (a.statusLabel === "ONLINE WEB") stClass = "st-web";
+  const stIcon = a.status === "warning" ? "⚠ " : (a.statusLabel === "OFFLINE" ? "○ " : (a.status === "running" ? "● " : ""));
   const t = a.telemetry || null;
 
   const parts = [];
@@ -284,7 +287,8 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
     parts.push(`<span class="d-item d-muted">⏱ ${formatUptime(a.uptimeSec)}</span>`);
   } else if (!t || (!t.hasCurrency && !t.description)) {
     if (a.userId) parts.push(`<span class="d-item d-muted">ID ${a.userId}</span>`);
-    if (a.lastChecked) parts.push(`<span class="d-item d-muted">Cek ${escapeHtml(a.lastChecked)}</span>`);
+    if (t && t.presenceUpdatedAt) parts.push(`<span class="d-item d-muted">Live ${escapeHtml(t.presenceUpdatedAt)}</span>`);
+    else if (a.lastChecked) parts.push(`<span class="d-item d-muted">Cek ${escapeHtml(a.lastChecked)}</span>`);
   }
   if (a.lastError) {
     parts.push(`<span class="d-item d-err">${escapeHtml(a.lastError)}</span>`);
@@ -423,6 +427,8 @@ function hydrateConfigForm(cfg) {
   document.getElementById("waveDelay").value = cfg.waveDelaySec || 8;
   document.getElementById("waveMaxCpu").value = cfg.waveMaxCpuPct || 80;
   document.getElementById("waveMaxRam").value = cfg.waveMaxRamPct || 90;
+  const arCb = document.getElementById("cfgAutoRejoin");
+  if (arCb) arCb.checked = !!cfg.autoRejoinEnabled;
   document.getElementById("placeIdInput").value = cfg.defaultPlaceId || "";
   document.getElementById("jobIdInput").value = cfg.defaultJobId || "";
   const tf = document.getElementById("cfgTelemetryFolder");
@@ -450,6 +456,8 @@ function collectConfigFromForm() {
   c.waveDelaySec = parseInt(document.getElementById("waveDelay").value, 10) || 8;
   c.waveMaxCpuPct = parseInt(document.getElementById("waveMaxCpu").value, 10) || 80;
   c.waveMaxRamPct = parseInt(document.getElementById("waveMaxRam").value, 10) || 90;
+  const arCb = document.getElementById("cfgAutoRejoin");
+  if (arCb) c.autoRejoinEnabled = !!arCb.checked;
   c.defaultPlaceId = document.getElementById("placeIdInput").value.trim();
   c.defaultJobId = document.getElementById("jobIdInput").value.trim();
   const tf = document.getElementById("cfgTelemetryFolder");
@@ -486,6 +494,27 @@ async function pollStatus() {
   const ciEl = document.getElementById("lblCipherInfo");
   if (ciEl && data.security && data.security.cipherInfo) {
     ciEl.textContent = data.security.cipherInfo;
+  }
+  const sdEl = document.getElementById("lblStorageDir");
+  if (sdEl && data.security && data.security.storageDir) {
+    sdEl.textContent = data.security.storageDir;
+  }
+  const smEl = document.getElementById("lblStorageMode");
+  const migBtn = document.getElementById("btnMigratePortable");
+  if (smEl && data.security) {
+    if (data.security.isPortable) {
+      smEl.textContent = "Portable Mode (.\\data\\)";
+      smEl.className = "mini-pill ok";
+      if (migBtn) migBtn.classList.add("hidden");
+    } else {
+      smEl.textContent = "AppData Mode";
+      smEl.className = "mini-pill muted";
+      if (migBtn) migBtn.classList.remove("hidden");
+    }
+  }
+  const arLive = document.getElementById("cfgAutoRejoin");
+  if (arLive && data.security && document.activeElement !== arLive) {
+    arLive.checked = !!data.security.autoRejoinEnabled;
   }
 
   const teleEl = document.getElementById("lblTeleFolderStatus");
@@ -717,7 +746,7 @@ async function launchGroup(secKey) {
     const match = secKey === "__ungrouped__" ? !a.group : String(a.group || "").toLowerCase() === secKey;
     return match && a.status === "active";
   });
-  if (members.length === 0) return toast("Tidak ada akun berstatus ACTIVE di grup ini.", true);
+  if (members.length === 0) return toast("Tidak ada akun berstatus OFFLINE (siap launch) di grup ini.", true);
 
   const g = secKey === "__ungrouped__" ? null : latestGroups.find((x) => x.name.toLowerCase() === secKey);
   const placeId = (g && g.defaultPlaceId) ? g.defaultPlaceId : document.getElementById("placeIdInput").value.trim();
@@ -904,6 +933,80 @@ async function submitAutoLockSetting() {
   if (r.ok) toast(minutes > 0 ? `Auto-Lock aktif (${minutes} menit idle).` : "Auto-Lock dimatikan.");
 }
 
+async function submitAutoRejoinSetting() {
+  const enabled = !!document.getElementById("cfgAutoRejoin")?.checked;
+  const r = await api("/api/vault/autorejoin", { enabled });
+  if (r.ok) toast(enabled ? "Auto-Rejoin Watchdog AKTIF." : "Auto-Rejoin Watchdog dimatikan.");
+}
+
+async function actionOpenDataFolder() {
+  const r = await api("/api/vault/open-folder", {});
+  if (r.ok) toast(`Membuka folder data: ${r.dir || ""}`);
+}
+
+async function actionMigratePortable() {
+  if (!confirm("Salin brankas terenkripsi (vault.enc.json) & config ke folder .\\data\\ di sebelah RoScale64.exe dan aktifkan Mode Portable?")) return;
+  const r = await api("/api/vault/migrate-portable", {});
+  if (r.ok) {
+    toast(r.message || "Migrasi ke Mode Portable selesai! Restart aplikasi agar aktif penuh.");
+    pollStatus();
+  }
+}
+
+async function actionBackupVault() {
+  try {
+    const resp = await fetch("/api/vault/backup");
+    if (!resp.ok) {
+      const errData = await resp.json().catch(() => ({}));
+      return toast(errData.error || "Gagal mengunduh backup brankas.", true);
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.download = `hlmanager-vault-backup-${stamp}.enc.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast("File backup terenkripsi (.enc.json) berhasil diunduh.");
+  } catch (e) {
+    toast("Gagal backup brankas: " + e.message, true);
+  }
+}
+
+function triggerRestoreVaultFile() {
+  const inp = document.getElementById("restoreVaultFile");
+  if (!inp) return;
+  inp.value = "";
+  inp.click();
+}
+
+async function handleRestoreVaultFile(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  if (!confirm(`Restore brankas dari "${file.name}"? Brankas saat ini akan diganti dan dikunci — kamu perlu memasukkan kode enkripsi milik file backup tersebut.`)) {
+    input.value = "";
+    return;
+  }
+  try {
+    const text = await file.text();
+    const r = await api("/api/vault/restore", { envelopeJson: text });
+    if (r.ok) {
+      selectedIDs.clear();
+      clearBulkFilter();
+      closeModal("modalOptimizer");
+      updateLockOverlay(r.security || { unlocked: false, needsSetup: false });
+      toast("Restore berhasil! Masukkan kode enkripsi dari file backup untuk membuka.");
+    }
+  } catch (e) {
+    toast("Gagal membaca file backup: " + e.message, true);
+  } finally {
+    input.value = "";
+  }
+}
+
 // Bulk Username Search Handlers
 function openBulkSearchModal() {
   openModal("modalBulkSearch");
@@ -922,6 +1025,14 @@ async function runBulkSearch() {
   document.getElementById("bulkMissingCnt").textContent = lastBulkResult.notFoundCount || 0;
   document.getElementById("bulkTotalQ").textContent = lastBulkResult.totalQueries || 0;
   document.getElementById("bulkSearchResults").classList.remove("hidden");
+
+  const foundWrap = document.getElementById("bulkFoundWrap");
+  if ((lastBulkResult.matchedUsernames || []).length > 0) {
+    document.getElementById("bulkFoundBox").value = lastBulkResult.matchedUsernames.join("\n");
+    foundWrap.classList.remove("hidden");
+  } else {
+    foundWrap.classList.add("hidden");
+  }
 
   const missWrap = document.getElementById("bulkMissingWrap");
   if ((lastBulkResult.notFound || []).length > 0) {
@@ -955,6 +1066,12 @@ function clearBulkFilter() {
   const pill = document.getElementById("bulkFilterPill");
   if (pill) pill.classList.add("hidden");
   renderAccountsTable();
+}
+
+function copyBulkFound() {
+  const el = document.getElementById("bulkFoundBox");
+  el.select();
+  navigator.clipboard.writeText(el.value).then(() => toast("Daftar username yang ditemukan disalin."));
 }
 
 function copyBulkMissing() {
@@ -995,7 +1112,7 @@ async function actionLaunchSelected() {
   if (ids.length === 0) {
     ids = getFilteredAccounts().filter((a) => a.status === "active").map((a) => a.id);
   }
-  if (ids.length === 0) return toast("Tidak ada akun terpilih / ACTIVE untuk diluncurkan.", true);
+  if (ids.length === 0) return toast("Tidak ada akun terpilih / OFFLINE untuk diluncurkan.", true);
 
   const payload = { accountIds: ids, placeId };
   if (jobOrPriv.includes("privateServerLinkCode") || jobOrPriv.includes("linkCode")) {
@@ -1206,5 +1323,23 @@ async function actionRestartAdmin() {
   if (r.ok) toast(r.message || "Memulai ulang sebagai Administrator...");
 }
 
+// Auto-detect multi-line paste in topbar search box -> open Bulk Search & execute immediately
+const singleSearchEl = document.getElementById("searchInput");
+if (singleSearchEl) {
+  singleSearchEl.addEventListener("paste", (e) => {
+    const pasted = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+    if (pasted.includes("\n") || pasted.includes("\r")) {
+      e.preventDefault();
+      singleSearchEl.value = "";
+      openBulkSearchModal();
+      const bulkBox = document.getElementById("bulkSearchInput");
+      if (bulkBox) {
+        bulkBox.value = pasted.trim();
+        runBulkSearch();
+      }
+    }
+  });
+}
+
 pollStatus();
-setInterval(pollStatus, 2500);
+setInterval(pollStatus, 1500);

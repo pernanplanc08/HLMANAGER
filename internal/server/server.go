@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -171,6 +172,99 @@ func (s *Server) registerRoutes() {
 		_ = s.store.Update(func(c *config.Config) {
 			c.AutoLockMinutes = body.Minutes
 		})
+		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus()})
+	})
+
+	s.mux.HandleFunc("/api/vault/autorejoin", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		_ = s.store.Update(func(c *config.Config) {
+			c.AutoRejoinEnabled = body.Enabled
+		})
+		if body.Enabled {
+			s.engine.Log("info", "Auto-Rejoin Watchdog diaktifkan (rejoin otomatis jika akun disconnect >20 dtk).")
+		} else {
+			s.engine.Log("info", "Auto-Rejoin Watchdog dimatikan.")
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus(), "config": s.store.Get()})
+	})
+
+	s.mux.HandleFunc("/api/vault/open-folder", func(w http.ResponseWriter, r *http.Request) {
+		if err := winapi.OpenFolderInExplorer(s.appDir); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "dir": s.appDir})
+	})
+
+	s.mux.HandleFunc("/api/vault/migrate-portable", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			writeErr(w, 500, "gagal mendeteksi folder executable: "+err.Error())
+			return
+		}
+		targetDir, err := s.vault.MigrateToPortable(filepath.Dir(exe))
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"ok":        true,
+			"targetDir": targetDir,
+			"message":   "Data brankas & konfigurasi sudah disalin ke folder portable .\\data\\. Restart aplikasi untuk menggunakannya secara penuh.",
+		})
+	})
+
+	s.mux.HandleFunc("/api/vault/backup", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		raw, err := s.vault.ReadEncryptedBackup()
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="hlmanager-vault-backup.enc.json"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(200)
+		_, _ = w.Write(raw)
+	})
+
+	s.mux.HandleFunc("/api/vault/restore", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, 405, "POST only")
+			return
+		}
+		defer r.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		// Support either wrapped {"envelopeJson": "..."} or raw vault.enc.json body
+		var wrapped struct {
+			EnvelopeJSON string `json:"envelopeJson"`
+		}
+		payload := bytes.TrimSpace(raw)
+		if json.Unmarshal(payload, &wrapped) == nil && strings.TrimSpace(wrapped.EnvelopeJSON) != "" {
+			payload = []byte(wrapped.EnvelopeJSON)
+		}
+		if err := s.vault.RestoreEncryptedBackup(payload); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus()})
 	})
 
@@ -421,10 +515,12 @@ func (s *Server) registerRoutes() {
 		_ = decodeJSON(r, &body)
 		if len(body.IDs) > 0 {
 			s.vault.CheckIDs(body.IDs)
+			s.tele.TriggerPresenceNow()
 			writeJSON(w, 200, map[string]any{"ok": true, "count": len(body.IDs)})
 			return
 		}
 		n := s.vault.CheckAll()
+		s.tele.TriggerPresenceNow()
 		writeJSON(w, 200, map[string]any{"ok": true, "count": n})
 	})
 
@@ -688,14 +784,18 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		if body.All {
+			s.vault.MarkAllManuallyClosed()
 			n := s.engine.CloseAllRoblox()
+			s.tele.TriggerPresenceNow()
 			writeJSON(w, 200, map[string]any{"ok": true, "count": n})
 			return
 		}
+		s.vault.MarkManuallyClosed(body.PID)
 		if err := s.engine.ClosePID(body.PID); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		s.tele.TriggerPresenceNow()
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 

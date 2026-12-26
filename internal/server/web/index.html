@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HLMANAGER (RoScale64 2.5) — Encrypted Multi-Client Manager</title>
+  <title>HLMANAGER (RoScale64 2.6) — Real-Time Encrypted Multi-Client Manager</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -39,7 +39,7 @@
     <header class="topbar">
       <div class="top-left">
         <div class="brand-emblem">HL</div>
-        <span class="brand-title">HLMANAGER <b>2.5</b></span>
+        <span class="brand-title">HLMANAGER <b>2.6</b></span>
         <span class="divider">|</span>
         <div class="sys-strip">
           <span id="topSysCpu">CPU 0%</span>
@@ -57,7 +57,7 @@
         <span id="badgeAdmin" class="mini-pill warn" onclick="actionRestartAdmin()" title="Klik untuk Restart sebagai Administrator (Kernel RAM & Pagefile)">User Mode</span>
         <div class="search-box">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <input type="text" id="searchInput" placeholder="Cari username / ID / note..." oninput="renderAccountsTable()" />
+          <input type="text" id="searchInput" placeholder="Cari / paste list username..." oninput="renderAccountsTable()" />
           <button class="search-clear" onclick="clearSingleSearch()" title="Bersihkan pencarian">&times;</button>
         </div>
         <button class="grp-action-btn primary" onclick="openBulkSearchModal()" title="Cari banyak username sekaligus (Bulk Search)">Bulk Search</button>
@@ -76,9 +76,9 @@
     <!-- GLOWING KPI / FILTER CARDS ROW -->
     <section class="kpi-strip">
       <div class="kpi-card c-green" id="kpi-active" onclick="toggleFilter('active')">
-        <div class="kpi-sub">Valid Accounts</div>
+        <div class="kpi-sub">Offline (Siap Launch)</div>
         <div class="kpi-bottom">
-          <div class="kpi-val">ACTIVE <span id="cntActive">0</span></div>
+          <div class="kpi-val">OFFLINE <span id="cntActive">0</span></div>
           <div class="kpi-ico">
             <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
           </div>
@@ -86,9 +86,9 @@
       </div>
 
       <div class="kpi-card c-cyan" id="kpi-running" onclick="toggleFilter('running')">
-        <div class="kpi-sub">Running Clients</div>
+        <div class="kpi-sub">Online / Running</div>
         <div class="kpi-bottom">
-          <div class="kpi-val">RUNNING <span id="cntRunning">0</span></div>
+          <div class="kpi-val">ONLINE <span id="cntRunning">0</span></div>
           <div class="kpi-ico">
             <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
           </div>
@@ -246,7 +246,7 @@
         <button class="icon-btn" onclick="closeModal('modalAddAccount')">&times;</button>
       </div>
       <div class="modal-body">
-        <p class="muted">Tempel <b>1 cookie</b> atau <b>banyak cookie sekaligus</b> (1 baris = 1 akun). Mendukung format raw <code>_|WARNING:...</code>, <code>.ROBLOSECURITY=...</code>, maupun <code>username:password:cookie</code>. Cookie disimpan terenkripsi lokal memakai <b>Windows DPAPI</b>.</p>
+        <p class="muted">Tempel <b>1 cookie</b> atau <b>banyak cookie sekaligus</b> (1 baris = 1 akun). Mendukung format raw <code>_|WARNING:...</code>, <code>.ROBLOSECURITY=...</code>, maupun <code>username:password:cookie</code>. Cookie disimpan terenkripsi lokal memakai <b>AES-256-GCM</b> di <code>vault.enc.json</code>.</p>
         <label class="field-lbl mt-10">Daftar Cookie (1 per baris)</label>
         <textarea id="inputCookies" rows="7" placeholder="_|WARNING:-DO-NOT-SHARE-THIS.--..."></textarea>
         <div class="row-2 mt-10">
@@ -497,9 +497,20 @@
             </div>
 
             <div class="subcard">
-              <h4>Status Enkripsi &amp; Auto-Lock</h4>
+              <h4>Lokasi Penyimpanan, Backup &amp; Auto-Lock</h4>
               <p class="muted">Algoritma: <b id="lblCipherInfo">PBKDF2-HMAC-SHA256 (310k) + AES-256-GCM</b></p>
-              <p class="muted mt-10">File brankas: <code>%LOCALAPPDATA%\RoScale64\vault.enc.json</code> (Portable Encrypted — bisa di-backup ke PC lain dan hanya bisa dibuka dengan passcode kamu).</p>
+              <div class="row-gap mt-10" style="justify-content:space-between; align-items:center">
+                <span class="field-lbl" style="margin:0">Folder Data Brankas:</span>
+                <span id="lblStorageMode" class="mini-pill muted">AppData Mode</span>
+              </div>
+              <div id="lblStorageDir" class="storage-path-box">%LOCALAPPDATA%\RoScale64</div>
+              <div class="row-gap mt-10" style="flex-wrap:wrap">
+                <button class="bar-btn compact" onclick="actionOpenDataFolder()">📂 Buka Folder Data</button>
+                <button id="btnMigratePortable" class="bar-btn compact" onclick="actionMigratePortable()">📦 Pindah ke Portable (.\data\)</button>
+                <button class="bar-btn compact" onclick="actionBackupVault()">⬇ Backup (.enc.json)</button>
+                <button class="bar-btn compact ghost" onclick="triggerRestoreVaultFile()">⬆ Restore Backup</button>
+                <input type="file" id="restoreVaultFile" accept=".json" class="hidden" onchange="handleRestoreVaultFile(this)" />
+              </div>
               <div class="field-group mt-10">
                 <label class="field-lbl">Auto-Lock Otomatis Saat Idle</label>
                 <select id="secAutoLockMin" onchange="submitAutoLockSetting()">
@@ -535,6 +546,10 @@
                   <input type="number" id="waveMaxRam" min="50" max="98" value="90" />
                 </div>
               </div>
+              <label class="check-row mt-10">
+                <input type="checkbox" id="cfgAutoRejoin" onchange="submitAutoRejoinSetting()" />
+                <span><b>Auto-Rejoin Watchdog</b> — launch ulang otomatis jika akun crash/disconnect &gt;20 dtk (nonaktif jika ditutup manual)</span>
+              </label>
               <div class="row-gap mt-10">
                 <button class="bar-btn launch-btn" onclick="saveConfig(false)">Simpan Pengaturan Wave</button>
               </div>
@@ -688,6 +703,13 @@
             <span class="mini-pill ok">Ditemukan: <b id="bulkFoundCnt">0</b></span>
             <span class="mini-pill warn">Tidak Ditemukan: <b id="bulkMissingCnt">0</b></span>
             <span class="muted">dari <b id="bulkTotalQ">0</b> query unik</span>
+          </div>
+          <div id="bulkFoundWrap" class="mt-10 hidden">
+            <div class="row-gap" style="justify-content:space-between; margin-bottom:4px">
+              <span class="field-lbl" style="margin:0">Username Ditemukan di Brankas:</span>
+              <button class="btn-xs" onclick="copyBulkFound()">Salin Ditemukan</button>
+            </div>
+            <textarea id="bulkFoundBox" rows="3" readonly></textarea>
           </div>
           <div id="bulkMissingWrap" class="mt-10 hidden">
             <div class="row-gap" style="justify-content:space-between; margin-bottom:4px">

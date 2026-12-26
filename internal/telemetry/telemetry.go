@@ -41,11 +41,12 @@ type AccountTelemetry struct {
 	Quest         string  `json:"quest,omitempty"`
 
 	// Official Roblox Presence & Log telemetry
-	PresenceType int    `json:"presenceType,omitempty"` // 0=Offline, 1=Website, 2=InGame, 3=Studio
-	LastLocation string `json:"lastLocation,omitempty"`
-	ServerJobID  string `json:"serverJobId,omitempty"`
-	PlaceID      string `json:"placeId,omitempty"`
-	LogError     string `json:"logError,omitempty"`
+	PresenceType      int    `json:"presenceType,omitempty"` // 0=Offline, 1=Website, 2=InGame, 3=Studio
+	PresenceUpdatedAt string `json:"presenceUpdatedAt,omitempty"`
+	LastLocation      string `json:"lastLocation,omitempty"`
+	ServerJobID       string `json:"serverJobId,omitempty"`
+	PlaceID           string `json:"placeId,omitempty"`
+	LogError          string `json:"logError,omitempty"`
 
 	// Internal rolling calculation state (not serialized)
 	startCurrency float64
@@ -93,26 +94,51 @@ type Manager struct {
 	lastFolderScan time.Time
 	folderFilesHit int
 	stopCh         chan struct{}
+	presenceNowCh  chan struct{}
 
 	presenceURL string
 }
 
 func NewManager(store *config.Store) *Manager {
 	return &Manager{
-		store:       store,
-		http:        &http.Client{Timeout: 8 * time.Second},
-		byUser:      make(map[string]*AccountTelemetry),
-		byUserID:    make(map[int64]*AccountTelemetry),
-		logByPID:    make(map[uint32]*LogScanResult),
-		logByUserID: make(map[int64]*LogScanResult),
-		stopCh:      make(chan struct{}),
-		presenceURL: "https://presence.roblox.com/v1/presence/users",
+		store:         store,
+		http:          &http.Client{Timeout: 8 * time.Second},
+		byUser:        make(map[string]*AccountTelemetry),
+		byUserID:      make(map[int64]*AccountTelemetry),
+		logByPID:      make(map[uint32]*LogScanResult),
+		logByUserID:   make(map[int64]*LogScanResult),
+		stopCh:        make(chan struct{}),
+		presenceNowCh: make(chan struct{}, 1),
+		presenceURL:   "https://presence.roblox.com/v1/presence/users",
 	}
 }
 
-func (m *Manager) Start(getUserIDs func() []int64, getRobloxPIDs func() []uint32) {
+// TriggerPresenceNow requests an immediate non-blocking Presence refresh (e.g. right after Vault Unlock).
+func (m *Manager) TriggerPresenceNow() {
+	select {
+	case m.presenceNowCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) Start(getUserIDs func() []int64, getAuthCookie func() string, getRobloxPIDs func() []uint32) {
 	go func() {
-		// Immediate initial scan on startup (1s delay) so already-running Roblox clients attach right away!
+		runPresence := func() {
+			if getUserIDs == nil {
+				return
+			}
+			ids := getUserIDs()
+			if len(ids) == 0 {
+				return
+			}
+			cookie := ""
+			if getAuthCookie != nil {
+				cookie = getAuthCookie()
+			}
+			m.PollPresence(ids, cookie)
+		}
+
+		// Immediate initial scan on startup (1s delay)
 		time.Sleep(1 * time.Second)
 		if cfg := m.store.Get(); strings.TrimSpace(cfg.TelemetryFolder) != "" {
 			m.ScanFolder(cfg.TelemetryFolder)
@@ -122,20 +148,18 @@ func (m *Manager) Start(getUserIDs func() []int64, getRobloxPIDs func() []uint32
 				m.ScanRobloxLogs(pids)
 			}
 		}
-		if getUserIDs != nil {
-			if ids := getUserIDs(); len(ids) > 0 {
-				m.PollPresence(ids)
-			}
-		}
+		runPresence()
 
 		folderTick := time.NewTicker(3 * time.Second)
-		presenceTick := time.NewTicker(15 * time.Second)
+		presenceTick := time.NewTicker(10 * time.Second)
 		defer folderTick.Stop()
 		defer presenceTick.Stop()
 		for {
 			select {
 			case <-m.stopCh:
 				return
+			case <-m.presenceNowCh:
+				runPresence()
 			case <-folderTick.C:
 				cfg := m.store.Get()
 				if strings.TrimSpace(cfg.TelemetryFolder) != "" {
@@ -148,12 +172,7 @@ func (m *Manager) Start(getUserIDs func() []int64, getRobloxPIDs func() []uint32
 					}
 				}
 			case <-presenceTick.C:
-				if getUserIDs != nil {
-					ids := getUserIDs()
-					if len(ids) > 0 {
-						m.PollPresence(ids)
-					}
-				}
+				runPresence()
 			}
 		}
 	}()
@@ -523,20 +542,33 @@ func extractPayloadFromMap(obj map[string]any, fallbackUser string) (IngestPaylo
 	return p, true
 }
 
-// PollPresence queries official Roblox Presence API in batch (up to 50 userIds per call).
-func (m *Manager) PollPresence(userIDs []int64) {
+// PollPresence queries official Roblox Presence API in chunks of 50 userIds (supports 100s of accounts).
+// Passing a valid authCookie lets Roblox return accurate game titles (lastLocation) and placeId.
+func (m *Manager) PollPresence(userIDs []int64, authCookie string) {
 	if len(userIDs) == 0 {
 		return
 	}
-	if len(userIDs) > 50 {
-		userIDs = userIDs[:50]
+	const batchSize = 50
+	for start := 0; start < len(userIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(userIDs) {
+			end = len(userIDs)
+		}
+		m.pollPresenceBatch(userIDs[start:end], authCookie)
 	}
-	body, _ := json.Marshal(map[string]any{"userIds": userIDs})
+}
+
+func (m *Manager) pollPresenceBatch(batch []int64, authCookie string) {
+	body, _ := json.Marshal(map[string]any{"userIds": batch})
 	req, err := http.NewRequest(http.MethodPost, m.presenceURL, bytes.NewReader(body))
 	if err != nil {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if authCookie != "" {
+		req.Header.Set("Cookie", ".ROBLOSECURITY="+authCookie)
+	}
 	resp, err := m.http.Do(req)
 	if err != nil {
 		return
@@ -559,19 +591,28 @@ func (m *Manager) PollPresence(userIDs []int64) {
 		return
 	}
 
+	nowStr := time.Now().Format("15:04:05")
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, up := range parsed.UserPresences {
 		t := m.getOrCreateLocked("", up.UserID)
 		t.PresenceType = up.UserPresenceType
-		if up.LastLocation != "" {
-			t.LastLocation = up.LastLocation
-		}
-		if up.PlaceID != nil && *up.PlaceID > 0 {
-			t.PlaceID = strconv.FormatInt(*up.PlaceID, 10)
-		}
-		if up.GameID != "" {
-			t.ServerJobID = up.GameID
+		t.PresenceUpdatedAt = nowStr
+		if up.UserPresenceType == 0 {
+			// Explicitly offline: clear stale in-game location so UI reflects OFFLINE accurately!
+			t.LastLocation = ""
+			t.PlaceID = ""
+			t.ServerJobID = ""
+		} else {
+			if up.LastLocation != "" {
+				t.LastLocation = up.LastLocation
+			}
+			if up.PlaceID != nil && *up.PlaceID > 0 {
+				t.PlaceID = strconv.FormatInt(*up.PlaceID, 10)
+			}
+			if up.GameID != "" {
+				t.ServerJobID = up.GameID
+			}
 		}
 	}
 }

@@ -1,4 +1,4 @@
-# HLMANAGER (RoScale64 v2.5)
+# HLMANAGER (RoScale64 v2.6)
 
 > **Download Aplikasi Siap Pakai (Windows x64):**
 > Buka halaman **[GitHub Releases (Latest)](https://github.com/pernanplanc08/HLMANAGER/releases/latest)** lalu unduh langsung **`RoScale64.exe`** atau **`HLMANAGER-win64.zip`** di bagian **Assets**.
@@ -7,23 +7,24 @@
 
 ---
 
-## Fitur Utama (v2.5)
+## Fitur Utama (v2.6)
 
+- **⚡ Status Akun Real-Time & Akurat (`OFFLINE` = Benar-Benar OFF):**
+  - Tidak ada lagi status `ACTIVE` yang membingungkan: akun dengan cookie valid yang sedang tidak jalan sekarang tegas bertanda **`○ OFFLINE`**.
+  - **Authenticated Batch Roblox Presence API:** Polling otomatis tiap 10 detik (chunk 50 user/batch) memakai cookie valid dari brankas + trigger instan saat Unlock/Launch/Close, mendeteksi **`ONLINE WEB`**, **`IN-GAME (EXT)`**, **`RUNNING`**, **`FARMING`**, **`BOOTING`**, **`GHOST AFK`**, **`WARNING`**, dan **`DEAD COOKIE`**.
+  - Refresh dashboard **1,5 detik** + opsi **Auto-Rejoin Watchdog** (default OFF) yang otomatis meluncurkan ulang akun jika crash/disconnect >20 detik (tidak aktif untuk akun yang ditutup manual).
+- **📂 Penyimpanan Transparan & Auto-Portable Mode (`.\data\`):**
+  - Default menyimpan data terenkripsi di `%LOCALAPPDATA%\RoScale64\vault.enc.json` (sehingga update `.exe` tidak menghapus akun).
+  - **Auto-Portable Mode:** Jika ada folder `.\data\` atau file `portable.mode` di sebelah `RoScale64.exe`, aplikasi otomatis menyimpan semua data di `.\data\`.
+  - Di tab **🔒 Keamanan & Enkripsi**, tersedia tombol 1-klik **`📂 Buka Folder Data`**, **`📦 Pindah ke Portable (.\data\)`**, **`⬇ Backup (.enc.json)`**, dan **`⬆ Restore Backup`**.
 - **🔒 Enkripsi Brankas Cookie Lokal (Master Passcode + AES-256-GCM):**
   - Saat dibuka, aplikasi menampilkan **Lock Screen** untuk memasukkan **Kode Enkripsi Lokal** (pertama kali buka akan diminta membuat passcode).
-  - Seluruh brankas akun & grup disimpan terenkripsi dalam `%LOCALAPPDATA%\RoScale64\vault.enc.json` menggunakan **PBKDF2-HMAC-SHA256 (310.000 iterasi + 16-byte random salt)** + **AES-256-GCM (12-byte random nonce + AAD)**.
-  - **Migrasi Otomatis dari v2.4:** Brankas lama (`accounts-vault.json`) otomatis dimigrasi aman ke `vault.enc.json` lalu file lama ditimpa nol & dihapus.
-  - **Proteksi Runtime:** Kunci AES di-zeroing dari RAM saat dikunci (`🔒 Lock`), anti brute-force backoff, **Auto-Lock Idle**, **Ubah Passcode**, dan **konfirmasi passcode sebelum Export Cookie**.
-- **🔎 Pencarian Username Single & Bulk Search:**
-  - **Single Search:** Cari real-time berdasarkan `username`, `displayName`, `userId`, `note`, `group`, maupun `PID`.
-  - **Bulk Search:** Tempel puluhan/ratusan username sekaligus (baris baru, koma, spasi, atau `username:pass`), pilih **Exact Match** atau **Contains**, lihat jumlah **Ditemukan vs Tidak Ditemukan** (bisa salin daftar *missing*), lalu 1-klik **Filter Tabel** atau **Centang Semua Hasil** untuk langsung Launch / Move Group / Check / Export.
-- **📁 Account Groups / Tim:**
-  - Buat, ubah nama/warna, dan setel **Default Place ID & Job ID** per grup.
-  - Bar tab filter grup, tampilan **Collapsible Grouped Table**, pindah grup massal (**`Move Group`**), serta **`▶ Launch Grup`** 1-klik.
-- **⚡ Direct Auth-Ticket Wave-Launch & Auto-Reattach:**
-  - Multi-Instance Mutex otomatis saat startup (`CreateMutexW` pada `ROBLOX_singletonEvent` & `ROBLOX_singletonMutex`), 25s startup warmup guard agar tidak freeze, dan auto-reattach PID tanpa relaunch.
-- **📊 Deskripsi & Telemetry ala Horse Manager + Optimizer Windows x64:**
-  - Mendukung `POST /api/telemetry`, Recursive JSON Folder Watcher, log resmi Roblox, Presence API, serta CPU Hard-Cap, EcoQoS, E-Core Pinning, Working Set Trim, Kernel Page Combining/Standby Sweep (Admin), Pagefile Manager, Ultra-Micro Grid (`240×150`), Ghost AFK Mode, Smooth Plastic, Dual-GPU Switch, dan WASAPI Mute.
+  - Seluruh brankas akun & grup disimpan terenkripsi menggunakan **PBKDF2-HMAC-SHA256 (310.000 iterasi + 16-byte random salt)** + **AES-256-GCM (12-byte random nonce + AAD)**, zeroing kunci di RAM saat dikunci, anti brute-force backoff, **Auto-Lock Idle**, dan konfirmasi passcode sebelum Export Cookie.
+- **🔎 Pencarian Username Single & Bulk Search (Auto-Detect Multi-Line Paste):**
+  - **Tempel daftar ke bawah langsung di kotak pencarian atas** -> otomatis membuka **Bulk Search** dan langsung mencari!
+  - Lihat daftar **Ditemukan (`Salin Ditemukan`)** vs **Tidak Ditemukan (`Salin Daftar Missing`)**, lalu 1-klik **Filter Tabel** atau **Centang Semua Hasil**.
+- **📁 Account Groups / Tim, Direct Wave-Launch & Optimizer Windows x64:**
+  - Group warna + Default Place/Job ID, Multi-Instance Mutex saat startup, 25s warmup guard, Auto-Reattach PID, Deskripsi ala Horse Manager, CPU Hard-Cap, EcoQoS, E-Core Pinning, Working Set Trim, Kernel RAM Sweep (Admin), Pagefile Manager, Ultra-Micro Grid (`240×150`), Ghost AFK, Smooth Plastic, Dual-GPU Switch, dan WASAPI Mute.
 
 ---
 

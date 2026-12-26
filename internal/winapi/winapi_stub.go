@@ -41,3 +41,4 @@ func RegDeleteHKCUValue(subKey, valueName string) error             { return nil
 func RegReadHKLMStringList(subKey, valueName string) ([]string, error) { return nil, fmt.Errorf("hanya tersedia di Windows") }
 func RegWriteHKLMMultiSZ(subKey, valueName string, values []string) error { return fmt.Errorf("hanya tersedia di Windows") }
 func OpenDesktopApp(url string)                                     {}
+func OpenFolderInExplorer(dir string) error                         { return fmt.Errorf("hanya tersedia di Windows") }

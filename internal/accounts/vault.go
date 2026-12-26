@@ -117,6 +117,7 @@ type Vault struct {
 	http       *http.Client
 
 	mu             sync.Mutex
+	isPortable     bool
 	cryptoSess     *vaultcrypto.DerivedSession
 	failedAttempts int
 	backoffUntil   time.Time
@@ -124,6 +125,10 @@ type Vault struct {
 	records        []AccountRecord
 	groups         []GroupRecord
 	bindings       map[string]*runtimeBinding // accountID -> bound PID
+	lastTargets    map[string]DirectWaveRequest
+	disconnectedAt map[string]time.Time
+	lastRejoinAt   map[string]time.Time
+	rejoinStopCh   chan struct{}
 
 	waveMu     sync.Mutex
 	wave       DirectWaveStatus
@@ -139,21 +144,31 @@ type Vault struct {
 
 func NewVault(appDir string, store *config.Store, engine *optimizer.Engine, holder *mutex.Holder) *Vault {
 	v := &Vault{
-		path:          filepath.Join(appDir, "accounts-vault.json"),
-		encPath:       filepath.Join(appDir, "vault.enc.json"),
-		bindPath:      filepath.Join(appDir, "runtime-bindings.json"),
-		groupsPath:    filepath.Join(appDir, "account-groups.json"),
-		store:         store,
-		engine:        engine,
-		holder:        holder,
-		http:          &http.Client{Timeout: 12 * time.Second},
-		bindings:      make(map[string]*runtimeBinding),
-		authCheckURL:  "https://users.roblox.com/v1/users/authenticated",
-		authTicketURL: "https://auth.roblox.com/v1/authentication-ticket",
+		path:           filepath.Join(appDir, "accounts-vault.json"),
+		encPath:        filepath.Join(appDir, "vault.enc.json"),
+		bindPath:       filepath.Join(appDir, "runtime-bindings.json"),
+		groupsPath:     filepath.Join(appDir, "account-groups.json"),
+		store:          store,
+		engine:         engine,
+		holder:         holder,
+		http:           &http.Client{Timeout: 12 * time.Second},
+		bindings:       make(map[string]*runtimeBinding),
+		lastTargets:    make(map[string]DirectWaveRequest),
+		disconnectedAt: make(map[string]time.Time),
+		lastRejoinAt:   make(map[string]time.Time),
+		rejoinStopCh:   make(chan struct{}),
+		authCheckURL:   "https://users.roblox.com/v1/users/authenticated",
+		authTicketURL:  "https://auth.roblox.com/v1/authentication-ticket",
 	}
 	// Vault starts LOCKED until user enters local passcode via SetupPasscode() or Unlock().
 	_ = v.loadBindings()
 	return v
+}
+
+func (v *Vault) SetPortable(portable bool) {
+	v.mu.Lock()
+	v.isPortable = portable
+	v.mu.Unlock()
 }
 
 func (v *Vault) loadBindings() error {
@@ -601,6 +616,27 @@ func (v *Vault) AllUserIDs() []int64 {
 	return ids
 }
 
+// AnyValidCookie returns one valid .ROBLOSECURITY cookie from the unlocked vault
+// so the Roblox Presence API returns accurate real-time online/in-game/offline status.
+func (v *Vault) AnyValidCookie() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.cryptoSess == nil {
+		return ""
+	}
+	for _, r := range v.records {
+		if r.BaseStatus == "active" && r.CookiePlain != "" {
+			return r.CookiePlain
+		}
+	}
+	for _, r := range v.records {
+		if r.BaseStatus != "dead" && r.CookiePlain != "" {
+			return r.CookiePlain
+		}
+	}
+	return ""
+}
+
 // ListWithLiveState merges stored vault records with live Roblox process & game telemetry.
 func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 	clients := v.engine.ListClients()
@@ -706,7 +742,7 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			av.Telemetry = v.tele.Get(r.Username, r.UserID, av.PID)
 		}
 
-		// Determine status
+		// Determine accurate real-time status (OFFLINE means genuinely off, never misleading "ACTIVE")
 		switch {
 		case live != nil && av.UptimeSec < 25:
 			av.Status = "running"
@@ -741,7 +777,7 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			if av.Telemetry.HasCurrency {
 				av.StatusLabel = "FARMING"
 			} else {
-				av.StatusLabel = "IN-GAME"
+				av.StatusLabel = "IN-GAME (EXT)"
 			}
 			counts.Running++
 		case r.BaseStatus == "dead":
@@ -752,20 +788,20 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			av.Status = "warning"
 			av.StatusLabel = "WARNING"
 			counts.Warning++
+		case av.Telemetry != nil && av.Telemetry.PresenceType == 1:
+			av.Status = "active"
+			av.StatusLabel = "ONLINE WEB"
+			counts.Active++
 		default:
 			av.Status = "active"
-			if r.BaseStatus == "unchecked" {
-				av.StatusLabel = "READY"
-			} else {
-				av.StatusLabel = "ACTIVE"
-			}
+			av.StatusLabel = "OFFLINE"
 			counts.Active++
 		}
 		views = append(views, av)
 	}
 
 	sort.SliceStable(views, func(i, j int) bool {
-		// Running / Sleep first, then Active, Warning, Dead
+		// Running / Sleep first, then Offline/OnlineWeb, Warning, Dead
 		order := map[string]int{"running": 0, "sleep": 1, "active": 2, "warning": 3, "dead": 4}
 		if order[views[i].Status] != order[views[j].Status] {
 			return order[views[i].Status] < order[views[j].Status]
@@ -1066,6 +1102,17 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 		v.wave.Phase = fmt.Sprintf("Menunggu proses %s muncul...", rec.Username)
 		v.waveMu.Unlock()
 
+		// Record target for optional Auto-Rejoin Watchdog
+		v.mu.Lock()
+		v.lastTargets[accID] = DirectWaveRequest{
+			AccountIDs:  []string{accID},
+			PlaceID:     req.PlaceID,
+			JobID:       req.JobID,
+			PrivateCode: req.PrivateCode,
+		}
+		delete(v.disconnectedAt, accID)
+		v.mu.Unlock()
+
 		// Wait up to 18s for new RobloxPlayerBeta PID to spawn, then let it boot at FULL speed!
 		// Background optimizer will smoothly apply CPU Cap / EcoQoS / Trim RAM after StartupGraceSec (25s).
 		newPID := v.waitForNewPID(ctx, beforePIDs, 18*time.Second)
@@ -1105,8 +1152,122 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 		}
 	}
 
+	if v.tele != nil {
+		v.tele.TriggerPresenceNow()
+	}
 	v.setWavePhase("Direct Cookie Wave-Launch selesai!", "")
 	v.engine.Log("info", "Direct Cookie Wave-Launch selesai.")
+}
+
+// MarkManuallyClosed removes an account from Auto-Rejoin Watchdog when the user closes its window intentionally.
+func (v *Vault) MarkManuallyClosed(pid uint32) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for accID, b := range v.bindings {
+		if b.PID == pid {
+			delete(v.lastTargets, accID)
+			delete(v.disconnectedAt, accID)
+			delete(v.bindings, accID)
+		}
+	}
+	v.saveBindingsLocked()
+}
+
+// MarkAllManuallyClosed clears Auto-Rejoin targets when the user clicks Close All Roblox.
+func (v *Vault) MarkAllManuallyClosed() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.lastTargets = make(map[string]DirectWaveRequest)
+	v.disconnectedAt = make(map[string]time.Time)
+	v.bindings = make(map[string]*runtimeBinding)
+	v.saveBindingsLocked()
+}
+
+// StartAutoRejoinLoop runs a lightweight opt-in watchdog (default OFF) that relaunches
+// previously launched accounts if their Roblox process crashes or hits a disconnect error for >20s.
+func (v *Vault) StartAutoRejoinLoop() {
+	go func() {
+		tick := time.NewTicker(10 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-v.rejoinStopCh:
+				return
+			case <-tick.C:
+				v.checkAutoRejoinTick()
+			}
+		}
+	}()
+}
+
+func (v *Vault) StopAutoRejoinLoop() {
+	select {
+	case <-v.rejoinStopCh:
+	default:
+		close(v.rejoinStopCh)
+	}
+}
+
+func (v *Vault) checkAutoRejoinTick() {
+	if !v.store.Get().AutoRejoinEnabled || !v.IsUnlocked() || v.GetWaveStatus().Running {
+		return
+	}
+	views, _ := v.ListWithLiveState()
+	viewByID := make(map[string]AccountView, len(views))
+	for _, av := range views {
+		viewByID[av.ID] = av
+	}
+
+	now := time.Now()
+	var toRejoin *DirectWaveRequest
+	var killPID uint32
+	var targetName string
+
+	v.mu.Lock()
+	for accID, req := range v.lastTargets {
+		av, ok := viewByID[accID]
+		if !ok || av.Status == "dead" {
+			delete(v.lastTargets, accID)
+			delete(v.disconnectedAt, accID)
+			continue
+		}
+		hasLogErr := av.PID != 0 && av.Telemetry != nil && av.Telemetry.LogError != ""
+		isDown := (av.PID == 0 && (av.Telemetry == nil || av.Telemetry.PresenceType != 2)) || hasLogErr
+		if !isDown {
+			delete(v.disconnectedAt, accID)
+			continue
+		}
+		firstDown, exists := v.disconnectedAt[accID]
+		if !exists {
+			v.disconnectedAt[accID] = now
+			continue
+		}
+		if now.Sub(firstDown) < 20*time.Second {
+			continue
+		}
+		if last, ok := v.lastRejoinAt[accID]; ok && now.Sub(last) < 60*time.Second {
+			continue
+		}
+		cp := req
+		toRejoin = &cp
+		if hasLogErr {
+			killPID = av.PID
+		}
+		targetName = av.Username
+		v.lastRejoinAt[accID] = now
+		delete(v.disconnectedAt, accID)
+		break // Rejoin one account at a time via Wave-Launch safety queue
+	}
+	v.mu.Unlock()
+
+	if toRejoin != nil {
+		if killPID != 0 {
+			_ = v.engine.ClosePID(killPID)
+			time.Sleep(1500 * time.Millisecond)
+		}
+		v.engine.Log("warn", "Auto-Rejoin Watchdog: %s terdeteksi offline/disconnect >20 dtk -> meluncurkan ulang ke Place %s.", targetName, toRejoin.PlaceID)
+		_ = v.StartDirectWave(*toRejoin)
+	}
 }
 
 func (v *Vault) waitSystemCalm(ctx context.Context, cfg config.Config) error {

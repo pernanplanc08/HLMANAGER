@@ -257,10 +257,24 @@ body {
   letter-spacing: 0.4px;
 }
 .st-active { color: var(--green); }
+.st-offline { color: #94a3b8; }
+.st-web { color: #34d399; }
 .st-running { color: var(--cyan); }
 .st-sleep { color: var(--purple); }
 .st-warning { color: var(--amber); }
 .st-dead { color: var(--red); }
+
+.storage-path-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: #cbd5e1;
+  word-break: break-all;
+  margin-top: 6px;
+}
 
 .desc-line {
   display: flex;

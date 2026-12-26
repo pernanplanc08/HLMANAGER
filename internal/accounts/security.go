@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,17 +14,20 @@ import (
 	"roscale64/internal/winapi"
 )
 
-// VaultSecurityStatus reports lock/setup/migration state to the UI Lock Screen.
+// VaultSecurityStatus reports lock/setup/migration/storage state to the UI.
 type VaultSecurityStatus struct {
-	Initialized     bool   `json:"initialized"`
-	Unlocked        bool   `json:"unlocked"`
-	NeedsSetup      bool   `json:"needsSetup"`
-	NeedsMigration  bool   `json:"needsMigration"`
-	LegacyCount     int    `json:"legacyCount"`
-	FailedAttempts  int    `json:"failedAttempts"`
-	LockedUntilSec  int    `json:"lockedUntilSec"`
-	AutoLockMinutes int    `json:"autoLockMinutes"`
-	CipherInfo      string `json:"cipherInfo"`
+	Initialized       bool   `json:"initialized"`
+	Unlocked          bool   `json:"unlocked"`
+	NeedsSetup        bool   `json:"needsSetup"`
+	NeedsMigration    bool   `json:"needsMigration"`
+	LegacyCount       int    `json:"legacyCount"`
+	FailedAttempts    int    `json:"failedAttempts"`
+	LockedUntilSec    int    `json:"lockedUntilSec"`
+	AutoLockMinutes   int    `json:"autoLockMinutes"`
+	AutoRejoinEnabled bool   `json:"autoRejoinEnabled"`
+	StorageDir        string `json:"storageDir"`
+	IsPortable        bool   `json:"isPortable"`
+	CipherInfo        string `json:"cipherInfo"`
 }
 
 type encryptedVaultPayload struct {
@@ -88,17 +92,21 @@ func (v *Vault) SecurityStatus() VaultSecurityStatus {
 	if time.Now().Before(v.backoffUntil) {
 		remSec = int(time.Until(v.backoffUntil).Seconds()) + 1
 	}
+	cfg := v.store.Get()
 
 	return VaultSecurityStatus{
-		Initialized:     hasEnc,
-		Unlocked:        v.cryptoSess != nil,
-		NeedsSetup:      !hasEnc,
-		NeedsMigration:  !hasEnc && legacyCnt > 0,
-		LegacyCount:     legacyCnt,
-		FailedAttempts:  v.failedAttempts,
-		LockedUntilSec:  remSec,
-		AutoLockMinutes: v.store.Get().AutoLockMinutes,
-		CipherInfo:      "PBKDF2-HMAC-SHA256 (310k) + AES-256-GCM",
+		Initialized:       hasEnc,
+		Unlocked:          v.cryptoSess != nil,
+		NeedsSetup:        !hasEnc,
+		NeedsMigration:    !hasEnc && legacyCnt > 0,
+		LegacyCount:       legacyCnt,
+		FailedAttempts:    v.failedAttempts,
+		LockedUntilSec:    remSec,
+		AutoLockMinutes:   cfg.AutoLockMinutes,
+		AutoRejoinEnabled: cfg.AutoRejoinEnabled,
+		StorageDir:        filepath.Dir(v.encPath),
+		IsPortable:        v.isPortable,
+		CipherInfo:        "PBKDF2-HMAC-SHA256 (310k) + AES-256-GCM",
 	}
 }
 
@@ -161,6 +169,9 @@ func (v *Vault) SetupPasscode(passcode string) (migrated int, err error) {
 	}
 
 	v.engine.Log("info", "Brankas AES-256-GCM berhasil dibuat (%d akun lama dimigrasi aman).", len(migratedRecs))
+	if v.tele != nil {
+		v.tele.TriggerPresenceNow()
+	}
 	return len(migratedRecs), nil
 }
 
@@ -219,6 +230,9 @@ func (v *Vault) Unlock(passcode string) error {
 	v.backoffUntil = time.Time{}
 	v.lastActivity = time.Now()
 	v.engine.Log("info", "Brankas berhasil dibuka (%d akun, %d grup).", len(v.records), len(v.groups))
+	if v.tele != nil {
+		v.tele.TriggerPresenceNow()
+	}
 	return nil
 }
 
@@ -232,6 +246,102 @@ func (v *Vault) Lock() {
 	}
 	v.records = nil
 	v.groups = nil
+}
+
+// ReadEncryptedBackup returns the raw encrypted vault.enc.json bytes for safe offline backup.
+func (v *Vault) ReadEncryptedBackup() ([]byte, error) {
+	v.mu.Lock()
+	encPath := v.encPath
+	v.mu.Unlock()
+	raw, err := os.ReadFile(encPath)
+	if err != nil {
+		return nil, fmt.Errorf("file brankas belum ada: %w", err)
+	}
+	return raw, nil
+}
+
+// RestoreEncryptedBackup validates an encrypted vault envelope, atomically replaces vault.enc.json,
+// and locks the vault so the user immediately unlocks it with that backup's passcode.
+func (v *Vault) RestoreEncryptedBackup(raw []byte) error {
+	var env vaultcrypto.Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return fmt.Errorf("file backup bukan JSON valid: %v", err)
+	}
+	if env.Version != vaultcrypto.CurrentVersion || env.KDF != vaultcrypto.DefaultKDF {
+		return fmt.Errorf("format backup tidak didukung (v%d / %s)", env.Version, env.KDF)
+	}
+	if env.Iterations < 10000 {
+		return fmt.Errorf("iterasi KDF backup tidak valid")
+	}
+	salt, err := base64.StdEncoding.DecodeString(env.SaltB64)
+	if err != nil || len(salt) < vaultcrypto.SaltSize {
+		return fmt.Errorf("salt backup tidak valid")
+	}
+	nonce, err := base64.StdEncoding.DecodeString(env.NonceB64)
+	if err != nil || len(nonce) != vaultcrypto.NonceSize {
+		return fmt.Errorf("nonce backup tidak valid")
+	}
+	ct, err := base64.StdEncoding.DecodeString(env.CiphertextB64)
+	if err != nil || len(ct) < 16 {
+		return fmt.Errorf("ciphertext backup tidak valid")
+	}
+
+	v.mu.Lock()
+	encPath := v.encPath
+	v.mu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(encPath), 0o755); err != nil {
+		return err
+	}
+	if err := vaultcrypto.WriteEnvelopeAtomic(encPath, env); err != nil {
+		return err
+	}
+	v.Lock()
+	v.engine.Log("info", "Backup brankas terenkripsi berhasil di-restore. Masukkan kode enkripsi backup untuk membuka.")
+	return nil
+}
+
+// MigrateToPortable copies vault, config, and bindings to <exeDir>/data and writes <exeDir>/portable.mode.
+func (v *Vault) MigrateToPortable(exeDir string) (string, error) {
+	if strings.TrimSpace(exeDir) == "" {
+		return "", fmt.Errorf("folder executable tidak valid")
+	}
+	targetDir := filepath.Join(exeDir, "data")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return "", fmt.Errorf("gagal membuat folder portable %s: %v", targetDir, err)
+	}
+
+	v.mu.Lock()
+	srcDir := filepath.Dir(v.encPath)
+	v.mu.Unlock()
+
+	if filepath.Clean(srcDir) != filepath.Clean(targetDir) {
+		files := []string{"vault.enc.json", "roscale64-config.json", "runtime-bindings.json"}
+		for _, name := range files {
+			src := filepath.Join(srcDir, name)
+			data, err := os.ReadFile(src)
+			if err != nil {
+				continue
+			}
+			dst := filepath.Join(targetDir, name)
+			perm := os.FileMode(0o644)
+			if name == "vault.enc.json" {
+				perm = 0o600
+			}
+			if err := os.WriteFile(dst, data, perm); err != nil {
+				return "", fmt.Errorf("gagal menyalin %s ke portable: %v", name, err)
+			}
+		}
+	}
+
+	markerPath := filepath.Join(exeDir, "portable.mode")
+	markerNote := "HLMANAGER Portable Mode active — data stored in .\\data\\\n"
+	if err := os.WriteFile(markerPath, []byte(markerNote), 0o644); err != nil {
+		return "", fmt.Errorf("gagal membuat penanda portable.mode: %v", err)
+	}
+
+	v.engine.Log("info", "Migrasi ke Mode Portable selesai (%s). Restart aplikasi untuk memakai folder baru secara penuh.", targetDir)
+	return targetDir, nil
 }
 
 // VerifyPasscode validates the passcode against vault.enc.json without changing state (used for Export & ChangePasscode).

@@ -23,14 +23,25 @@ import (
 	"roscale64/internal/winapi"
 )
 
-func resolveAppDir() string {
+func resolveAppDir() (string, bool) {
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		portableData := filepath.Join(exeDir, "data")
+		portableFlag := filepath.Join(exeDir, "portable.mode")
+		if info, err := os.Stat(portableData); err == nil && info.IsDir() {
+			return portableData, true
+		}
+		if _, err := os.Stat(portableFlag); err == nil {
+			return portableData, true
+		}
+	}
 	if base := os.Getenv("LOCALAPPDATA"); base != "" {
-		return filepath.Join(base, "RoScale64")
+		return filepath.Join(base, "RoScale64"), false
 	}
 	if exe, err := os.Executable(); err == nil {
-		return filepath.Join(filepath.Dir(exe), "data")
+		return filepath.Join(filepath.Dir(exe), "data"), true
 	}
-	return "."
+	return ".", true
 }
 
 func main() {
@@ -38,7 +49,7 @@ func main() {
 	noOpen := flag.Bool("no-open", false, "Jangan buka jendela aplikasi secara otomatis")
 	flag.Parse()
 
-	appDir := resolveAppDir()
+	appDir, isPortable := resolveAppDir()
 	_ = os.MkdirAll(appDir, 0o755)
 
 	store := config.NewStore(appDir)
@@ -55,6 +66,7 @@ func main() {
 	holder := mutex.NewHolder()
 	tele := telemetry.NewManager(store)
 	vault := accounts.NewVault(appDir, store, engine, holder)
+	vault.SetPortable(isPortable)
 	vault.SetTelemetry(tele)
 	bridge := rambridge.NewBridge(store, engine)
 
@@ -65,7 +77,8 @@ func main() {
 		engine.Log("info", "Multi-Instance Mutex aktif saat startup (EventOwned=%v, Conflict=%v).", st.EventOwned, st.Conflict)
 	}
 	engine.StartBackgroundLoop()
-	tele.Start(vault.AllUserIDs, func() []uint32 {
+	vault.StartAutoRejoinLoop()
+	tele.Start(vault.AllUserIDs, vault.AnyValidCookie, func() []uint32 {
 		clients := engine.ListClients()
 		pids := make([]uint32, 0, len(clients))
 		for _, c := range clients {
@@ -73,10 +86,15 @@ func main() {
 		}
 		return pids
 	})
-	engine.Log("info", "HLMANAGER (RoScale64) v2.5 aktif (Admin=%v, CPU Threads=%d, Hybrid=%v).",
-		winapi.IsAdmin(), engine.Snapshot().CpuTopology.TotalLogical, engine.Snapshot().CpuTopology.IsHybrid)
+	modeLabel := "AppData"
+	if isPortable {
+		modeLabel = "Portable"
+	}
+	engine.Log("info", "HLMANAGER (RoScale64) v2.6 aktif (Mode=%s, Dir=%s, Admin=%v, CPU Threads=%d, Hybrid=%v).",
+		modeLabel, appDir, winapi.IsAdmin(), engine.Snapshot().CpuTopology.TotalLogical, engine.Snapshot().CpuTopology.IsHybrid)
 
 	cleanup := func() {
+		vault.StopAutoRejoinLoop()
 		vault.CancelWave()
 		vault.Lock()
 		bridge.CancelWave()
