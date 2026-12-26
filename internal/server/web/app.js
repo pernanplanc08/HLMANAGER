@@ -460,8 +460,9 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
       parts.push(`<span class="d-item d-purple">🎯 ${escapeHtml(t.quest)}</span>`);
     }
   }
-  const noteLabel = a.note ? escapeHtml(a.note) : "Not set • Main account";
-  parts.push(`<span class="d-item d-muted">✉ ${noteLabel}</span>`);
+  if (a.note) {
+    parts.push(`<span class="d-item d-muted">✉ ${escapeHtml(a.note)}</span>`);
+  }
 
   if (a.pid) {
     parts.push(`<span class="d-sep">|</span>`);
@@ -492,15 +493,21 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
       ? `<button class="btn-xs danger" onclick="remoteClosePid('${escapeJs(a._remoteNode)}', ${a.pid})">Remote Tutup</button>`
       : `<button class="btn-xs play" onclick="remoteLaunchAccount('${escapeJs(a._remoteNode)}', '${escapeJs(a.id)}')">Remote Launch</button>`;
   } else {
+    const showLogBtn = !!(a.pid || a.status === "banned" || a.status === "warning");
+    const logBtn = showLogBtn
+      ? `<button class="btn-xs" onclick="openRobloxLogModal('${a.id}', ${a.pid || 0}, '${escapeJs(a.username)}')" title="Lihat log Roblox terbaru (sanitized, tanpa cookie)">Log</button>`
+      : "";
     actions = a.pid
       ? `
         <button class="btn-xs" onclick="focusPid(${a.pid})">Fokus</button>
         <button class="btn-xs" onclick="trimPid(${a.pid})">Trim</button>
+        ${logBtn}
         <button class="btn-xs" onclick="openMoveGroupModal(['${a.id}'])">Grup</button>
         <button class="btn-xs danger" onclick="closePid(${a.pid})">Tutup</button>
       `
       : `
         <button class="btn-xs play" onclick="launchSingle('${a.id}')">Launch</button>
+        ${logBtn}
         <button class="btn-xs" onclick="openMoveGroupModal(['${a.id}'])">Grup</button>
         <button class="btn-xs" onclick="openEditNoteModal('${a.id}', '${escapeJs(a.note || "")}')">Note</button>
         <button class="btn-xs" onclick="openReplaceCookieModal('${a.id}', '${escapeJs(a.username)}')" title="Ganti cookie tanpa hapus Note & Grup">Cookie</button>
@@ -685,6 +692,8 @@ function hydrateConfigForm(cfg) {
   if (hmux) hmux.checked = cfg.holdMutexOnStartup !== false && !cfg.executorCompanionMode;
   const swd = document.getElementById("cfgStuckWatchdog");
   if (swd) swd.checked = !!cfg.stuckWatchdogEnabled;
+  const acb = document.getElementById("cfgAutoCloseBanned");
+  if (acb) acb.checked = !!cfg.autoCloseBannedEnabled;
   const sfps = document.getElementById("cfgStuckFpsZeroMin");
   if (sfps) sfps.value = cfg.stuckFpsZeroMin || 5;
   const schk = document.getElementById("cfgScheduledCheckHours");
@@ -743,6 +752,8 @@ function collectConfigFromForm() {
   if (alCb) c.autoRecycleOnLeak = !!alCb.checked;
   const swd = document.getElementById("cfgStuckWatchdog");
   if (swd) c.stuckWatchdogEnabled = !c.executorCompanionMode && !!swd.checked;
+  const acb = document.getElementById("cfgAutoCloseBanned");
+  if (acb) c.autoCloseBannedEnabled = !!acb.checked;
   const sfps = document.getElementById("cfgStuckFpsZeroMin");
   if (sfps) c.stuckFpsZeroMin = Math.max(2, Math.min(60, parseInt(sfps.value, 10) || 5));
   const schk = document.getElementById("cfgScheduledCheckHours");
@@ -2576,6 +2587,168 @@ document.addEventListener("keydown", (e) => {
     }
   }
 });
+
+async function actionCloseStuck() {
+  if (!confirm("Tutup semua jendela Roblox yang berstatus BANNED (600) atau NOT IN-GAME / Disconnect? Akun sehat yang sedang running tidak akan disentuh.")) return;
+  const r = await api("/api/accounts/close-stuck", {});
+  if (r.ok) {
+    if (r.closed > 0) {
+      toast(`Menutup ${r.closed} jendela stuck/banned (${(r.names || []).join(", ")}).`);
+    } else {
+      toast("Tidak ada jendela Banned atau NOT IN-GAME yang perlu ditutup.");
+    }
+    pollStatus();
+  }
+}
+
+let activeRobloxLogTarget = null;
+let latestRobloxLogText = "";
+
+async function openRobloxLogModal(accId, pid, username) {
+  activeRobloxLogTarget = { accId, pid, username };
+  const titleEl = document.getElementById("robloxLogTitle");
+  if (titleEl) titleEl.textContent = `📄 Log Roblox — ${username || "Akun"}${pid ? ` (PID ${pid})` : ""}`;
+  openModal("modalRobloxLog");
+  await refreshRobloxLogModal();
+}
+
+async function refreshRobloxLogModal() {
+  if (!activeRobloxLogTarget) return;
+  const box = document.getElementById("robloxLogBox");
+  const meta = document.getElementById("robloxLogFileMeta");
+  if (box) box.textContent = "Memuat 60 baris terakhir log Roblox...";
+  const q = new URLSearchParams();
+  if (activeRobloxLogTarget.accId) q.set("id", activeRobloxLogTarget.accId);
+  if (activeRobloxLogTarget.pid) q.set("pid", String(activeRobloxLogTarget.pid));
+  const r = await api(`/api/accounts/roblox-log?${q.toString()}`);
+  if (!r.ok) {
+    if (box) box.textContent = "Gagal membaca log: " + (r.error || "tidak diketahui");
+    return;
+  }
+  if (meta) {
+    meta.textContent = r.file
+      ? `File: ${r.file}${r.pid ? ` • PID ${r.pid}` : ""} (otomatis disensor dari cookie/token)`
+      : "Belum ada file log Roblox yang cocok untuk akun/PID ini.";
+  }
+  const lines = Array.isArray(r.lines) ? r.lines : [];
+  latestRobloxLogText = lines.join("\n");
+  if (box) {
+    box.textContent = lines.length > 0
+      ? latestRobloxLogText
+      : "Log kosong atau belum terdeteksi di %LOCALAPPDATA%\\Roblox\\logs.";
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+async function copyRobloxLogModal() {
+  if (!latestRobloxLogText) {
+    toast("Belum ada isi log untuk disalin.", true);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(latestRobloxLogText);
+    toast("Isi log Roblox (sanitized) disalin ke clipboard.");
+  } catch (_) {
+    toast("Gagal menyalin ke clipboard.", true);
+  }
+}
+
+function buildAutoExecLua(currencyKey) {
+  const customKey = String(currencyKey || "").trim().replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const port = (currentConfig && currentConfig.port) ? currentConfig.port : 17964;
+  return `-- HLMANAGER v3.2 AutoExec Telemetry (100% Lokal, Zero-Cookie)
+-- Simpan file ini sebagai hlmanager_telemetry.lua di folder autoexec executor Anda (mis. Volt/autoexec)
+if getgenv and getgenv()._HLM_TELE_RUNNING then return end
+if getgenv then getgenv()._HLM_TELE_RUNNING = true end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local req = (syn and syn.request) or http_request or request or (fluxus and fluxus.request)
+if not req then return end
+
+local CUSTOM_KEY = "${customKey}"
+local FALLBACK_KEYS = { "rain", "coins", "coin", "cash", "money", "gold", "gems", "beli", "yen", "points", "balance" }
+local fpsSamples, fpsCount = 0, 0
+RunService.RenderStepped:Connect(function(dt)
+    if dt > 0 and dt < 1 then
+        fpsSamples = fpsSamples + (1 / dt)
+        fpsCount = fpsCount + 1
+    end
+end)
+
+local function readStats(plr)
+    local ls = plr:FindFirstChild("leaderstats")
+    if not ls then return nil, nil, nil end
+    local currVal, currName, lvlVal = nil, nil, nil
+    for _, ch in ipairs(ls:GetChildren()) do
+        if ch:IsA("IntValue") or ch:IsA("NumberValue") then
+            local low = string.lower(ch.Name)
+            if low == "level" or low == "lvl" or low == "lv" then
+                lvlVal = ch.Value
+            elseif CUSTOM_KEY ~= "" and low == string.lower(CUSTOM_KEY) then
+                currVal, currName = ch.Value, ch.Name
+            elseif currVal == nil then
+                for _, k in ipairs(FALLBACK_KEYS) do
+                    if string.find(low, k, 1, true) then
+                        currVal, currName = ch.Value, ch.Name
+                        break
+                    end
+                end
+            end
+        end
+    end
+    return currVal, currName, lvlVal
+end
+
+task.spawn(function()
+    local plr = Players.LocalPlayer or Players.PlayerAdded:Wait()
+    while true do
+        task.wait(10)
+        local fps = fpsCount > 0 and math.floor((fpsSamples / fpsCount) + 0.5) or 0
+        fpsSamples, fpsCount = 0, 0
+        local currVal, currName, lvlVal = readStats(plr)
+        local payload = {
+            username = plr.Name,
+            userId = plr.UserId,
+            fps = fps,
+        }
+        if currVal ~= nil then
+            payload.currency = currVal
+            payload.currencyLabel = currName
+        end
+        if lvlVal ~= nil then
+            payload.level = lvlVal
+        end
+        pcall(function()
+            req({
+                Url = "http://127.0.0.1:${port}/api/telemetry",
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = HttpService:JSONEncode(payload),
+            })
+        end)
+    end
+end)
+`;
+}
+
+async function copyAutoExecLua() {
+  const key = document.getElementById("luaCurrencyKey")?.value || "";
+  const lua = buildAutoExecLua(key);
+  try {
+    await navigator.clipboard.writeText(lua);
+    toast("Script AutoExec Lua berhasil disalin! Simpan di folder autoexec executor Anda.");
+  } catch (_) {
+    const box = document.getElementById("teleExampleBox");
+    if (box) {
+      box.value = lua;
+      box.select();
+      document.execCommand("copy");
+      toast("Script AutoExec Lua ditampilkan & disalin.");
+    }
+  }
+}
 
 pollStatus();
 setInterval(pollStatus, 1500);

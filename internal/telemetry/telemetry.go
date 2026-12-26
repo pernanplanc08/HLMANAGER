@@ -18,6 +18,7 @@ import (
 
 	"roscale64/internal/config"
 	"roscale64/internal/optimizer"
+	"roscale64/internal/winapi"
 )
 
 // AccountTelemetry holds Horse-Manager-style rich in-game & client metrics for a single account.
@@ -87,6 +88,7 @@ type LogScanResult struct {
 	ErrorCode   string
 	ErrorKind   string // "banned", "kicked", "reconnect"
 	ErrorReason string
+	LogPath     string
 	UpdatedAt   time.Time
 }
 
@@ -102,6 +104,7 @@ type Manager struct {
 	logByUsername  map[string]*LogScanResult
 	placeNameCache map[string]string
 	placeFetchAt   map[string]time.Time
+	placeCachePath string
 	selfPollAt     map[int64]time.Time
 	cookieLookup   func(int64) string
 	lastFolderScan time.Time
@@ -109,32 +112,101 @@ type Manager struct {
 	stopCh         chan struct{}
 	presenceNowCh  chan struct{}
 
-	presenceURL       string
-	universeAPIURL    string
-	gamesAPIURL       string
-	rateLimitUntil    time.Time
-	rateLimitHits     int
-	lastRateLimitCode int
+	presenceURL        string
+	universeAPIURL     string
+	gamesAPIURL        string
+	placeDetailsAPIURL string
+	rateLimitUntil     time.Time
+	rateLimitHits      int
+	lastRateLimitCode  int
 }
 
 func NewManager(store *config.Store) *Manager {
 	return &Manager{
-		store:          store,
-		http:           &http.Client{Timeout: 8 * time.Second},
-		byUser:         make(map[string]*AccountTelemetry),
-		byUserID:       make(map[int64]*AccountTelemetry),
-		logByPID:       make(map[uint32]*LogScanResult),
-		logByUserID:    make(map[int64]*LogScanResult),
-		logByUsername:  make(map[string]*LogScanResult),
-		placeNameCache: make(map[string]string),
-		placeFetchAt:   make(map[string]time.Time),
-		selfPollAt:     make(map[int64]time.Time),
-		stopCh:         make(chan struct{}),
-		presenceNowCh:  make(chan struct{}, 1),
-		presenceURL:    "https://presence.roblox.com/v1/presence/users",
-		universeAPIURL: "https://apis.roblox.com/universes/v1/places/%s/universe",
-		gamesAPIURL:    "https://games.roblox.com/v1/games?universeIds=%d",
+		store:              store,
+		http:               &http.Client{Timeout: 8 * time.Second},
+		byUser:             make(map[string]*AccountTelemetry),
+		byUserID:           make(map[int64]*AccountTelemetry),
+		logByPID:           make(map[uint32]*LogScanResult),
+		logByUserID:        make(map[int64]*LogScanResult),
+		logByUsername:      make(map[string]*LogScanResult),
+		placeNameCache:     make(map[string]string),
+		placeFetchAt:       make(map[string]time.Time),
+		selfPollAt:         make(map[int64]time.Time),
+		stopCh:             make(chan struct{}),
+		presenceNowCh:      make(chan struct{}, 1),
+		presenceURL:        "https://presence.roblox.com/v1/presence/users",
+		universeAPIURL:     "https://apis.roblox.com/universes/v1/places/%s/universe",
+		gamesAPIURL:        "https://games.roblox.com/v1/games?universeIds=%d",
+		placeDetailsAPIURL: "https://games.roblox.com/v1/games/multiget-place-details?placeIds=%s",
 	}
+}
+
+// SetAppDir enables persistent disk caching of resolved PlaceID -> GameName mappings (place-cache.json).
+func (m *Manager) SetAppDir(appDir string) {
+	if strings.TrimSpace(appDir) == "" {
+		return
+	}
+	p := filepath.Join(appDir, "place-cache.json")
+	m.mu.Lock()
+	m.placeCachePath = p
+	m.mu.Unlock()
+
+	raw, err := os.ReadFile(p)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var cached map[string]string
+	if json.Unmarshal(raw, &cached) != nil {
+		return
+	}
+	m.mu.Lock()
+	for k, v := range cached {
+		if k != "" && v != "" && !isGenericLocation(v) {
+			m.placeNameCache[k] = v
+		}
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) savePlaceCacheSnapshot() {
+	m.mu.RLock()
+	p := m.placeCachePath
+	if p == "" || len(m.placeNameCache) == 0 {
+		m.mu.RUnlock()
+		return
+	}
+	cp := make(map[string]string, len(m.placeNameCache))
+	for k, v := range m.placeNameCache {
+		cp[k] = v
+	}
+	m.mu.RUnlock()
+
+	raw, err := json.MarshalIndent(cp, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := p + ".tmp"
+	if os.WriteFile(tmp, raw, 0o600) == nil {
+		_ = os.Rename(tmp, p)
+	}
+}
+
+// EnsurePlaceName returns the cached game name for placeID if available, or triggers
+// an async PlaceID -> GameName resolution in the background.
+func (m *Manager) EnsurePlaceName(placeID string) string {
+	placeID = strings.TrimSpace(placeID)
+	if placeID == "" {
+		return ""
+	}
+	m.mu.RLock()
+	name := m.placeNameCache[placeID]
+	m.mu.RUnlock()
+	if name != "" {
+		return name
+	}
+	m.resolvePlaceNameAsync(placeID)
+	return ""
 }
 
 // SetCookieLookup registers an optional per-account cookie lookup used for self-presence
@@ -398,6 +470,50 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 	}
 
 	return &out
+}
+
+// GetRawLogTail returns the sanitized last maxLines lines from the matched Roblox log file for a PID or account.
+func (m *Manager) GetRawLogTail(username string, userID int64, pid uint32, maxLines int) (string, []string) {
+	if maxLines <= 0 || maxLines > 150 {
+		maxLines = 60
+	}
+	m.mu.RLock()
+	var lr *LogScanResult
+	if pid > 0 {
+		lr = m.logByPID[pid]
+	}
+	if lr == nil && userID > 0 {
+		lr = m.logByUserID[userID]
+	}
+	if lr == nil && strings.TrimSpace(username) != "" {
+		lr = m.logByUsername[strings.ToLower(strings.TrimSpace(username))]
+	}
+	var logPath string
+	if lr != nil {
+		logPath = lr.LogPath
+	}
+	m.mu.RUnlock()
+
+	if logPath == "" {
+		return "", nil
+	}
+	raw := readHeadAndTail(logPath, 0, 32*1024)
+	if raw == "" {
+		return filepath.Base(logPath), nil
+	}
+	rawLines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var out []string
+	for _, ln := range rawLines {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" {
+			continue
+		}
+		out = append(out, optimizer.SanitizeLogMessage(trimmed))
+	}
+	if len(out) > maxLines {
+		out = out[len(out)-maxLines:]
+	}
+	return filepath.Base(logPath), out
 }
 
 func (m *Manager) FolderStatus() (folder string, hits int, lastScan string) {
@@ -865,56 +981,69 @@ func (m *Manager) resolvePlaceNameAsync(placeID string) {
 	m.placeFetchAt[placeID] = time.Now()
 	uniTpl := m.universeAPIURL
 	gamesTpl := m.gamesAPIURL
+	detailsTpl := m.placeDetailsAPIURL
 	m.mu.Unlock()
 
 	go func() {
-		name := m.fetchPlaceName(placeID, uniTpl, gamesTpl)
+		name := m.fetchPlaceName(placeID, uniTpl, gamesTpl, detailsTpl)
 		if name == "" {
 			return
 		}
 		m.mu.Lock()
 		m.placeNameCache[placeID] = name
 		m.mu.Unlock()
+		m.savePlaceCacheSnapshot()
 	}()
 }
 
-func (m *Manager) fetchPlaceName(placeID, uniTpl, gamesTpl string) string {
+func (m *Manager) fetchPlaceName(placeID, uniTpl, gamesTpl, detailsTpl string) string {
 	uniURL := fmt.Sprintf(uniTpl, placeID)
-	resp, err := m.http.Get(uniURL)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return ""
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
-	var uniResp struct {
-		UniverseID int64 `json:"universeId"`
-	}
-	if json.Unmarshal(raw, &uniResp) != nil || uniResp.UniverseID <= 0 {
-		return ""
+	if resp, err := m.http.Get(uniURL); err == nil {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var uniResp struct {
+				UniverseID int64 `json:"universeId"`
+			}
+			if json.Unmarshal(raw, &uniResp) == nil && uniResp.UniverseID > 0 {
+				gameURL := fmt.Sprintf(gamesTpl, uniResp.UniverseID)
+				if resp2, err2 := m.http.Get(gameURL); err2 == nil {
+					raw2, _ := io.ReadAll(io.LimitReader(resp2.Body, 64*1024))
+					resp2.Body.Close()
+					if resp2.StatusCode == http.StatusOK {
+						var gameResp struct {
+							Data []struct {
+								Name string `json:"name"`
+							} `json:"data"`
+						}
+						if json.Unmarshal(raw2, &gameResp) == nil && len(gameResp.Data) > 0 {
+							if nm := strings.TrimSpace(gameResp.Data[0].Name); nm != "" {
+								return nm
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
-	gameURL := fmt.Sprintf(gamesTpl, uniResp.UniverseID)
-	resp2, err := m.http.Get(gameURL)
-	if err != nil {
-		return ""
+	// Fallback: multiget-place-details
+	if detailsTpl != "" {
+		detURL := fmt.Sprintf(detailsTpl, placeID)
+		if resp3, err3 := m.http.Get(detURL); err3 == nil {
+			raw3, _ := io.ReadAll(io.LimitReader(resp3.Body, 64*1024))
+			resp3.Body.Close()
+			if resp3.StatusCode == http.StatusOK {
+				var det []struct {
+					Name string `json:"name"`
+				}
+				if json.Unmarshal(raw3, &det) == nil && len(det) > 0 {
+					return strings.TrimSpace(det[0].Name)
+				}
+			}
+		}
 	}
-	defer resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK {
-		return ""
-	}
-	raw2, _ := io.ReadAll(io.LimitReader(resp2.Body, 64*1024))
-	var gameResp struct {
-		Data []struct {
-			Name string `json:"name"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(raw2, &gameResp) != nil || len(gameResp.Data) == 0 {
-		return ""
-	}
-	return strings.TrimSpace(gameResp.Data[0].Name)
+	return ""
 }
 
 var (
@@ -923,6 +1052,8 @@ var (
 	reLogUserID      = regexp.MustCompile(`(?i)(?:authenticatedUserId|user_?id)["']?\s*(?:[:=]|%3D)\s*["']?(\d{5,15})`)
 	reLogUsername    = regexp.MustCompile(`(?i)"(?:userName|username)"\s*:\s*"([A-Za-z0-9_]{3,24})"`)
 	reLogErrorCode   = regexp.MustCompile(`(?i)(?:Error\s*Code\s*[:=]|ErrorPrompt[^\r\n]*?\bcode\s*[:=]|GuiService[^\r\n]*?errorCode\s*[:=]|\[FLog::Error\][^\r\n]*?ErrorCode\s*[:=]|รหัสข้อผิดพลาด\s*[:=])\s*(600|601|602|266|267|268|272|273|274|277|278|279|291|292|524|529|773)\b`)
+	reLogBan600Any   = regexp.MustCompile(`(?i)(?:errorCode|Error\s*Code|returnCode|joinError)\s*[:=\s]?\s*(600|601|602)\b`)
+	reLogGameJoinBan = regexp.MustCompile(`(?i)(?:"status"\s*:\s*12\b[^\r\n]{0,220}(?:ban|moderat|600|cheat)|(?:GameJoin|JoinError|JoinScript)[^\r\n]{0,220}(?:"status"\s*:\s*12|600|banned|moderat))`)
 	reLogFLogDisc    = regexp.MustCompile(`(?i)\[FLog::Network\]\s*(?:Client has been disconnected with reason|Lost connection with reason)\s*:\s*([^\r\n]+)`)
 	reLogFsmErr      = regexp.MustCompile(`(?i)Session Transition FSM:\s*Error Occurred`)
 	reLogBanPhrase   = regexp.MustCompile(`(?i)(You were banned (?:by|from) this experience|banned (?:by|from) this experience|avoid an enforcement action|Account Deleted|คุณถูกแบนโดยประสบการณ์นี้)`)
@@ -930,6 +1061,7 @@ var (
 	reLogKickPhrase  = regexp.MustCompile(`(?i)(You were kicked from this (?:game|experience)|Same account launched (?:game|experience))`)
 	reLogDiscPhrase  = regexp.MustCompile(`(?i)(Lost connection to the game server|Please check your internet connection and try again|Disconnected from game|Failed to connect to the Game)`)
 	reLogErrorDetail = regexp.MustCompile(`(?i)(?:KickMessage|ErrorMessage|message|reason)\s*[:=]\s*"?([^"\r\n]{4,100})`)
+	reLogFileTS      = regexp.MustCompile(`_(\d{8}T\d{6}Z)_`)
 )
 
 func classifyErrorCode(code string) (kind string, label string, defaultReason string) {
@@ -1035,6 +1167,30 @@ func parseRobloxLogContent(content string) *LogScanResult {
 			errKind, errLabel, errReason = classifyErrorCode(errCode)
 		}
 	}
+	if idxs := reLogBan600Any.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
+		last := idxs[len(idxs)-1]
+		if last[0] >= lastErrIdx || errKind != "banned" {
+			if last[0] > lastErrIdx {
+				lastErrIdx = last[0]
+			}
+			errCode = content[last[2]:last[3]]
+			errKind, errLabel, errReason = classifyErrorCode(errCode)
+		}
+	}
+	if idxs := reLogGameJoinBan.FindAllStringIndex(content, -1); len(idxs) > 0 {
+		last := idxs[len(idxs)-1]
+		if last[0] >= lastErrIdx || errKind != "banned" {
+			if last[0] > lastErrIdx {
+				lastErrIdx = last[0]
+			}
+			errCode = "600"
+			errKind, errLabel, errReason = classifyErrorCode("600")
+			matched := strings.ToLower(content[last[0]:last[1]])
+			if strings.Contains(matched, "cheat") {
+				errReason = "CHEATING (Join Error 600)"
+			}
+		}
+	}
 	if idxs := reLogBanPhrase.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
 		last := idxs[len(idxs)-1]
 		if last[0] >= lastErrIdx || errKind != "banned" {
@@ -1116,6 +1272,79 @@ func parseRobloxLogContent(content string) *LogScanResult {
 	return res
 }
 
+type robloxLogFile struct {
+	name    string
+	path    string
+	mod     time.Time
+	startTS time.Time
+	hasTS   bool
+	pid     uint32
+}
+
+// parseRobloxLogTimestamp parses UTC creation time from Roblox log filenames like
+// "0.715.0.7150610_20261226T121530Z_Player_3A9F2_last.log".
+func parseRobloxLogTimestamp(name string) (time.Time, bool) {
+	m := reLogFileTS.FindStringSubmatch(name)
+	if len(m) < 2 {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("20060102T150405Z", m[1])
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+// matchPIDsToLogFiles performs deterministic 1-to-1 greedy closest-timestamp matching
+// between active Roblox process creation times and Roblox log filename UTC timestamps.
+func matchPIDsToLogFiles(activePIDs []uint32, pidStart map[uint32]time.Time, files []robloxLogFile) {
+	type pair struct {
+		pid     uint32
+		fileIdx int
+		diff    time.Duration
+	}
+	var candidates []pair
+	for _, pid := range activePIDs {
+		pStart, ok := pidStart[pid]
+		if !ok || pStart.IsZero() {
+			continue
+		}
+		pUTC := pStart.UTC()
+		for i := range files {
+			if !files[i].hasTS {
+				continue
+			}
+			// Roblox creates the log file shortly after process launch (typically 0..10s).
+			// Allow small clock/rounding slack [-5s, +25s].
+			delta := files[i].startTS.Sub(pUTC)
+			if delta < -5*time.Second || delta > 25*time.Second {
+				continue
+			}
+			absDiff := delta
+			if absDiff < 0 {
+				absDiff = -absDiff
+			}
+			candidates = append(candidates, pair{pid: pid, fileIdx: i, diff: absDiff})
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].diff != candidates[j].diff {
+			return candidates[i].diff < candidates[j].diff
+		}
+		return candidates[i].fileIdx < candidates[j].fileIdx
+	})
+	usedPID := make(map[uint32]bool, len(activePIDs))
+	usedFile := make(map[int]bool, len(files))
+	for _, c := range candidates {
+		if usedPID[c.pid] || usedFile[c.fileIdx] {
+			continue
+		}
+		files[c.fileIdx].pid = c.pid
+		usedPID[c.pid] = true
+		usedFile[c.fileIdx] = true
+	}
+}
+
 // ScanRobloxLogs reads recent %LOCALAPPDATA%\Roblox\logs files (Head 64KB + Tail 64KB)
 // to detect UserID, Username, Place/JobId, and Ban 600 / Kick / Reconnect errors.
 func (m *Manager) ScanRobloxLogs(activePIDs []uint32) {
@@ -1129,43 +1358,57 @@ func (m *Manager) ScanRobloxLogs(activePIDs []uint32) {
 		return
 	}
 
-	type logFile struct {
-		path string
-		mod  time.Time
-		pid  uint32
-	}
 	pidSet := make(map[uint32]bool, len(activePIDs))
+	pidStart := make(map[uint32]time.Time, len(activePIDs))
 	for _, p := range activePIDs {
+		if p == 0 {
+			continue
+		}
 		pidSet[p] = true
+		if ts, ok := winapi.GetProcessCreationTime(p); ok {
+			pidStart[p] = ts
+		}
 	}
 
-	var recent []logFile
-	cutoff := time.Now().Add(-3 * time.Hour)
+	var recent []robloxLogFile
+	cutoff := time.Now().Add(-6 * time.Hour)
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".log") {
+		name := ent.Name()
+		lowName := strings.ToLower(name)
+		if ent.IsDir() || !strings.HasSuffix(lowName, ".log") {
+			continue
+		}
+		if strings.Contains(lowName, "_studio_") || strings.Contains(lowName, "installer") {
 			continue
 		}
 		info, err := ent.Info()
 		if err != nil || info.ModTime().Before(cutoff) {
 			continue
 		}
-		var matchedPID uint32
-		for p := range pidSet {
-			if strings.Contains(ent.Name(), strconv.FormatUint(uint64(p), 10)) ||
-				strings.Contains(strings.ToLower(ent.Name()), strings.ToLower(strconv.FormatUint(uint64(p), 16))) {
-				matchedPID = p
-				break
-			}
-		}
-		recent = append(recent, logFile{path: filepath.Join(logDir, ent.Name()), mod: info.ModTime(), pid: matchedPID})
+		startTS, hasTS := parseRobloxLogTimestamp(name)
+		recent = append(recent, robloxLogFile{
+			name:    name,
+			path:    filepath.Join(logDir, name),
+			mod:     info.ModTime(),
+			startTS: startTS,
+			hasTS:   hasTS,
+		})
 	}
 	sort.Slice(recent, func(i, j int) bool { return recent[i].mod.After(recent[j].mod) })
-	if len(recent) > 45 {
-		recent = recent[:45]
+	if len(recent) > 80 {
+		recent = recent[:80]
 	}
+
+	matchPIDsToLogFiles(activePIDs, pidStart, recent)
 
 	var placesToResolve []string
 	m.mu.Lock()
+	// Prune dead PIDs from logByPID so recycled PIDs never inherit stale logs
+	for p := range m.logByPID {
+		if !pidSet[p] {
+			delete(m.logByPID, p)
+		}
+	}
 	for _, lf := range recent {
 		content := readHeadAndTail(lf.path, 64*1024, 64*1024)
 		if content == "" {
@@ -1173,6 +1416,7 @@ func (m *Manager) ScanRobloxLogs(activePIDs []uint32) {
 		}
 		res := parseRobloxLogContent(content)
 		res.PID = lf.pid
+		res.LogPath = lf.path
 		res.UpdatedAt = lf.mod
 
 		if res.PlaceID != "" && m.placeNameCache[res.PlaceID] == "" {

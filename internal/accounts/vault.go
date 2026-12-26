@@ -1011,6 +1011,18 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 
 		if v.tele != nil {
 			av.Telemetry = v.tele.Get(r.Username, r.UserID, av.PID)
+			if b, ok := v.bindings[r.ID]; ok && b.PlaceID != "" {
+				if av.Telemetry == nil {
+					av.Telemetry = &telemetry.AccountTelemetry{Username: r.Username, UserID: r.UserID, PlaceID: b.PlaceID}
+				} else if av.Telemetry.PlaceID == "" {
+					av.Telemetry.PlaceID = b.PlaceID
+				}
+				if av.Telemetry.GameName == "" {
+					if gName := v.tele.EnsurePlaceName(b.PlaceID); gName != "" {
+						av.Telemetry.GameName = gName
+					}
+				}
+			}
 		}
 
 		// Determine accurate real-time status (OFFLINE means genuinely off, never misleading "ACTIVE")
@@ -1038,7 +1050,8 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 				av.StatusLabel = "HIGH RAM"
 			}
 			counts.Warning++
-		case live != nil && av.UptimeSec >= 75 && av.Telemetry != nil && av.Telemetry.PresenceUpdatedAt != "" && av.Telemetry.PresenceType != 2:
+		case live != nil && av.Telemetry != nil && av.Telemetry.PresenceUpdatedAt != "" && av.Telemetry.PresenceType != 2 &&
+			(av.UptimeSec >= 75 || (av.UptimeSec >= 45 && av.WorkingMB > 0 && av.WorkingMB < 1100)):
 			av.Status = "warning"
 			av.StatusLabel = "NOT IN-GAME"
 			counts.Warning++
@@ -1084,8 +1097,8 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 	}
 
 	sort.SliceStable(views, func(i, j int) bool {
-		// Running / Sleep first, then Offline/OnlineWeb, Warning, Dead
-		order := map[string]int{"running": 0, "sleep": 1, "active": 2, "warning": 3, "dead": 4}
+		// Running / Sleep first, then Banned / Warning, then Offline/OnlineWeb, Dead
+		order := map[string]int{"running": 0, "sleep": 1, "banned": 2, "warning": 3, "active": 4, "dead": 5}
 		if order[views[i].Status] != order[views[j].Status] {
 			return order[views[i].Status] < order[views[j].Status]
 		}
@@ -1596,6 +1609,51 @@ func (v *Vault) MarkAllManuallyClosed() {
 	v.saveBindingsLocked()
 }
 
+// LookupAccountRuntime returns username, userID, and currently bound PID for an account ID.
+func (v *Vault) LookupAccountRuntime(accID string) (username string, userID int64, pid uint32) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for _, r := range v.records {
+		if r.ID == accID {
+			username = r.Username
+			userID = r.UserID
+			break
+		}
+	}
+	if b, ok := v.bindings[accID]; ok && b != nil {
+		pid = b.PID
+	}
+	return username, userID, pid
+}
+
+// CloseStuckOrBanned closes all running Roblox windows whose status is Banned (600),
+// NOT IN-GAME, or a log disconnect/kick error, leaving healthy in-game clients untouched.
+func (v *Vault) CloseStuckOrBanned() (int, []string) {
+	views, _ := v.ListWithLiveState()
+	var closedNames []string
+	for _, av := range views {
+		if av.PID == 0 {
+			continue
+		}
+		isProblem := av.Status == "banned" ||
+			av.StatusLabel == "NOT IN-GAME" ||
+			(av.Status == "warning" && av.Telemetry != nil && av.Telemetry.LogError != "")
+		if !isProblem {
+			continue
+		}
+		v.MarkManuallyClosed(av.PID)
+		if err := v.engine.ClosePID(av.PID); err == nil {
+			closedNames = append(closedNames, av.Username)
+		}
+	}
+	if len(closedNames) > 0 {
+		v.engine.Log("info", "Tutup Stuck/Banned: menutup %d jendela bermasalah (%s). Akun sehat tetap aman.", len(closedNames), strings.Join(closedNames, ", "))
+	} else {
+		v.engine.Log("info", "Tutup Stuck/Banned: tidak ada jendela Banned atau NOT IN-GAME yang perlu ditutup.")
+	}
+	return len(closedNames), closedNames
+}
+
 // StartAutoRejoinLoop runs a lightweight watchdog that checks system Commit RAM alerts,
 // disconnect alerts, optional leak recycling, and opt-in Auto-Rejoin for launched accounts.
 func (v *Vault) StartAutoRejoinLoop() {
@@ -1644,6 +1702,15 @@ func (v *Vault) checkAutoRejoinTick() {
 	viewByID := make(map[string]AccountView, len(views))
 	for _, av := range views {
 		viewByID[av.ID] = av
+
+		// Opt-in: automatically close Banned (600) Roblox windows to reclaim RAM (works for both HLM & Volt)
+		if cfg.AutoCloseBannedEnabled && av.Status == "banned" && av.PID != 0 {
+			v.MarkManuallyClosed(av.PID)
+			if err := v.engine.ClosePID(av.PID); err == nil {
+				v.engine.Log("warn", "Auto-Tutup Banned: menutup jendela %s (PID %d, %s) untuk menghemat RAM.", av.Username, av.PID, av.StatusLabel)
+			}
+		}
+
 		if v.notifier == nil || av.Telemetry == nil || av.Telemetry.LogError == "" {
 			continue
 		}
@@ -1734,11 +1801,12 @@ func (v *Vault) checkAutoRejoinTick() {
 			continue
 		}
 
-		// A) Standard Auto-Rejoin: offline/crash, Roblox log error, or RAM leak
+		// A) Standard Auto-Rejoin: offline/crash, Roblox log error, stuck NOT IN-GAME (HLM), or RAM leak
 		if cfg.AutoRejoinEnabled {
 			hasLogErr := av.PID != 0 && av.Telemetry != nil && av.Telemetry.LogError != ""
+			isNotInGame := av.PID != 0 && av.LaunchSource == "HLM" && av.StatusLabel == "NOT IN-GAME" && av.Status != "banned"
 			hasLeak := cfg.AutoRecycleOnLeak && cfg.LeakThresholdMB > 0 && av.PID != 0 && av.UptimeSec >= 60 && av.PrivateMB > float64(cfg.LeakThresholdMB)
-			isDown := (av.PID == 0 && (av.Telemetry == nil || av.Telemetry.PresenceType != 2)) || hasLogErr || hasLeak
+			isDown := (av.PID == 0 && (av.Telemetry == nil || av.Telemetry.PresenceType != 2)) || hasLogErr || isNotInGame || hasLeak
 			if isDown {
 				firstDown, exists := v.disconnectedAt[accID]
 				if !exists {
@@ -1748,7 +1816,7 @@ func (v *Vault) checkAutoRejoinTick() {
 				if now.Sub(firstDown) >= 20*time.Second {
 					cp := req
 					toRejoin = &cp
-					if hasLogErr || hasLeak {
+					if hasLogErr || isNotInGame || hasLeak {
 						killPID = av.PID
 					}
 					targetName = av.Username
@@ -1756,6 +1824,8 @@ func (v *Vault) checkAutoRejoinTick() {
 						reason = fmt.Sprintf("RAM leak %.0f MB > %d MB", av.PrivateMB, cfg.LeakThresholdMB)
 					} else if hasLogErr {
 						reason = av.Telemetry.LogError
+					} else if isNotInGame {
+						reason = "NOT IN-GAME (stuck di menu / disconnect)"
 					} else {
 						reason = "offline/crash >20 dtk"
 					}

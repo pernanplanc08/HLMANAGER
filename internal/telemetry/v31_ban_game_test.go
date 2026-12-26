@@ -203,3 +203,71 @@ func TestParseRobloxLog_2026FLogBanByExperienceAndOfflineClear(t *testing.T) {
 		t.Fatalf("expected empty GameName when Presence confirms offline with no error, got %+v", got)
 	}
 }
+
+func TestV32_PIDCreationTimeLogMatchingAndGameJoinBan(t *testing.T) {
+	// 1) Parse UTC timestamp from real Windows Roblox Player log filenames
+	ts1, ok1 := parseRobloxLogTimestamp("0.715.0.7150610_20261226T121530Z_Player_3A9F2_last.log")
+	if !ok1 || ts1.Format("20060102T150405Z") != "20261226T121530Z" {
+		t.Fatalf("expected parsed timestamp 20261226T121530Z, got %v (ok=%v)", ts1, ok1)
+	}
+	if _, okBad := parseRobloxLogTimestamp("random_debug.log"); okBad {
+		t.Fatalf("expected false for non-Roblox filename")
+	}
+
+	// 2) Greedy 1-to-1 closest timestamp matching without PID collision
+	base := time.Date(2026, 12, 26, 12, 15, 0, 0, time.UTC)
+	files := []robloxLogFile{
+		{name: "f1.log", startTS: base.Add(2 * time.Second), hasTS: true},
+		{name: "f2.log", startTS: base.Add(14 * time.Second), hasTS: true},
+		{name: "old.log", startTS: base.Add(-10 * time.Minute), hasTS: true},
+	}
+	pidStart := map[uint32]time.Time{
+		1001: base,
+		1002: base.Add(12 * time.Second),
+	}
+	matchPIDsToLogFiles([]uint32{1001, 1002}, pidStart, files)
+	if files[0].pid != 1001 || files[1].pid != 1002 || files[2].pid != 0 {
+		t.Fatalf("unexpected PID matching: f0=%d f1=%d f2=%d", files[0].pid, files[1].pid, files[2].pid)
+	}
+
+	// 3) GameJoin status:12 / Join Error 600 CHEATING before entering DataModel
+	joinErrLog := `
+2026-12-26T12:15:32Z [FLog::GameJoinUtil] GameJoin response: {"jobId":null,"status":12,"message":"You were kicked — Moderation message: CHEATING","errorCode":600}
+`
+	res := parseRobloxLogContent(joinErrLog)
+	if res.ErrorKind != "banned" || res.ErrorCode != "600" || res.LastError != "BANNED (600)" {
+		t.Fatalf("expected GameJoin status:12 to classify as BANNED (600), got %+v", res)
+	}
+	if !strings.Contains(strings.ToUpper(res.ErrorReason), "CHEATING") {
+		t.Fatalf("expected CHEATING in reason, got %q", res.ErrorReason)
+	}
+
+	// 4) Persistent place-cache.json + GetRawLogTail zero-cookie redaction
+	appDir := t.TempDir()
+	cacheFile := filepath.Join(appDir, "place-cache.json")
+	_ = os.WriteFile(cacheFile, []byte(`{"117419079466193":"Raycity RB"}`), 0o600)
+
+	store := config.NewStore(appDir)
+	mgr := NewManager(store)
+	mgr.SetAppDir(appDir)
+	if gotName := mgr.EnsurePlaceName("117419079466193"); gotName != "Raycity RB" {
+		t.Fatalf("expected persistent place-cache hit 'Raycity RB', got %q", gotName)
+	}
+
+	logPath := filepath.Join(appDir, "sample_roblox.log")
+	rawLog := "line1 normal ok\nline2 .ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.--SECRET1234567890\nline3 Error Code: 600 CHEATING\n"
+	_ = os.WriteFile(logPath, []byte(rawLog), 0o600)
+	mgr.mu.Lock()
+	mgr.logByPID[7777] = &LogScanResult{PID: 7777, LogPath: logPath, UpdatedAt: time.Now()}
+	mgr.mu.Unlock()
+
+	fname, lines := mgr.GetRawLogTail("", 0, 7777, 10)
+	if fname != "sample_roblox.log" || len(lines) != 3 {
+		t.Fatalf("unexpected GetRawLogTail result: file=%q lines=%v", fname, lines)
+	}
+	joined := strings.Join(lines, "\n")
+	if strings.Contains(joined, "SECRET1234567890") || strings.Contains(joined, "DO-NOT-SHARE-THIS") {
+		t.Fatalf("GetRawLogTail leaked secret cookie in log output: %s", joined)
+	}
+}
+

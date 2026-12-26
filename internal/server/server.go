@@ -913,6 +913,39 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
+	s.mux.HandleFunc("/api/accounts/close-stuck", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		closed, names := s.vault.CloseStuckOrBanned()
+		writeJSON(w, 200, map[string]any{"ok": true, "closed": closed, "names": names})
+	})
+
+	s.mux.HandleFunc("/api/accounts/roblox-log", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		accID := strings.TrimSpace(r.URL.Query().Get("id"))
+		pidVal, _ := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("pid")), 10, 32)
+		var username string
+		var userID int64
+		var boundPID uint32
+		if accID != "" {
+			username, userID, boundPID = s.vault.LookupAccountRuntime(accID)
+		}
+		if pidVal == 0 {
+			pidVal = uint64(boundPID)
+		}
+		fileName, lines := s.tele.GetRawLogTail(username, userID, uint32(pidVal), 60)
+		writeJSON(w, 200, map[string]any{
+			"ok":       true,
+			"username": username,
+			"pid":      uint32(pidVal),
+			"file":     fileName,
+			"lines":    lines,
+		})
+	})
+
 	// Config
 	s.mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
 		isLocal := isLoopbackRemote(r.RemoteAddr)

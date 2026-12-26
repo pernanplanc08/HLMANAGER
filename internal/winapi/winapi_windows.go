@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -394,6 +395,28 @@ func GetProcessPath(pid uint32) string {
 		return ""
 	}
 	return syscall.UTF16ToString(buf[:size])
+}
+
+// GetProcessCreationTime returns the UTC creation timestamp of a running Windows process.
+func GetProcessCreationTime(pid uint32) (time.Time, bool) {
+	if pid == 0 {
+		return time.Time{}, false
+	}
+	h, err := syscall.OpenProcess(processQueryLimitedInfo, false, pid)
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer syscall.CloseHandle(h)
+
+	var creation, exit, kernel, user syscall.Filetime
+	if err := syscall.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return time.Time{}, false
+	}
+	ns := creation.Nanoseconds()
+	if ns <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, ns).UTC(), true
 }
 
 func TrimWorkingSet(pid uint32) error {

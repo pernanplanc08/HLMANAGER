@@ -2,7 +2,10 @@
 
 package winapi
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Non-Windows stub implementation so unit tests & dev checks can run on Linux/macOS.
 
@@ -14,6 +17,7 @@ func GetSystemCPUPercent() float64                                  { return 12.
 func ListProcessesByNames(names []string) ([]ProcessEntry, error)   { return nil, nil }
 func GetProcessMemory(pid uint32) (uint64, uint64)                  { return 0, 0 }
 func GetProcessPath(pid uint32) string                              { return "" }
+func GetProcessCreationTime(pid uint32) (time.Time, bool)           { return time.Time{}, false }
 func TrimWorkingSet(pid uint32) error                               { return nil }
 func SetProcessPriority(pid uint32, priorityClass uint32) error     { return nil }
 func SetProcessEcoQoS(pid uint32, enable bool) error                { return nil }

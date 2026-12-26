@@ -91,6 +91,7 @@ func main() {
 	holder := mutex.NewHolder()
 	notifier := notify.New(store)
 	tele := telemetry.NewManager(store)
+	tele.SetAppDir(appDir)
 	vault := accounts.NewVault(appDir, store, engine, holder)
 	vault.SetPortable(isPortable)
 	vault.SetTelemetry(tele)

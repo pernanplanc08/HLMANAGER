@@ -88,10 +88,11 @@ type Config struct {
 	ExecutorCompanionMode bool   `json:"executorCompanionMode,omitempty"` // Volt/Executor-safe mode: skip startup mutex & guard direct launch/auto-rejoin
 
 	// v3.0 Smart Stuck Watchdog & Scheduled Maintenance (opt-in)
-	StuckWatchdogEnabled  bool `json:"stuckWatchdogEnabled,omitempty"`  // Auto-restart HLM clients when Hung > 60s or FPS=0 continuously
-	StuckFpsZeroMin       int  `json:"stuckFpsZeroMin,omitempty"`       // Minutes of continuous FPS=0 before restart (default 5)
-	ScheduledCheckHours   int  `json:"scheduledCheckHours,omitempty"`   // Periodic auto-check cookies every N hours (0 = off)
-	ScheduledRecycleHours int  `json:"scheduledRecycleHours,omitempty"` // Rolling anti-leak restart for HLM clients older than N hours (0 = off)
+	StuckWatchdogEnabled   bool `json:"stuckWatchdogEnabled,omitempty"`   // Auto-restart HLM clients when Hung > 60s or FPS=0 continuously
+	StuckFpsZeroMin        int  `json:"stuckFpsZeroMin,omitempty"`        // Minutes of continuous FPS=0 before restart (default 5)
+	ScheduledCheckHours    int  `json:"scheduledCheckHours,omitempty"`    // Periodic auto-check cookies every N hours (0 = off)
+	ScheduledRecycleHours  int  `json:"scheduledRecycleHours,omitempty"`  // Rolling anti-leak restart for HLM clients older than N hours (0 = off)
+	AutoCloseBannedEnabled bool `json:"autoCloseBannedEnabled,omitempty"` // Opt-in: auto-close Roblox window if Error 600 (Banned) is detected
 }
 
 func Default() Config {

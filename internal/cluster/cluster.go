@@ -710,6 +710,11 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 	case "close_all":
 		m.vault.MarkAllManuallyClosed()
 		m.engine.CloseAllRoblox()
+	case "close_stuck":
+		if m.vault.IsUnlocked() {
+			n, _ := m.vault.CloseStuckOrBanned()
+			m.engine.Log("info", "Remote Tutup Stuck/Banned selesai (%d jendela ditutup).", n)
+		}
 	case "trim_ram":
 		m.engine.TrimAllRAM()
 	case "ghost_on":
