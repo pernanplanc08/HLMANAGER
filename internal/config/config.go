@@ -89,12 +89,14 @@ type Config struct {
 	RobloxExePath         string `json:"robloxExePath,omitempty"`         // Optional custom path to RobloxPlayerBeta.exe / Bloxstrap.exe / Fishstrap.exe
 	ExecutorCompanionMode bool   `json:"executorCompanionMode,omitempty"` // Volt/Executor-safe mode: skip startup mutex & guard direct launch/auto-rejoin
 
-	// v3.0 Smart Stuck Watchdog & Scheduled Maintenance (opt-in)
-	StuckWatchdogEnabled   bool `json:"stuckWatchdogEnabled,omitempty"`   // Auto-restart HLM clients when Hung > 60s or FPS=0 continuously
+	// v3.0+ Smart Stuck Watchdog, Scheduled Maintenance & Auto-Start (opt-in)
+	StuckWatchdogEnabled   bool `json:"stuckWatchdogEnabled,omitempty"`   // Auto-restart HLM clients when Hung > 60s, FPS=0, or Rate=0 continuously
 	StuckFpsZeroMin        int  `json:"stuckFpsZeroMin,omitempty"`        // Minutes of continuous FPS=0 before restart (default 5)
+	StuckRateZeroMin       int  `json:"stuckRateZeroMin,omitempty"`       // Minutes of continuous Rate/h=0 (unchanged currency) before restart (0 = off, e.g. 15)
 	ScheduledCheckHours    int  `json:"scheduledCheckHours,omitempty"`    // Periodic auto-check cookies every N hours (0 = off)
 	ScheduledRecycleHours  int  `json:"scheduledRecycleHours,omitempty"`  // Rolling anti-leak restart for HLM clients older than N hours (0 = off)
 	AutoCloseBannedEnabled bool `json:"autoCloseBannedEnabled,omitempty"` // Opt-in: auto-close Roblox window if Error 600 (Banned) is detected
+	AutoStartWindows       bool `json:"autoStartWindows,omitempty"`       // Opt-in: auto-start HLMANAGER on Windows login (HKCU Run)
 }
 
 func Default() Config {

@@ -137,7 +137,11 @@ type Vault struct {
 	lastTargets        map[string]DirectWaveRequest
 	disconnectedAt     map[string]time.Time
 	stuckSince         map[string]time.Time
+	rateZeroSince      map[string]time.Time
+	lastRateCurr       map[string]float64
+	rejoinHistory      map[string][]time.Time
 	lastRejoinAt       map[string]time.Time
+	lastGlobalRejoinAt time.Time
 	lastScheduledCheck time.Time
 	rejoinStopCh       chan struct{}
 
@@ -167,6 +171,9 @@ func NewVault(appDir string, store *config.Store, engine *optimizer.Engine, hold
 		lastTargets:        make(map[string]DirectWaveRequest),
 		disconnectedAt:     make(map[string]time.Time),
 		stuckSince:         make(map[string]time.Time),
+		rateZeroSince:      make(map[string]time.Time),
+		lastRateCurr:       make(map[string]float64),
+		rejoinHistory:      make(map[string][]time.Time),
 		lastRejoinAt:       make(map[string]time.Time),
 		lastScheduledCheck: time.Now(),
 		rejoinStopCh:       make(chan struct{}),
@@ -1294,6 +1301,37 @@ func (v *Vault) StartDirectWave(req DirectWaveRequest) error {
 		return fmt.Errorf("Place ID game wajib diisi")
 	}
 
+	// Auto-skip Banned (600) accounts during multi-account mass launches
+	if len(req.AccountIDs) > 1 && v.IsUnlocked() {
+		views, _ := v.ListWithLiveState()
+		if len(views) > 0 {
+			bannedMap := make(map[string]string)
+			for _, av := range views {
+				if av.Status == "banned" {
+					bannedMap[av.ID] = av.Username
+				}
+			}
+			if len(bannedMap) > 0 {
+				filtered := make([]string, 0, len(req.AccountIDs))
+				skipped := 0
+				for _, id := range req.AccountIDs {
+					if _, isBan := bannedMap[id]; isBan {
+						skipped++
+						continue
+					}
+					filtered = append(filtered, id)
+				}
+				if skipped > 0 {
+					v.engine.Log("warn", "Auto-Skip Banned: melewati %d akun berstatus BANNED (600) dari antrean Launch massal.", skipped)
+					if len(filtered) == 0 {
+						return fmt.Errorf("semua akun yang dipilih berstatus BANNED (600)")
+					}
+					req.AccountIDs = filtered
+				}
+			}
+		}
+	}
+
 	v.waveMu.Lock()
 	if v.wave.Running {
 		v.waveMu.Unlock()
@@ -1779,13 +1817,55 @@ func (v *Vault) checkAutoRejoinTick() {
 	var killPID uint32
 	var targetName string
 	var reason string
+	var crashLoopAlertUser string
+	var crashLoopAlertID string
 
 	fpsZeroDur := time.Duration(cfg.StuckFpsZeroMin) * time.Minute
 	if fpsZeroDur < 2*time.Minute {
 		fpsZeroDur = 5 * time.Minute
 	}
+	rateZeroDur := time.Duration(cfg.StuckRateZeroMin) * time.Minute
+	staggerGap := time.Duration(cfg.WaveDelaySec) * time.Second
+	if staggerGap < 8*time.Second {
+		staggerGap = 8 * time.Second
+	}
+
+	const maxRestartsPerHour = 3
 
 	v.mu.Lock()
+	// Staggered Wave Rejoin: wait at least WaveDelaySec (>=8s) between consecutive account relaunches
+	// so mass disconnects never spike VPS CPU/RAM to 100% simultaneously.
+	if !v.lastGlobalRejoinAt.IsZero() && now.Sub(v.lastGlobalRejoinAt) < staggerGap {
+		v.mu.Unlock()
+		return
+	}
+
+	canAutoRestart := func(accID, uname string) bool {
+		hist := v.rejoinHistory[accID]
+		pruned := hist[:0]
+		for _, ts := range hist {
+			if now.Sub(ts) < time.Hour {
+				pruned = append(pruned, ts)
+			}
+		}
+		v.rejoinHistory[accID] = pruned
+		if len(pruned) >= maxRestartsPerHour {
+			crashLoopAlertUser = uname
+			crashLoopAlertID = accID
+			return false
+		}
+		return true
+	}
+
+	recordAutoRestart := func(accID string) {
+		v.lastRejoinAt[accID] = now
+		v.lastGlobalRejoinAt = now
+		v.rejoinHistory[accID] = append(v.rejoinHistory[accID], now)
+		delete(v.disconnectedAt, accID)
+		delete(v.stuckSince, accID)
+		delete(v.rateZeroSince, accID)
+	}
+
 	for accID, req := range v.lastTargets {
 		av, ok := viewByID[accID]
 		if !ok || av.Status == "dead" || av.Status == "banned" {
@@ -1795,6 +1875,7 @@ func (v *Vault) checkAutoRejoinTick() {
 			delete(v.lastTargets, accID)
 			delete(v.disconnectedAt, accID)
 			delete(v.stuckSince, accID)
+			delete(v.rateZeroSince, accID)
 			continue
 		}
 		if last, ok := v.lastRejoinAt[accID]; ok && now.Sub(last) < 60*time.Second {
@@ -1814,6 +1895,9 @@ func (v *Vault) checkAutoRejoinTick() {
 					continue
 				}
 				if now.Sub(firstDown) >= 20*time.Second {
+					if !canAutoRestart(accID, av.Username) {
+						continue
+					}
 					cp := req
 					toRejoin = &cp
 					if hasLogErr || isNotInGame || hasLeak {
@@ -1829,9 +1913,7 @@ func (v *Vault) checkAutoRejoinTick() {
 					} else {
 						reason = "offline/crash >20 dtk"
 					}
-					v.lastRejoinAt[accID] = now
-					delete(v.disconnectedAt, accID)
-					delete(v.stuckSince, accID)
+					recordAutoRestart(accID)
 					break
 				}
 				continue
@@ -1839,7 +1921,7 @@ func (v *Vault) checkAutoRejoinTick() {
 			delete(v.disconnectedAt, accID)
 		}
 
-		// B) Smart Stuck / Freeze / FPS-0 Watchdog (HLM-launched clients only, uptime >= 90s)
+		// B) Smart Stuck / Freeze / FPS-0 / Rate-0 Watchdog (HLM-launched clients only)
 		if cfg.StuckWatchdogEnabled && av.PID != 0 && av.LaunchSource == "HLM" && av.UptimeSec >= 90 {
 			isHung := av.Hung
 			// Only evaluate FPS=0 when a telemetry script (api/folder) is actively reporting for this account
@@ -1859,18 +1941,48 @@ func (v *Vault) checkAutoRejoinTick() {
 					stuckLabel = fmt.Sprintf("FPS=0 terus-menerus >%d mnt", int(fpsZeroDur.Minutes()))
 				}
 				if now.Sub(firstStuck) >= threshold {
+					if !canAutoRestart(accID, av.Username) {
+						continue
+					}
 					cp := req
 					toRejoin = &cp
 					killPID = av.PID
 					targetName = av.Username
 					reason = "Smart Stuck Watchdog: " + stuckLabel
-					v.lastRejoinAt[accID] = now
-					delete(v.stuckSince, accID)
+					recordAutoRestart(accID)
 					break
 				}
 				continue
 			}
 			delete(v.stuckSince, accID)
+
+			// B2) Stuck Rate-0 Watchdog: active API telemetry with Rate/jam == 0 and unchanged currency for >= StuckRateZeroMin
+			if rateZeroDur >= 5*time.Minute && av.UptimeSec >= 180 && av.Telemetry != nil &&
+				av.Telemetry.Source == "api" && av.Telemetry.HasCurrency {
+				prevCurr, hasPrev := v.lastRateCurr[accID]
+				v.lastRateCurr[accID] = av.Telemetry.Currency
+				if av.Telemetry.RatePerHour <= 0 && hasPrev && av.Telemetry.Currency == prevCurr {
+					firstZero, exists := v.rateZeroSince[accID]
+					if !exists {
+						v.rateZeroSince[accID] = now
+					} else if now.Sub(firstZero) >= rateZeroDur {
+						if !canAutoRestart(accID, av.Username) {
+							continue
+						}
+						cp := req
+						toRejoin = &cp
+						killPID = av.PID
+						targetName = av.Username
+						reason = fmt.Sprintf("Smart Stuck Watchdog: Rate/jam 0 & currency macet >%d mnt", cfg.StuckRateZeroMin)
+						recordAutoRestart(accID)
+						break
+					}
+				} else {
+					delete(v.rateZeroSince, accID)
+				}
+			} else {
+				delete(v.rateZeroSince, accID)
+			}
 		}
 
 		// C) Scheduled Rolling Anti-Leak Restart (HLM clients older than ScheduledRecycleHours)
@@ -1881,11 +1993,22 @@ func (v *Vault) checkAutoRejoinTick() {
 			targetName = av.Username
 			reason = fmt.Sprintf("Scheduled Rolling Restart (uptime >%d jam)", cfg.ScheduledRecycleHours)
 			v.lastRejoinAt[accID] = now
+			v.lastGlobalRejoinAt = now
 			delete(v.stuckSince, accID)
+			delete(v.rateZeroSince, accID)
 			break
 		}
 	}
 	v.mu.Unlock()
+
+	if crashLoopAlertUser != "" && v.notifier != nil {
+		v.notifier.SendEvent(
+			"crashloop_"+crashLoopAlertID,
+			"Anti Crash-Loop Aktif",
+			fmt.Sprintf("Akun **%s** sudah di-restart otomatis %dx dalam 1 jam terakhir. Auto-Rejoin dijeda sementara untuk mencegah crash-loop.", crashLoopAlertUser, maxRestartsPerHour),
+			0xf43f5e,
+		)
+	}
 
 	if toRejoin != nil {
 		if killPID != 0 {

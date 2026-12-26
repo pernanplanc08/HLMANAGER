@@ -1066,6 +1066,14 @@ func (s *Server) registerRoutes() {
 			s.holder.Disable()
 			s.engine.Log("info", "Mode Executor Companion (Volt-Safe) diaktifkan — Mutex dilepas & Auto-Rejoin dimatikan agar bebas bentrok dengan Volt.")
 		}
+		if incoming.AutoStartWindows != cur.AutoStartWindows {
+			exePath, _ := os.Executable()
+			if err := winapi.SetWindowsAutoStart("HLMANAGER", exePath, incoming.AutoStartWindows); err != nil {
+				s.engine.Log("warn", "Auto-Start Windows gagal diubah: %v", err)
+			} else {
+				s.engine.Log("info", "Auto-Start saat Windows nyala: %v.", incoming.AutoStartWindows)
+			}
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "config": sanitizedConfig(s.store.Get(), isLocal)})
 	})
 

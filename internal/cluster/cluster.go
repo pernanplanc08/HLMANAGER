@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 	"roscale64/internal/notify"
 	"roscale64/internal/optimizer"
 	"roscale64/internal/telemetry"
+	"roscale64/internal/winapi"
 )
 
 // OptimizerSummary exposes non-sensitive optimizer & telemetry settings to Cloud Hub for remote control.
@@ -30,6 +33,10 @@ type OptimizerSummary struct {
 	AutoRecycleOnLeak      bool   `json:"autoRecycleOnLeak"`
 	ScheduledRecycleHours  int    `json:"scheduledRecycleHours"`
 	AutoCloseBannedEnabled bool   `json:"autoCloseBannedEnabled"`
+	StuckWatchdogEnabled   bool   `json:"stuckWatchdogEnabled"`
+	StuckFpsZeroMin        int    `json:"stuckFpsZeroMin"`
+	StuckRateZeroMin       int    `json:"stuckRateZeroMin"`
+	AutoStartWindows       bool   `json:"autoStartWindows"`
 	FpsCap                 int    `json:"fpsCap"`
 	TelemetryProfile       string `json:"telemetryProfile,omitempty"`
 	TelemetryCurrencyKey   string `json:"telemetryCurrencyKey,omitempty"`
@@ -568,6 +575,10 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 			AutoRecycleOnLeak:      cfg.AutoRecycleOnLeak,
 			ScheduledRecycleHours:  cfg.ScheduledRecycleHours,
 			AutoCloseBannedEnabled: cfg.AutoCloseBannedEnabled,
+			StuckWatchdogEnabled:   cfg.StuckWatchdogEnabled,
+			StuckFpsZeroMin:        cfg.StuckFpsZeroMin,
+			StuckRateZeroMin:       cfg.StuckRateZeroMin,
+			AutoStartWindows:       cfg.AutoStartWindows,
 			FpsCap:                 cfg.FpsCap,
 			TelemetryProfile:       prof,
 			TelemetryCurrencyKey:   cfg.TelemetryCurrencyKey,
@@ -887,6 +898,10 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			AutoRecycleOnLeak      *bool   `json:"autoRecycleOnLeak,omitempty"`
 			ScheduledRecycleHours  *int    `json:"scheduledRecycleHours,omitempty"`
 			AutoCloseBannedEnabled *bool   `json:"autoCloseBannedEnabled,omitempty"`
+			StuckWatchdogEnabled   *bool   `json:"stuckWatchdogEnabled,omitempty"`
+			StuckFpsZeroMin        *int    `json:"stuckFpsZeroMin,omitempty"`
+			StuckRateZeroMin       *int    `json:"stuckRateZeroMin,omitempty"`
+			AutoStartWindows       *bool   `json:"autoStartWindows,omitempty"`
 			FpsCap                 *int    `json:"fpsCap,omitempty"`
 			TelemetryProfile       *string `json:"telemetryProfile,omitempty"`
 			TelemetryCurrencyKey   *string `json:"telemetryCurrencyKey,omitempty"`
@@ -917,6 +932,18 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			if patch.AutoCloseBannedEnabled != nil {
 				c.AutoCloseBannedEnabled = *patch.AutoCloseBannedEnabled
 			}
+			if patch.StuckWatchdogEnabled != nil {
+				c.StuckWatchdogEnabled = *patch.StuckWatchdogEnabled
+			}
+			if patch.StuckFpsZeroMin != nil && *patch.StuckFpsZeroMin >= 2 && *patch.StuckFpsZeroMin <= 120 {
+				c.StuckFpsZeroMin = *patch.StuckFpsZeroMin
+			}
+			if patch.StuckRateZeroMin != nil && *patch.StuckRateZeroMin >= 0 && *patch.StuckRateZeroMin <= 180 {
+				c.StuckRateZeroMin = *patch.StuckRateZeroMin
+			}
+			if patch.AutoStartWindows != nil {
+				c.AutoStartWindows = *patch.AutoStartWindows
+			}
 			if patch.FpsCap != nil && *patch.FpsCap >= 5 && *patch.FpsCap <= 240 {
 				c.FpsCap = *patch.FpsCap
 			}
@@ -930,11 +957,17 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 				c.TelemetryCurrencyKey = strings.TrimSpace(*patch.TelemetryCurrencyKey)
 			}
 		})
+		if patch.AutoStartWindows != nil {
+			exePath, _ := os.Executable()
+			if err := winapi.SetWindowsAutoStart("HLMANAGER", exePath, *patch.AutoStartWindows); err != nil {
+				m.engine.Log("warn", "Remote Auto-Start Windows gagal diubah: %v", err)
+			}
+		}
 		go func() {
 			n, _ := m.engine.ApplyAll()
 			cur := m.store.Get()
-			m.engine.Log("info", "Remote Set Optimizer diterapkan (%d client): Preset=%s, AutoTrim=%v (%dd), Leak=%dMB, Rolling=%dj, TeleProfile=%s.",
-				n, cur.Preset, cur.AutoTrimEnabled, cur.AutoTrimSec, cur.LeakThresholdMB, cur.ScheduledRecycleHours, cur.TelemetryProfile)
+			m.engine.Log("info", "Remote Set Optimizer diterapkan (%d client): Preset=%s, AutoTrim=%v (%dd), Leak=%dMB, Rolling=%dj, StuckWD=%v, AutoStart=%v, TeleProfile=%s.",
+				n, cur.Preset, cur.AutoTrimEnabled, cur.AutoTrimSec, cur.LeakThresholdMB, cur.ScheduledRecycleHours, cur.StuckWatchdogEnabled, cur.AutoStartWindows, cur.TelemetryProfile)
 		}()
 	case "fetch_roblox_log":
 		m.mu.RLock()
@@ -948,6 +981,12 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			accID = cmd.AccountIDs[0]
 		}
 		go m.pushRobloxLogReply(accID, cmd.PID)
+	case "capture_screen":
+		var accID string
+		if len(cmd.AccountIDs) > 0 {
+			accID = cmd.AccountIDs[0]
+		}
+		go m.pushScreenshotReply(accID, cmd.PID)
 	case "sync_vault":
 		if strings.TrimSpace(cmd.EncryptedVaultJSON) == "" {
 			return
@@ -1108,4 +1147,122 @@ func (m *Manager) pushRobloxLogReply(accID string, pid uint32) {
 	}
 	_ = resp.Body.Close()
 }
+
+// pushScreenshotReply captures an on-demand JPEG snapshot (0% idle overhead) of either
+// a single Roblox window (when pid/accID is specified) or the full VPS desktop,
+// and pushes it HMAC-signed to Cloud Hub's ephemeral RAM endpoint (/api/cluster/screenshot-reply).
+func (m *Manager) pushScreenshotReply(accID string, pid uint32) {
+	m.mu.RLock()
+	activeURL := m.activeHubURL
+	m.mu.RUnlock()
+
+	cfg := m.store.Get()
+	hubURL := strings.TrimRight(strings.TrimSpace(activeURL), "/")
+	if hubURL == "" {
+		hubURL = strings.TrimRight(strings.TrimSpace(cfg.ClusterHubURL), "/")
+	}
+	secret := strings.TrimSpace(cfg.ClusterSecret)
+	if hubURL == "" || secret == "" {
+		return
+	}
+
+	var username string
+	var boundPID uint32
+	if accID != "" && m.vault != nil && m.vault.IsUnlocked() {
+		username, _, boundPID = m.vault.LookupAccountRuntime(accID)
+	}
+	if pid == 0 {
+		pid = boundPID
+	}
+
+	scope := "desktop"
+	targetKey := "desktop"
+	var jpg []byte
+	var w, h int
+	var capErr error
+
+	if pid > 0 {
+		scope = "window"
+		if accID != "" {
+			targetKey = accID
+		} else {
+			targetKey = fmt.Sprintf("pid-%d", pid)
+		}
+		jpg, w, h, capErr = winapi.CaptureWindowByPIDJPEG(pid, 960, 68)
+		if capErr == nil && len(jpg) > 260*1024 {
+			jpg, w, h, capErr = winapi.CaptureWindowByPIDJPEG(pid, 800, 52)
+		}
+	} else if accID != "" {
+		scope = "window"
+		targetKey = accID
+		capErr = fmt.Errorf("akun %s tidak sedang memiliki jendela Roblox aktif (PID=0)", username)
+	} else {
+		jpg, w, h, capErr = winapi.CaptureScreenJPEG(1280, 62)
+		if capErr == nil && len(jpg) > 280*1024 {
+			jpg, w, h, capErr = winapi.CaptureScreenJPEG(960, 50)
+		}
+	}
+
+	nodeName := strings.TrimSpace(cfg.ClusterNodeName)
+	if nodeName == "" {
+		nodeName = "Worker-Node"
+	}
+
+	payload := struct {
+		NodeName    string `json:"nodeName"`
+		TargetKey   string `json:"targetKey"`
+		AccountID   string `json:"accountId,omitempty"`
+		Username    string `json:"username,omitempty"`
+		PID         uint32 `json:"pid,omitempty"`
+		Scope       string `json:"scope"`
+		Width       int    `json:"width"`
+		Height      int    `json:"height"`
+		SizeBytes   int    `json:"sizeBytes"`
+		ImageBase64 string `json:"imageBase64,omitempty"`
+		Error       string `json:"error,omitempty"`
+	}{
+		NodeName:  nodeName,
+		TargetKey: targetKey,
+		AccountID: accID,
+		Username:  username,
+		PID:       pid,
+		Scope:     scope,
+		Width:     w,
+		Height:    h,
+		SizeBytes: len(jpg),
+	}
+	if capErr != nil {
+		payload.Error = capErr.Error()
+		m.engine.Log("warn", "Intip Layar (%s) gagal: %v", scope, capErr)
+	} else {
+		payload.ImageBase64 = base64.StdEncoding.EncodeToString(jpg)
+		m.engine.Log("info", "Intip Layar (%s %dx%d, %d KB) dikirim ke Cloud Hub.", scope, w, h, len(jpg)/1024)
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	ts := time.Now().Unix()
+	nonce := GenerateNonce()
+	sig := SignRequest(secret, ts, nonce, body)
+
+	req, err := http.NewRequest(http.MethodPost, hubURL+"/api/cluster/screenshot-reply", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set(HeaderTimestamp, fmt.Sprintf("%d", ts))
+	req.Header.Set(HeaderNonce, nonce)
+	req.Header.Set(HeaderSignature, sig)
+
+	resp, err := m.getWorkerClient(cfg.ClusterHubCertSHA256).Do(req)
+	if err != nil {
+		m.engine.Log("warn", "Intip Layar gagal diunggah ke Hub: %v", err)
+		return
+	}
+	_ = resp.Body.Close()
+}
+
 
