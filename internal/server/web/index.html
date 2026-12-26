@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RoScale64 2.4 — Cookie Multi-Client Manager &amp; Optimizer</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- TOP HEADER BAR -->
+    <header class="topbar">
+      <div class="top-left">
+        <div class="brand-emblem">R64</div>
+        <span class="brand-title">RoScale64 <b>2.4</b></span>
+        <span class="divider">|</span>
+        <div class="sys-strip">
+          <span id="topSysCpu">CPU 0%</span>
+          <span>&bull;</span>
+          <span id="topSysRam">RAM 0 / 0 GB</span>
+          <span>&bull;</span>
+          <span id="topSysCommit">Commit 0%</span>
+          <span>&bull;</span>
+          <span id="topRobloxRam">Roblox 0 MB</span>
+        </div>
+      </div>
+
+      <div class="top-right">
+        <span id="badgeMutex" class="mini-pill muted" onclick="toggleMutexQuick()" title="Klik untuk toggle Multi-Instance Mutex">Mutex: Off</span>
+        <span id="badgeAdmin" class="mini-pill warn" onclick="actionRestartAdmin()" title="Klik untuk Restart sebagai Administrator (Kernel RAM & Pagefile)">User Mode</span>
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input type="text" id="searchInput" placeholder="Cari username / catatan..." oninput="renderAccountsTable()" />
+        </div>
+        <button class="icon-btn" onclick="openModal('modalOptimizer', 'opt-logs')" title="Log Aktivitas">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+        </button>
+        <button class="icon-btn" onclick="openModal('modalOptimizer', 'opt-cpu')" title="Pengaturan Optimizer & Sistem">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- GLOWING KPI / FILTER CARDS ROW -->
+    <section class="kpi-strip">
+      <div class="kpi-card c-green" id="kpi-active" onclick="toggleFilter('active')">
+        <div class="kpi-sub">Valid Accounts</div>
+        <div class="kpi-bottom">
+          <div class="kpi-val">ACTIVE <span id="cntActive">0</span></div>
+          <div class="kpi-ico">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-card c-cyan" id="kpi-running" onclick="toggleFilter('running')">
+        <div class="kpi-sub">Running Clients</div>
+        <div class="kpi-bottom">
+          <div class="kpi-val">RUNNING <span id="cntRunning">0</span></div>
+          <div class="kpi-ico">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-card c-purple" id="kpi-sleep" onclick="toggleFilter('sleep')">
+        <div class="kpi-sub">Ghost / Sleep AFK</div>
+        <div class="kpi-bottom">
+          <div class="kpi-val">SLEEP <span id="cntSleep">0</span></div>
+          <div class="kpi-ico">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-card c-amber" id="kpi-warning" onclick="toggleFilter('warning')">
+        <div class="kpi-sub">Hung / High RAM / Warn</div>
+        <div class="kpi-bottom">
+          <div class="kpi-val">WARNING <span id="cntWarning">0</span></div>
+          <div class="kpi-ico">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-card c-red" id="kpi-dead" onclick="toggleFilter('dead')">
+        <div class="kpi-sub">Expired / Invalid Cookie</div>
+        <div class="kpi-bottom">
+          <div class="kpi-val">DEAD <span id="cntDead">0</span></div>
+          <div class="kpi-ico">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-card c-neutral" id="kpi-check" onclick="actionCheckAllCookies()">
+        <div class="kpi-sub" id="checkSub">Check Cookies</div>
+        <div class="kpi-bottom">
+          <div class="kpi-val" id="checkVal">Check</div>
+          <div class="kpi-ico">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-card c-indigo" onclick="openModal('modalOptimizer', 'opt-cpu')">
+        <div class="kpi-sub" id="optPresetSub">Preset: Low-End</div>
+        <div class="kpi-bottom">
+          <div class="kpi-val">Optimizer</div>
+          <div class="kpi-ico">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ALERTS / WAVE PROGRESS BANNER -->
+    <div id="commitAlert" class="banner danger hidden"></div>
+    <div id="waveBanner" class="banner info hidden">
+      <span id="waveBannerText">Smart Wave-Launch...</span>
+      <button class="btn-xs danger" onclick="actionCancelDirectWave()">Batalkan</button>
+    </div>
+
+    <!-- GROUP TABS & QUICK CONTROLS BAR -->
+    <section class="group-bar">
+      <div id="groupTabs" class="group-tabs"></div>
+      <div class="group-controls">
+        <button class="grp-action-btn" id="btnToggleGroupView" onclick="toggleGroupedView()" title="Kelompokkan baris tabel berdasarkan Group">▾ Grouped: ON</button>
+        <button class="grp-action-btn primary" onclick="openGroupModal(null)">+ New Group</button>
+      </div>
+    </section>
+
+    <!-- MAIN FULL-WIDTH ACCOUNT TABLE -->
+    <main class="table-panel">
+      <div class="table-scroll">
+        <table class="acc-table">
+          <thead>
+            <tr>
+              <th class="col-cb"><input type="checkbox" id="cbSelectAll" onchange="toggleSelectAll(this.checked)" /></th>
+              <th class="col-num">#</th>
+              <th class="col-user">USERNAME</th>
+              <th class="col-status">STATUS</th>
+              <th class="col-desc">
+                <div class="desc-head">
+                  <span>DESCRIPTION</span>
+                  <div class="filter-bar">
+                    <span id="activeFilterPill" class="filter-pill hidden" onclick="toggleFilter('all')"></span>
+                    <span class="total-pill">Total: <b id="cntTotal">0</b> &bull; Terpilih: <b id="cntSelected">0</b></span>
+                  </div>
+                </div>
+              </th>
+              <th class="col-act">ACTIONS</th>
+            </tr>
+          </thead>
+          <tbody id="accountsBody">
+            <tr>
+              <td colspan="6" class="empty-cell">
+                Belum ada akun tersimpan. Klik <b>+ Add Account</b> di pojok kiri bawah untuk memasukkan 1 atau banyak cookie <code>.ROBLOSECURITY</code>.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+
+    <!-- STICKY BOTTOM ACTION BAR -->
+    <footer class="bottom-bar">
+      <div class="bar-left">
+        <button class="bar-btn" onclick="openModal('modalAddAccount')">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
+          Add Account
+        </button>
+        <button class="bar-btn" onclick="openMoveGroupModal()" title="Pindahkan akun terpilih ke Group">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          Move Group
+        </button>
+        <button class="bar-btn" onclick="actionRemoveSelected()">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="18" y1="8" x2="23" y2="13"/><line x1="23" y1="8" x2="18" y2="13"/></svg>
+          Remove
+        </button>
+        <button class="bar-btn ghost" onclick="actionExportCookies()" title="Export Cookie terpilih / valid">
+          Export
+        </button>
+      </div>
+
+      <div class="bar-center">
+        <input type="text" id="placeIdInput" class="bar-input" placeholder="Place ID / Link Game..." />
+        <input type="text" id="jobIdInput" class="bar-input sm" placeholder="Job ID / Private Code (opsional)" />
+        <button class="bar-btn compact" onclick="actionTrimRam()" title="Kosongkan Working Set RAM">Trim RAM</button>
+        <button class="bar-btn compact" onclick="actionArrange('ultra_micro')" title="Grid Ultra-Micro 240x150">240&times;150</button>
+        <button class="bar-btn compact" id="btnGhostBottom" onclick="actionToggleGhost()" title="Ghost / Sleep AFK Mode (~0% GPU)">Ghost AFK</button>
+        <button class="bar-btn compact danger-outline" onclick="actionCloseAll()" title="Tutup semua RobloxPlayerBeta.exe">Close All</button>
+      </div>
+
+      <div class="bar-right">
+        <button class="bar-btn" onclick="openModal('modalOptimizer', 'opt-gfx')">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          Window &amp; GPU
+        </button>
+        <button class="bar-btn launch-btn" onclick="actionLaunchSelected()">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg>
+          Launch
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- MODAL 1: ADD ACCOUNT (COOKIE SINGLE / BULK) -->
+  <div id="modalAddAccount" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalAddAccount')">
+    <div class="modal-card md">
+      <div class="modal-head">
+        <h3>Tambah Akun Roblox (Cookie <code>.ROBLOSECURITY</code>)</h3>
+        <button class="icon-btn" onclick="closeModal('modalAddAccount')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Tempel <b>1 cookie</b> atau <b>banyak cookie sekaligus</b> (1 baris = 1 akun). Mendukung format raw <code>_|WARNING:...</code>, <code>.ROBLOSECURITY=...</code>, maupun <code>username:password:cookie</code>. Cookie disimpan terenkripsi lokal memakai <b>Windows DPAPI</b>.</p>
+        <label class="field-lbl mt-10">Daftar Cookie (1 per baris)</label>
+        <textarea id="inputCookies" rows="7" placeholder="_|WARNING:-DO-NOT-SHARE-THIS.--..."></textarea>
+        <div class="row-2 mt-10">
+          <div>
+            <label class="field-lbl">Masukkan ke Group (opsional)</label>
+            <input type="text" id="inputCookieGroup" list="groupNameDatalist" placeholder="Pilih / ketik nama grup baru (misal: Main Farm)" />
+            <datalist id="groupNameDatalist"></datalist>
+          </div>
+          <div>
+            <label class="field-lbl">Catatan / Label Default (opsional)</label>
+            <input type="text" id="inputCookieNote" placeholder="Contoh: Main account / Alt" />
+          </div>
+        </div>
+        <label class="check-row mt-10">
+          <input type="checkbox" id="inputCookieVerify" checked />
+          <span>Otomatis verifikasi username &amp; status cookie</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="bar-btn ghost" onclick="closeModal('modalAddAccount')">Batal</button>
+        <button class="bar-btn launch-btn" onclick="submitImportCookies()">Simpan &amp; Impor Cookie</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: OPTIMIZER, WINDOW, GPU, PAGEFILE & LOGS -->
+  <div id="modalOptimizer" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalOptimizer')">
+    <div class="modal-card lg">
+      <div class="modal-head">
+        <h3>RoScale64 Optimizer &amp; System Control</h3>
+        <button class="icon-btn" onclick="closeModal('modalOptimizer')">&times;</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button class="m-tab active" data-mtab="opt-cpu" onclick="switchModalTab('opt-cpu')">CPU &amp; RAM Optimizer</button>
+        <button class="m-tab" data-mtab="opt-gfx" onclick="switchModalTab('opt-gfx')">Window, Grafik &amp; GPU</button>
+        <button class="m-tab" data-mtab="opt-tele" onclick="switchModalTab('opt-tele')">Deskripsi &amp; Telemetry</button>
+        <button class="m-tab" data-mtab="opt-sys" onclick="switchModalTab('opt-sys')">Wave-Launch, Mutex &amp; Pagefile</button>
+        <button class="m-tab" data-mtab="opt-logs" onclick="switchModalTab('opt-logs')">Log &amp; Proses Aktif</button>
+      </div>
+
+      <div class="modal-body scroll-body">
+        <!-- SUBTAB A: CPU & RAM -->
+        <div id="opt-cpu" class="m-panel active">
+          <div class="preset-row">
+            <button class="preset-btn" onclick="applyPreset('balanced')"><b>Balanced</b><span>30 FPS &bull; Below Normal</span></button>
+            <button class="preset-btn cyan" onclick="applyPreset('low_end')"><b>Low-End</b><span>15 FPS &bull; Cap 18% &bull; EcoQoS &bull; Micro</span></button>
+            <button class="preset-btn amber" onclick="applyPreset('super_kentang')"><b>Super Kentang Extreme</b><span>10 FPS &bull; Cap 10% &bull; 240&times;150 &bull; Mute</span></button>
+          </div>
+
+          <div class="grid-2 mt-12">
+            <div class="subcard">
+              <h4>Engine Optimizer Otomatis</h4>
+              <label class="check-row"><input type="checkbox" id="cfgAutoOptimize" /> <span>Auto-Optimize setiap Roblox baru terbuka</span></label>
+              <label class="check-row"><input type="checkbox" id="cfgCpuCapEnabled" /> <span>CPU Hard-Cap (Windows Job Object)</span></label>
+              <div class="field-group">
+                <label class="field-lbl">Batas CPU per Client (<b id="lblCpuPct">15%</b>)</label>
+                <input type="range" id="cfgCpuCapPercent" min="3" max="80" value="15" oninput="document.getElementById('lblCpuPct').textContent=this.value+'%'" />
+              </div>
+              <label class="check-row"><input type="checkbox" id="cfgEcoQoS" /> <span>Windows Efficiency Mode (EcoQoS)</span></label>
+              <div class="field-group">
+                <label class="field-lbl">Prioritas Proses</label>
+                <select id="cfgPriorityMode">
+                  <option value="idle">Very Low (Idle) — Paling ringan</option>
+                  <option value="below_normal">Below Normal</option>
+                  <option value="normal">Normal</option>
+                </select>
+              </div>
+              <label class="check-row"><input type="checkbox" id="cfgECorePin" /> <span>E-Core / Core Quarantine Pinning (<span id="lblCpuTopo">-</span>)</span></label>
+              <label class="check-row"><input type="checkbox" id="cfgAutoTrim" /> <span>Smart Auto-Trim RAM berkala</span></label>
+              <div class="row-2">
+                <div>
+                  <label class="field-lbl">Interval Trim (dtk)</label>
+                  <input type="number" id="cfgAutoTrimSec" min="5" max="300" value="25" />
+                </div>
+                <div>
+                  <label class="field-lbl">Leak Limit MB (0=Off)</label>
+                  <input type="number" id="cfgLeakMB" min="0" max="16384" value="0" />
+                </div>
+              </div>
+              <label class="check-row"><input type="checkbox" id="cfgWasapiMute" /> <span>WASAPI Mute Audio per proses Roblox</span></label>
+              <label class="check-row"><input type="checkbox" id="cfgFreezeWatchdog" /> <span>Anti-Freeze Watchdog (tutup jika Hung &gt; 60 dtk)</span></label>
+              <div class="row-gap mt-10">
+                <button class="bar-btn launch-btn" onclick="saveConfig(true)">Simpan &amp; Terapkan</button>
+                <button class="bar-btn ghost" onclick="actionRestoreAll()">Reset Normal</button>
+              </div>
+            </div>
+
+            <div class="subcard">
+              <h4>Kernel RAM, Audio &amp; Mode Dingin</h4>
+              <p class="muted">Gabungkan halaman RAM identik (Page Combining) &amp; bersihkan Standby RAM. Membutuhkan <b>Mode Administrator</b>.</p>
+              <div class="row-gap mt-10">
+                <button class="bar-btn launch-btn" onclick="actionKernelSweep()">Kernel RAM Sweep (Admin)</button>
+                <button class="bar-btn" onclick="actionTrimRam()">Trim RAM Biasa</button>
+              </div>
+              <hr class="sep" />
+              <h4>Mode Dingin Laptop (Matikan Turbo Boost)</h4>
+              <p class="muted">Status: <b id="lblCoolMode">Nonaktif</b></p>
+              <div class="row-gap mt-10">
+                <button class="bar-btn" onclick="actionCoolMode(true, 90)">Aktifkan Mode Dingin (90%)</button>
+                <button class="bar-btn ghost" onclick="actionCoolMode(false, 100)">Kembalikan Normal</button>
+              </div>
+              <hr class="sep" />
+              <h4>Audio WASAPI</h4>
+              <div class="row-gap mt-10">
+                <button class="bar-btn" onclick="actionWasapiMute(true)">Mute Semua Roblox</button>
+                <button class="bar-btn ghost" onclick="actionWasapiMute(false)">Unmute Semua</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUBTAB B: WINDOW, GRAFIK & GPU -->
+        <div id="opt-gfx" class="m-panel">
+          <div class="grid-2">
+            <div class="subcard">
+              <h4>Window Grid &amp; Ghost AFK Mode</h4>
+              <div class="grid-2 mt-10">
+                <button class="bar-btn" onclick="actionArrange('ultra_micro')">Ultra-Micro (240&times;150)</button>
+                <button class="bar-btn" onclick="actionArrange('micro')">Micro (320&times;200)</button>
+                <button class="bar-btn" onclick="actionArrange('mini')">Mini (480&times;300)</button>
+                <button class="bar-btn" onclick="actionArrange('auto_grid')">Auto-Grid Layar</button>
+                <button class="bar-btn ghost" onclick="actionArrange('normal')">Normal (800&times;600)</button>
+                <button class="bar-btn ghost" onclick="actionAutoRename()">Auto-Label Semua</button>
+              </div>
+              <div class="row-gap mt-10">
+                <button class="bar-btn launch-btn" onclick="actionSetGhost(true)">Tidurkan Semua (Ghost AFK)</button>
+                <button class="bar-btn ghost" onclick="actionSetGhost(false)">Bangunkan Semua</button>
+              </div>
+              <div class="field-group mt-10">
+                <label class="field-lbl">Mode Jendela Otomatis Saat Launch</label>
+                <select id="cfgWindowMode">
+                  <option value="ultra_micro">Ultra-Micro (240x150)</option>
+                  <option value="micro">Micro (320x200)</option>
+                  <option value="mini">Mini (480x300)</option>
+                  <option value="ghost">Ghost / Sleep AFK Mode</option>
+                  <option value="keep">Jangan ubah otomatis</option>
+                </select>
+              </div>
+              <label class="check-row"><input type="checkbox" id="cfgAutoArrange" /> <span>Auto-Atur jendela saat proses baru terdeteksi</span></label>
+            </div>
+
+            <div class="subcard">
+              <h4>GlobalBasicSettings_13.xml &amp; Tekstur</h4>
+              <div class="row-2">
+                <div>
+                  <label class="field-lbl">FPS Cap (8–15 paling ringan)</label>
+                  <input type="number" id="gfxFpsCap" min="5" max="240" value="15" />
+                </div>
+                <div>
+                  <label class="field-lbl">Quality Level (1–10)</label>
+                  <input type="number" id="gfxQuality" min="1" max="10" value="1" />
+                </div>
+              </div>
+              <div class="field-group mt-10">
+                <label class="field-lbl">Graphics API</label>
+                <select id="gfxApi">
+                  <option value="d3d11">Direct3D 11</option>
+                  <option value="vulkan">Vulkan</option>
+                  <option value="auto">Auto</option>
+                </select>
+              </div>
+              <label class="check-row"><input type="checkbox" id="gfxMuteVol" checked /> <span>MasterVolume = 0</span></label>
+              <div class="row-gap mt-10">
+                <button class="bar-btn launch-btn" onclick="actionApplyGlobalGfx(false)">Terapkan XML</button>
+                <button class="bar-btn ghost" onclick="actionApplyGlobalGfx(true)">Restore Backup</button>
+              </div>
+              <hr class="sep" />
+              <h4>Smooth Plastic (Lego Polos): <span id="lblSmoothStatus">-</span></h4>
+              <div class="row-gap mt-10">
+                <button class="bar-btn" onclick="actionSmoothPlastic(true)">Aktifkan Smooth Plastic</button>
+                <button class="bar-btn ghost" onclick="actionSmoothPlastic(false)">Pulihkan Tekstur</button>
+              </div>
+              <hr class="sep" />
+              <h4>Dual-GPU Switch &amp; Cache</h4>
+              <div class="row-gap mt-10">
+                <button class="bar-btn" onclick="actionGpuPref('igpu')">iGPU (Hemat VRAM)</button>
+                <button class="bar-btn ghost" onclick="actionGpuPref('dgpu')">dGPU</button>
+                <button class="bar-btn ghost" onclick="actionGpuPref('auto')">Auto</button>
+                <button class="bar-btn ghost" onclick="actionSweepCache()">Bersihkan Cache</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUBTAB TELEMETRY & DESKRIPSI -->
+        <div id="opt-tele" class="m-panel">
+          <div class="grid-2">
+            <div class="subcard">
+              <h4>JSON Folder Watcher (Baca File Status Otomatis)</h4>
+              <p class="muted">Arahkan ke folder lokal yang menyimpan file status <code>.json</code> per akun (misal folder data <code>Horse Manager</code> atau folder status lain). RoScale64 membaca secara <i>read-only</i> tiap 3 detik dan langsung menampilkannya di kolom <b>DESCRIPTION</b>.</p>
+              <div class="field-group mt-10">
+                <label class="field-lbl">Path Folder Status JSON</label>
+                <input type="text" id="cfgTelemetryFolder" placeholder="Contoh: C:\Users\USER\AppData\Roaming\Horse Manager" />
+              </div>
+              <p class="muted mt-10" id="lblTeleFolderStatus">Status: Belum disetel</p>
+              <div class="row-gap mt-10">
+                <button class="bar-btn launch-btn" onclick="actionSaveTelemetryFolder()">Simpan &amp; Scan Folder</button>
+                <button class="bar-btn ghost" onclick="actionResetTelemetry()">Reset Rate/Avg Sesi</button>
+              </div>
+            </div>
+
+            <div class="subcard">
+              <h4>Local Telemetry HTTP API (Real-Time)</h4>
+              <p class="muted">Kirim data JSON ke <code>POST http://127.0.0.1:17964/api/telemetry</code> dari helper/script lokal mana pun. Nilai <code>ratePerHour</code>, <code>gained</code>, dan <code>avgFps</code> otomatis dihitung bila tidak dikirim.</p>
+              <textarea id="teleExampleBox" rows="8" readonly class="mt-10">{
+  "username": "hardlinegame14837",
+  "currency": 240027,
+  "ratePerHour": 159406,
+  "gained": 214360,
+  "level": 15,
+  "levelPct": 26,
+  "eta": "7m",
+  "fps": 56,
+  "avgFps": 59,
+  "quest": "Quest: Derix"
+}</textarea>
+              <div class="row-gap mt-10">
+                <button class="bar-btn" onclick="copyTeleExample()">Salin Contoh JSON</button>
+                <button class="bar-btn ghost" onclick="sendDemoTelemetry()">Tes Preview di Akun #1</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUBTAB C: WAVE-LAUNCH, MUTEX & PAGEFILE -->
+        <div id="opt-sys" class="m-panel">
+          <div class="grid-2">
+            <div class="subcard">
+              <h4>Pengaturan Smart Wave-Launch</h4>
+              <div class="row-3">
+                <div>
+                  <label class="field-lbl">Jeda Aman (dtk)</label>
+                  <input type="number" id="waveDelay" min="3" max="60" value="8" />
+                </div>
+                <div>
+                  <label class="field-lbl">Max CPU (%)</label>
+                  <input type="number" id="waveMaxCpu" min="30" max="98" value="80" />
+                </div>
+                <div>
+                  <label class="field-lbl">Max Commit (%)</label>
+                  <input type="number" id="waveMaxRam" min="50" max="98" value="90" />
+                </div>
+              </div>
+              <div class="row-gap mt-10">
+                <button class="bar-btn launch-btn" onclick="saveConfig(false)">Simpan Pengaturan Wave</button>
+              </div>
+              <hr class="sep" />
+              <h4>Multi-Instance Singleton Mutex</h4>
+              <p class="muted" id="mutexDetail">Otomatis aktif saat Launch banyak akun.</p>
+              <div class="row-gap mt-10">
+                <button class="bar-btn" onclick="actionMutex(true)">Aktifkan Mutex</button>
+                <button class="bar-btn ghost" onclick="actionMutex(false)">Matikan Mutex</button>
+              </div>
+            </div>
+
+            <div class="subcard">
+              <h4>Virtual Memory / Pagefile Manager (Admin)</h4>
+              <p class="muted" id="pagefileDetail">Disarankan 16–32 GB di SSD untuk 15+ client Roblox.</p>
+              <div class="row-2 mt-10">
+                <div>
+                  <label class="field-lbl">Drive SSD</label>
+                  <input type="text" id="pfDrive" value="C" maxlength="2" />
+                </div>
+                <div>
+                  <label class="field-lbl">Ukuran (GB, 4–128)</label>
+                  <input type="number" id="pfSizeGB" min="4" max="128" value="24" />
+                </div>
+              </div>
+              <div class="row-gap mt-10">
+                <button class="bar-btn compact" onclick="document.getElementById('pfSizeGB').value=16">16 GB</button>
+                <button class="bar-btn compact" onclick="document.getElementById('pfSizeGB').value=24">24 GB</button>
+                <button class="bar-btn compact" onclick="document.getElementById('pfSizeGB').value=32">32 GB</button>
+                <button class="bar-btn compact" onclick="document.getElementById('pfSizeGB').value=48">48 GB</button>
+              </div>
+              <div class="row-gap mt-10">
+                <button class="bar-btn launch-btn" onclick="actionSetPagefile(false)">Terapkan Pagefile (Restart PC)</button>
+                <button class="bar-btn ghost" onclick="actionSetPagefile(true)">Default Windows</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUBTAB D: LOGS & ALL RUNNING ROBLOX PIDS -->
+        <div id="opt-logs" class="m-panel">
+          <div class="subcard">
+            <h4>Semua Proses <code>RobloxPlayerBeta.exe</code> Terdeteksi (<span id="lblProcCount">0</span>)</h4>
+            <div id="procListBox" class="mini-proc-list"></div>
+          </div>
+          <div class="subcard mt-12">
+            <h4>Log Aktivitas Real-Time</h4>
+            <div id="logBox" class="log-box"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: EXPORT COOKIES -->
+  <div id="modalExport" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalExport')">
+    <div class="modal-card md">
+      <div class="modal-head">
+        <h3>Export Cookies (<span id="exportCount">0</span>)</h3>
+        <button class="icon-btn" onclick="closeModal('modalExport')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <textarea id="exportBox" rows="8" readonly></textarea>
+      </div>
+      <div class="modal-foot">
+        <button class="bar-btn ghost" onclick="closeModal('modalExport')">Tutup</button>
+        <button class="bar-btn launch-btn" onclick="copyExportBox()">Salin Semua</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 4: CREATE / EDIT GROUP -->
+  <div id="modalGroup" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalGroup')">
+    <div class="modal-card sm">
+      <div class="modal-head">
+        <h3 id="modalGroupTitle">Buat Group Baru</h3>
+        <button class="icon-btn" onclick="closeModal('modalGroup')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="editGroupId" />
+        <label class="field-lbl">Nama Group</label>
+        <input type="text" id="editGroupName" placeholder="Contoh: Main Farm / Team Blox / Alt AFK" />
+
+        <label class="field-lbl mt-10">Warna Label Group</label>
+        <div id="colorSwatches" class="swatch-row"></div>
+        <input type="hidden" id="editGroupColor" value="#38bdf8" />
+
+        <div class="row-2 mt-10">
+          <div>
+            <label class="field-lbl">Default Place ID (opsional)</label>
+            <input type="text" id="editGroupPlaceId" placeholder="Auto-isi saat pilih grup" />
+          </div>
+          <div>
+            <label class="field-lbl">Default Job ID / Private (opsional)</label>
+            <input type="text" id="editGroupJobId" placeholder="Opsional" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot space-between">
+        <button id="btnDeleteGroup" class="bar-btn danger-outline hidden" onclick="submitDeleteGroup()">Hapus Group</button>
+        <div class="row-gap">
+          <button class="bar-btn ghost" onclick="closeModal('modalGroup')">Batal</button>
+          <button class="bar-btn launch-btn" onclick="submitSaveGroup()">Simpan Group</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 5: MOVE ACCOUNTS TO GROUP -->
+  <div id="modalMoveGroup" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalMoveGroup')">
+    <div class="modal-card sm">
+      <div class="modal-head">
+        <h3>Pindahkan <span id="moveGroupCount">0</span> Akun ke Group</h3>
+        <button class="icon-btn" onclick="closeModal('modalMoveGroup')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-lbl">Pilih Group yang Sudah Ada</label>
+        <select id="moveGroupSelect" onchange="if(this.value!=='__new__') document.getElementById('moveGroupNewInput').value=''">
+          <option value="">-- Tanpa Grup (Ungrouped) --</option>
+        </select>
+        <label class="field-lbl mt-10">Atau Buat Group Baru Langsung</label>
+        <input type="text" id="moveGroupNewInput" placeholder="Ketik nama grup baru (opsional)..." />
+      </div>
+      <div class="modal-foot">
+        <button class="bar-btn ghost" onclick="closeModal('modalMoveGroup')">Batal</button>
+        <button class="bar-btn launch-btn" onclick="submitMoveGroup()">Pindahkan</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

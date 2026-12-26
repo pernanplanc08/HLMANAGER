@@ -1,0 +1,195 @@
+package config
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+// Config stores persistent settings for RoScale64.
+type Config struct {
+	Port int `json:"port"`
+
+	// Active Optimizer Profile
+	Preset             string `json:"preset"` // "balanced", "low_end", "super_kentang", "custom"
+	AutoOptimize       bool   `json:"autoOptimize"`
+	AutoOptimizeSec    int    `json:"autoOptimizeSec"`
+	StartupGraceSec    int    `json:"startupGraceSec"` // Wait N seconds after Roblox spawns before throttling/trimming
+	CpuCapEnabled      bool   `json:"cpuCapEnabled"`
+	CpuCapPercent      int    `json:"cpuCapPercent"` // 1 - 100
+	EcoQoSEnabled      bool   `json:"ecoQosEnabled"`
+	PriorityMode       string `json:"priorityMode"` // "normal", "below_normal", "idle"
+	ECorePinEnabled    bool   `json:"eCorePinEnabled"`
+	AutoTrimEnabled    bool   `json:"autoTrimEnabled"`
+	AutoTrimSec        int    `json:"autoTrimSec"`
+	WasapiMuteEnabled  bool   `json:"wasapiMuteEnabled"`
+	WindowMode         string `json:"windowMode"` // "keep", "mini", "micro", "ultra_micro", "ghost"
+	AutoArrangeOnNew   bool   `json:"autoArrangeOnNew"`
+	FreezeWatchdog     bool   `json:"freezeWatchdog"`
+	LeakThresholdMB    int    `json:"leakThresholdMB"` // 0 = disabled, e.g. 1200 MB
+	FpsCap             int    `json:"fpsCap"`          // e.g. 10, 15, 30, 60
+	GraphicsQuality    int    `json:"graphicsQuality"` // 1 - 10
+	GraphicsAPI        string `json:"graphicsApi"`     // "auto", "d3d11", "vulkan"
+	HoldMutexOnStartup bool   `json:"holdMutexOnStartup"`
+
+	// RAM 3.7.2 Bridge
+	RAMFolder      string `json:"ramFolder"`
+	RAMHost        string `json:"ramHost"`
+	RAMPort        int    `json:"ramPort"`
+	RAMPassword    string `json:"ramPassword"`
+	WaveDelaySec   int    `json:"waveDelaySec"`
+	WaveMaxCpuPct  int    `json:"waveMaxCpuPct"`
+	WaveMaxRamPct  int    `json:"waveMaxRamPct"`
+	WaveBatchSize  int    `json:"waveBatchSize"`
+	DefaultPlaceID  string `json:"defaultPlaceId"`
+	DefaultJobID    string `json:"defaultJobId"`
+	TelemetryFolder string `json:"telemetryFolder"`
+}
+
+func Default() Config {
+	return Config{
+		Port:               17964,
+		Preset:             "low_end",
+		AutoOptimize:       true,
+		AutoOptimizeSec:    8,
+		StartupGraceSec:    25,
+		CpuCapEnabled:      false,
+		CpuCapPercent:      25,
+		EcoQoSEnabled:      true,
+		PriorityMode:       "below_normal",
+		ECorePinEnabled:    false,
+		AutoTrimEnabled:    true,
+		AutoTrimSec:        30,
+		WasapiMuteEnabled:  true,
+		WindowMode:         "keep",
+		AutoArrangeOnNew:   false,
+		FreezeWatchdog:     false,
+		LeakThresholdMB:    0,
+		FpsCap:             15,
+		GraphicsQuality:    1,
+		GraphicsAPI:        "d3d11",
+		HoldMutexOnStartup: true,
+
+		RAMFolder:      "",
+		RAMHost:        "127.0.0.1",
+		RAMPort:        7963,
+		RAMPassword:    "",
+		WaveDelaySec:   8,
+		WaveMaxCpuPct:  85,
+		WaveMaxRamPct:  92,
+		WaveBatchSize:  1,
+		DefaultPlaceID: "",
+		DefaultJobID:   "",
+	}
+}
+
+type Store struct {
+	mu   sync.RWMutex
+	path string
+	cfg  Config
+}
+
+func NewStore(appDir string) *Store {
+	s := &Store{
+		path: filepath.Join(appDir, "roscale64-config.json"),
+		cfg:  Default(),
+	}
+	_ = s.Load()
+	return s
+}
+
+func (s *Store) Load() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := os.ReadFile(s.path)
+	if err != nil {
+		return err
+	}
+	c := Default()
+	if err := json.Unmarshal(b, &c); err != nil {
+		return err
+	}
+	s.cfg = c
+	return nil
+}
+
+func (s *Store) Get() Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+func (s *Store) Update(fn func(*Config)) error {
+	s.mu.Lock()
+	fn(&s.cfg)
+	c := s.cfg
+	s.mu.Unlock()
+	return s.save(c)
+}
+
+func (s *Store) Set(c Config) error {
+	s.mu.Lock()
+	s.cfg = c
+	s.mu.Unlock()
+	return s.save(c)
+}
+
+func (s *Store) save(c Config) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.path, b, 0o644)
+}
+
+// ApplyPreset updates fields for a named preset without clobbering RAM bridge settings.
+func ApplyPreset(c *Config, name string) bool {
+	switch name {
+	case "balanced":
+		c.Preset = "balanced"
+		c.CpuCapEnabled = false
+		c.CpuCapPercent = 35
+		c.EcoQoSEnabled = false
+		c.PriorityMode = "below_normal"
+		c.AutoTrimEnabled = true
+		c.AutoTrimSec = 45
+		c.WasapiMuteEnabled = false
+		c.WindowMode = "mini"
+		c.FpsCap = 30
+		c.GraphicsQuality = 1
+		return true
+	case "low_end":
+		c.Preset = "low_end"
+		c.StartupGraceSec = 25
+		c.CpuCapEnabled = true
+		c.CpuCapPercent = 25
+		c.EcoQoSEnabled = true
+		c.PriorityMode = "below_normal"
+		c.AutoTrimEnabled = true
+		c.AutoTrimSec = 30
+		c.WasapiMuteEnabled = true
+		c.WindowMode = "micro"
+		c.FpsCap = 15
+		c.GraphicsQuality = 1
+		return true
+	case "super_kentang":
+		c.Preset = "super_kentang"
+		c.CpuCapEnabled = true
+		c.CpuCapPercent = 10
+		c.EcoQoSEnabled = true
+		c.PriorityMode = "idle"
+		c.AutoTrimEnabled = true
+		c.AutoTrimSec = 15
+		c.WasapiMuteEnabled = true
+		c.WindowMode = "ultra_micro"
+		c.FpsCap = 10
+		c.GraphicsQuality = 1
+		return true
+	default:
+		return false
+	}
+}

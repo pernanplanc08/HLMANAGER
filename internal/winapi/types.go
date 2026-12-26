@@ -1,0 +1,76 @@
+package winapi
+
+// Shared OS-agnostic data structures used by winapi implementations and stubs.
+
+type SystemMemory struct {
+	MemoryLoadPct  uint32  `json:"memoryLoadPct"`
+	TotalPhysMB    uint64  `json:"totalPhysMB"`
+	AvailPhysMB    uint64  `json:"availPhysMB"`
+	UsedPhysMB     uint64  `json:"usedPhysMB"`
+	TotalCommitMB  uint64  `json:"totalCommitMB"`
+	AvailCommitMB  uint64  `json:"availCommitMB"`
+	UsedCommitMB   uint64  `json:"usedCommitMB"`
+	CommitLoadPct  float64 `json:"commitLoadPct"`
+	PagefileSizeMB uint64  `json:"pagefileSizeMB"`
+}
+
+type ProcessEntry struct {
+	PID         uint32 `json:"pid"`
+	ParentPID   uint32 `json:"parentPid"`
+	ExeName     string `json:"exeName"`
+	FullPath    string `json:"fullPath,omitempty"`
+	Threads     uint32 `json:"threads"`
+	WorkingSetB uint64 `json:"workingSetBytes"`
+	PrivateB    uint64 `json:"privateBytes"`
+}
+
+type WindowInfo struct {
+	HWND        uintptr `json:"hwnd"`
+	PID         uint32  `json:"pid"`
+	Title       string  `json:"title"`
+	Visible     bool    `json:"visible"`
+	Minimized   bool    `json:"minimized"`
+	Hung        bool    `json:"hung"`
+	X           int32   `json:"x"`
+	Y           int32   `json:"y"`
+	Width       int32   `json:"width"`
+	Height      int32   `json:"height"`
+}
+
+type Rect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+type CpuTopology struct {
+	TotalLogical int      `json:"totalLogical"`
+	IsHybrid     bool     `json:"isHybrid"`
+	ECoreCount   int      `json:"eCoreCount"`
+	PCoreCount   int      `json:"pCoreCount"`
+	ECoreIDs     []uint32 `json:"-"`
+	QuarantineIDs []uint32 `json:"-"` // E-Cores on hybrid CPUs, or upper half cores on homogeneous CPUs
+}
+
+type CoolModeBackup struct {
+	Active         bool   `json:"active"`
+	MaxCpuPct      uint32 `json:"maxCpuPct"`
+	OrigBoostAC    uint32 `json:"origBoostAC"`
+	OrigBoostDC    uint32 `json:"origBoostDC"`
+	OrigThrottleAC uint32 `json:"origThrottleAC"`
+	OrigThrottleDC uint32 `json:"origThrottleDC"`
+	HasBackup      bool   `json:"hasBackup"`
+}
+
+const (
+	PriorityNormal      uint32 = 0x00000020
+	PriorityBelowNormal uint32 = 0x00004000
+	PriorityIdle        uint32 = 0x00000040
+
+	SWHide           int32 = 0
+	SWShowNormal     int32 = 1
+	SWShowMinimized  int32 = 2
+	SWShowMinNoAct   int32 = 7
+	SWRestore        int32 = 9
+)

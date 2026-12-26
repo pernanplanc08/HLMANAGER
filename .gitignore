@@ -1,0 +1,22 @@
+# Build outputs (uploaded via GitHub Releases instead of git history)
+dist/
+*.exe
+*.zip
+
+# Local runtime/config/vault data (NEVER commit cookies or bindings)
+data/
+accounts-vault.json
+account-groups.json
+runtime-bindings.json
+roscale64-config.json
+pagefile-backup.json
+GlobalBasicSettings_13.backup.xml
+texture-backup/
+*.bak
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

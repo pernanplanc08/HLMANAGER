@@ -1,0 +1,1159 @@
+package accounts
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"roscale64/internal/config"
+	"roscale64/internal/mutex"
+	"roscale64/internal/optimizer"
+	"roscale64/internal/telemetry"
+	"roscale64/internal/winapi"
+)
+
+const robloxUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+type AccountRecord struct {
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName,omitempty"`
+	UserID      int64  `json:"userId,omitempty"`
+	Group       string `json:"group,omitempty"`
+	Note        string `json:"note,omitempty"`
+	CookieEnc   string `json:"cookieEnc"`
+	CookieHash  string `json:"cookieHash"`
+	BaseStatus  string `json:"baseStatus"` // "active", "warning", "dead", "unchecked"
+	LastChecked string `json:"lastChecked,omitempty"`
+	LastError   string `json:"lastError,omitempty"`
+	AddedAt     string `json:"addedAt"`
+}
+
+// AccountView combines stored account info with live Roblox process & game telemetry.
+type AccountView struct {
+	ID          string                      `json:"id"`
+	Username    string                      `json:"username"`
+	DisplayName string                      `json:"displayName,omitempty"`
+	UserID      int64                       `json:"userId,omitempty"`
+	Group       string                      `json:"group,omitempty"`
+	Note        string                      `json:"note,omitempty"`
+	Status      string                      `json:"status"` // "active", "running", "sleep", "warning", "dead"
+	StatusLabel string                      `json:"statusLabel"`
+	LastChecked string                      `json:"lastChecked,omitempty"`
+	LastError   string                      `json:"lastError,omitempty"`
+	PID         uint32                      `json:"pid,omitempty"`
+	WorkingMB   float64                     `json:"workingMB,omitempty"`
+	PrivateMB   float64                     `json:"privateMB,omitempty"`
+	Width       int32                       `json:"width,omitempty"`
+	Height      int32                       `json:"height,omitempty"`
+	CpuCapped   bool                        `json:"cpuCapped,omitempty"`
+	CpuCapPct   int                         `json:"cpuCapPct,omitempty"`
+	EcoQoS      bool                        `json:"ecoQos,omitempty"`
+	Minimized   bool                        `json:"minimized,omitempty"`
+	Hung        bool                        `json:"hung,omitempty"`
+	UptimeSec   int64                       `json:"uptimeSec,omitempty"`
+	Telemetry   *telemetry.AccountTelemetry `json:"telemetry,omitempty"`
+}
+
+type SummaryCounts struct {
+	Total   int `json:"total"`
+	Active  int `json:"active"`
+	Running int `json:"running"`
+	Sleep   int `json:"sleep"`
+	Warning int `json:"warning"`
+	Dead    int `json:"dead"`
+}
+
+type DirectWaveStatus struct {
+	Running        bool     `json:"running"`
+	Total          int      `json:"total"`
+	Completed      int      `json:"completed"`
+	Failed         int      `json:"failed"`
+	CurrentAccount string   `json:"currentAccount"`
+	Phase          string   `json:"phase"`
+	LastError      string   `json:"lastError,omitempty"`
+	LaunchedIDs    []string `json:"launchedIds"`
+}
+
+type CheckStatus struct {
+	Running bool   `json:"running"`
+	Total   int    `json:"total"`
+	Done    int    `json:"done"`
+	Valid   int    `json:"valid"`
+	Dead    int    `json:"dead"`
+	Phase   string `json:"phase"`
+}
+
+type runtimeBinding struct {
+	PID        uint32    `json:"pid"`
+	LaunchedAt time.Time `json:"launchedAt"`
+}
+
+type Vault struct {
+	path       string
+	bindPath   string
+	groupsPath string
+	store      *config.Store
+	engine     *optimizer.Engine
+	holder     *mutex.Holder
+	tele       *telemetry.Manager
+	http       *http.Client
+
+	mu       sync.Mutex
+	records  []AccountRecord
+	groups   []GroupRecord
+	bindings map[string]*runtimeBinding // accountID -> bound PID
+
+	waveMu     sync.Mutex
+	wave       DirectWaveStatus
+	waveCancel context.CancelFunc
+
+	checkMu sync.Mutex
+	checkSt CheckStatus
+
+	// Overridable endpoints for unit tests
+	authCheckURL  string
+	authTicketURL string
+}
+
+func NewVault(appDir string, store *config.Store, engine *optimizer.Engine, holder *mutex.Holder) *Vault {
+	v := &Vault{
+		path:          filepath.Join(appDir, "accounts-vault.json"),
+		bindPath:      filepath.Join(appDir, "runtime-bindings.json"),
+		groupsPath:    filepath.Join(appDir, "account-groups.json"),
+		store:         store,
+		engine:        engine,
+		holder:        holder,
+		http:          &http.Client{Timeout: 12 * time.Second},
+		bindings:      make(map[string]*runtimeBinding),
+		authCheckURL:  "https://users.roblox.com/v1/users/authenticated",
+		authTicketURL: "https://auth.roblox.com/v1/authentication-ticket",
+	}
+	_ = v.load()
+	_ = v.loadGroups()
+	_ = v.loadBindings()
+	return v
+}
+
+func (v *Vault) loadBindings() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	b, err := os.ReadFile(v.bindPath)
+	if err != nil {
+		return err
+	}
+	var loaded map[string]*runtimeBinding
+	if err := json.Unmarshal(b, &loaded); err != nil {
+		return err
+	}
+	if loaded != nil {
+		v.bindings = loaded
+	}
+	return nil
+}
+
+func (v *Vault) saveBindingsLocked() {
+	if v.bindPath == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(v.bindPath), 0o755)
+	if b, err := json.MarshalIndent(v.bindings, "", "  "); err == nil {
+		_ = os.WriteFile(v.bindPath, b, 0o644)
+	}
+}
+
+func (v *Vault) load() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	b, err := os.ReadFile(v.path)
+	if err != nil {
+		return err
+	}
+	var recs []AccountRecord
+	if err := json.Unmarshal(b, &recs); err != nil {
+		return err
+	}
+	v.records = recs
+	return nil
+}
+
+func (v *Vault) saveLocked() error {
+	if err := os.MkdirAll(filepath.Dir(v.path), 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(v.records, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(v.path, b, 0o600)
+}
+
+func newID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func hashCookie(c string) string {
+	h := sha256.Sum256([]byte(c))
+	return hex.EncodeToString(h[:12])
+}
+
+// NormalizeCookie extracts the clean .ROBLOSECURITY cookie value from raw input,
+// ".ROBLOSECURITY=...", or "user:pass:_|WARNING:..." bulk line formats.
+func NormalizeCookie(raw string) (cookie string, hintUser string) {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, `"'`)
+	if s == "" {
+		return "", ""
+	}
+	// Look for standard Roblox warning cookie marker first
+	if idx := strings.Index(s, "_|WARNING:-DO-NOT-SHARE-THIS"); idx >= 0 {
+		prefix := strings.TrimSpace(s[:idx])
+		if prefix != "" && !strings.Contains(strings.ToLower(prefix), "roblosecurity") {
+			parts := strings.Split(prefix, ":")
+			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
+				hintUser = strings.TrimSpace(parts[0])
+			}
+		}
+		tok := s[idx:]
+		if semi := strings.IndexAny(tok, "; \t\r\n"); semi > 0 {
+			tok = tok[:semi]
+		}
+		return strings.TrimSpace(tok), hintUser
+	}
+	// Strip .ROBLOSECURITY= if present
+	lower := strings.ToLower(s)
+	if idx := strings.Index(lower, ".roblosecurity="); idx >= 0 {
+		tok := s[idx+len(".roblosecurity="):]
+		if semi := strings.IndexAny(tok, "; \t\r\n"); semi > 0 {
+			tok = tok[:semi]
+		}
+		return strings.TrimSpace(tok), ""
+	}
+	return s, ""
+}
+
+type ImportResult struct {
+	Added     int      `json:"added"`
+	Updated   int      `json:"updated"`
+	Skipped   int      `json:"skipped"`
+	Invalid   int      `json:"invalid"`
+	Messages  []string `json:"messages,omitempty"`
+}
+
+// ImportCookies imports one or many cookies (newline separated), validates them if verify=true, and stores encrypted via DPAPI.
+func (v *Vault) ImportCookies(rawText string, defaultNote string, defaultGroup string, verify bool) ImportResult {
+	lines := strings.Split(strings.ReplaceAll(rawText, "\r\n", "\n"), "\n")
+	res := ImportResult{}
+	var toVerify []string
+	defaultGroup = strings.TrimSpace(defaultGroup)
+	if defaultGroup != "" {
+		v.mu.Lock()
+		v.ensureGroupExistsLocked(defaultGroup)
+		v.mu.Unlock()
+	}
+
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		cookie, hintUser := NormalizeCookie(line)
+		if len(cookie) < 40 {
+			res.Invalid++
+			continue
+		}
+
+		enc, err := winapi.DPAPIEncrypt([]byte(cookie))
+		if err != nil {
+			res.Invalid++
+			res.Messages = append(res.Messages, "DPAPI error: "+err.Error())
+			continue
+		}
+		cHash := hashCookie(cookie)
+
+		v.mu.Lock()
+		existingIdx := -1
+		for i, r := range v.records {
+			if r.CookieHash == cHash {
+				existingIdx = i
+				break
+			}
+		}
+		if existingIdx >= 0 {
+			v.records[existingIdx].CookieEnc = enc
+			if defaultNote != "" {
+				v.records[existingIdx].Note = defaultNote
+			}
+			if defaultGroup != "" {
+				v.records[existingIdx].Group = defaultGroup
+			}
+			id := v.records[existingIdx].ID
+			_ = v.saveLocked()
+			v.mu.Unlock()
+			res.Updated++
+			toVerify = append(toVerify, id)
+			continue
+		}
+
+		username := hintUser
+		if username == "" {
+			username = "Account-" + cHash[:6]
+		}
+		rec := AccountRecord{
+			ID:         newID(),
+			Username:   username,
+			Group:      defaultGroup,
+			Note:       defaultNote,
+			CookieEnc:  enc,
+			CookieHash: cHash,
+			BaseStatus: "unchecked",
+			AddedAt:    time.Now().Format("2006-01-02 15:04"),
+		}
+		v.records = append(v.records, rec)
+		_ = v.saveLocked()
+		v.mu.Unlock()
+		res.Added++
+		toVerify = append(toVerify, rec.ID)
+	}
+
+	if verify && len(toVerify) > 0 {
+		v.CheckIDs(toVerify)
+	}
+	v.engine.Log("info", "Impor Cookie selesai: +%d baru, %d diperbarui, %d tidak valid.", res.Added, res.Updated, res.Invalid)
+	return res
+}
+
+func (v *Vault) RemoveIDs(ids []string) int {
+	if len(ids) == 0 {
+		return 0
+	}
+	drop := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		drop[id] = true
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	kept := make([]AccountRecord, 0, len(v.records))
+	removed := 0
+	for _, r := range v.records {
+		if drop[r.ID] {
+			delete(v.bindings, r.ID)
+			removed++
+			continue
+		}
+		kept = append(kept, r)
+	}
+	v.records = kept
+	_ = v.saveLocked()
+	if removed > 0 {
+		v.engine.Log("warn", "%d akun dihapus dari brankas.", removed)
+	}
+	return removed
+}
+
+func (v *Vault) UpdateNote(id, note string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.records {
+		if v.records[i].ID == id {
+			v.records[i].Note = strings.TrimSpace(note)
+			return v.saveLocked()
+		}
+	}
+	return fmt.Errorf("akun tidak ditemukan")
+}
+
+func (v *Vault) ExportCookies(ids []string, onlyValid bool) (string, int) {
+	want := map[string]bool{}
+	for _, id := range ids {
+		want[id] = true
+	}
+	v.mu.Lock()
+	recs := append([]AccountRecord(nil), v.records...)
+	v.mu.Unlock()
+
+	var out []string
+	for _, r := range recs {
+		if len(want) > 0 && !want[r.ID] {
+			continue
+		}
+		if onlyValid && r.BaseStatus == "dead" {
+			continue
+		}
+		plain, err := winapi.DPAPIDecrypt(r.CookieEnc)
+		if err != nil || len(plain) == 0 {
+			continue
+		}
+		out = append(out, string(plain))
+	}
+	return strings.Join(out, "\n"), len(out)
+}
+
+func (v *Vault) getDecryptedCookie(id string) (AccountRecord, string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for _, r := range v.records {
+		if r.ID == id {
+			plain, err := winapi.DPAPIDecrypt(r.CookieEnc)
+			if err != nil {
+				return r, "", fmt.Errorf("gagal dekripsi cookie DPAPI: %v", err)
+			}
+			return r, string(plain), nil
+		}
+	}
+	return AccountRecord{}, "", fmt.Errorf("akun tidak ditemukan")
+}
+
+type robloxAuthUser struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName"`
+}
+
+func (v *Vault) CheckAccount(id string) (AccountRecord, error) {
+	rec, cookie, err := v.getDecryptedCookie(id)
+	if err != nil {
+		return rec, err
+	}
+	req, err := http.NewRequest(http.MethodGet, v.authCheckURL, nil)
+	if err != nil {
+		return rec, err
+	}
+	req.Header.Set("Cookie", ".ROBLOSECURITY="+cookie)
+	req.Header.Set("User-Agent", robloxUserAgent)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := v.http.Do(req)
+	nowStr := time.Now().Format("15:04:05")
+	if err != nil {
+		v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "warning", nowStr, "Jaringan error: "+err.Error())
+		return rec, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var u robloxAuthUser
+		if err := json.Unmarshal(body, &u); err != nil || u.Name == "" {
+			v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "warning", nowStr, "Respons Roblox tidak valid")
+			return rec, fmt.Errorf("respons tidak valid")
+		}
+		v.updateCheckResult(id, u.Name, u.DisplayName, u.ID, "active", nowStr, "")
+		rec.Username = u.Name
+		rec.DisplayName = u.DisplayName
+		rec.UserID = u.ID
+		rec.BaseStatus = "active"
+		return rec, nil
+	case http.StatusUnauthorized:
+		v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "dead", nowStr, "Cookie mati / expired (HTTP 401)")
+		return rec, nil
+	case http.StatusForbidden:
+		v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "warning", nowStr, "Akses ditolak sementara / WAF (HTTP 403) — coba Cek ulang")
+		return rec, nil
+	case http.StatusTooManyRequests:
+		v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "warning", nowStr, "Rate limit Roblox (HTTP 429) — coba lagi sebentar")
+		return rec, nil
+	default:
+		v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "warning", nowStr, fmt.Sprintf("HTTP %d dari Roblox", resp.StatusCode))
+		return rec, nil
+	}
+}
+
+func (v *Vault) updateCheckResult(id, username, displayName string, userID int64, status, checkedAt, lastErr string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for i := range v.records {
+		if v.records[i].ID == id {
+			if username != "" {
+				v.records[i].Username = username
+			}
+			if displayName != "" {
+				v.records[i].DisplayName = displayName
+			}
+			if userID > 0 {
+				v.records[i].UserID = userID
+			}
+			v.records[i].BaseStatus = status
+			v.records[i].LastChecked = checkedAt
+			v.records[i].LastError = lastErr
+			break
+		}
+	}
+	// Deduplicate if two entries resolved to the same Roblox UserID
+	if userID > 0 {
+		seen := false
+		kept := make([]AccountRecord, 0, len(v.records))
+		for _, r := range v.records {
+			if r.UserID == userID {
+				if r.ID == id {
+					kept = append(kept, r)
+					seen = true
+				} else if !seen {
+					// keep only the newly checked one
+					continue
+				} else {
+					continue
+				}
+			} else {
+				kept = append(kept, r)
+			}
+		}
+		v.records = kept
+	}
+	_ = v.saveLocked()
+}
+
+func (v *Vault) CheckIDs(ids []string) {
+	v.checkMu.Lock()
+	if v.checkSt.Running {
+		v.checkMu.Unlock()
+		return
+	}
+	v.checkSt = CheckStatus{
+		Running: true,
+		Total:   len(ids),
+		Phase:   fmt.Sprintf("Memeriksa %d cookie...", len(ids)),
+	}
+	v.checkMu.Unlock()
+
+	go func() {
+		defer func() {
+			v.checkMu.Lock()
+			v.checkSt.Running = false
+			v.checkSt.Phase = fmt.Sprintf("Selesai (%d valid, %d mati)", v.checkSt.Valid, v.checkSt.Dead)
+			v.checkMu.Unlock()
+		}()
+
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for _, id := range ids {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(accID string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				rec, _ := v.CheckAccount(accID)
+				v.checkMu.Lock()
+				v.checkSt.Done++
+				if rec.BaseStatus == "active" {
+					v.checkSt.Valid++
+				} else if rec.BaseStatus == "dead" {
+					v.checkSt.Dead++
+				}
+				v.checkSt.Phase = fmt.Sprintf("Cek cookie %d/%d...", v.checkSt.Done, v.checkSt.Total)
+				v.checkMu.Unlock()
+			}(id)
+		}
+		wg.Wait()
+		v.engine.Log("info", "Pengecekan cookie selesai: %d akun dicek.", len(ids))
+	}()
+}
+
+func (v *Vault) CheckAll() int {
+	v.mu.Lock()
+	ids := make([]string, 0, len(v.records))
+	for _, r := range v.records {
+		ids = append(ids, r.ID)
+	}
+	v.mu.Unlock()
+	if len(ids) > 0 {
+		v.CheckIDs(ids)
+	}
+	return len(ids)
+}
+
+func (v *Vault) GetCheckStatus() CheckStatus {
+	v.checkMu.Lock()
+	defer v.checkMu.Unlock()
+	return v.checkSt
+}
+
+func (v *Vault) SetTelemetry(t *telemetry.Manager) {
+	v.mu.Lock()
+	v.tele = t
+	v.mu.Unlock()
+}
+
+func (v *Vault) AllUserIDs() []int64 {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var ids []int64
+	for _, r := range v.records {
+		if r.UserID > 0 {
+			ids = append(ids, r.UserID)
+		}
+	}
+	return ids
+}
+
+// ListWithLiveState merges stored vault records with live Roblox process & game telemetry.
+func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
+	clients := v.engine.ListClients()
+	clientByPID := make(map[uint32]optimizer.ClientInstance, len(clients))
+	for _, c := range clients {
+		clientByPID[c.PID] = c
+	}
+	cfg := v.store.Get()
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	// Track which PIDs are already bound to live accounts
+	usedPIDs := make(map[uint32]bool)
+	bindingsDirty := false
+	for accID, b := range v.bindings {
+		if _, alive := clientByPID[b.PID]; alive {
+			usedPIDs[b.PID] = true
+		} else {
+			delete(v.bindings, accID)
+			bindingsDirty = true
+		}
+	}
+
+	// Auto-reattach unbound running RobloxPlayerBeta.exe windows (zero relaunch needed after RoScale64 restart/update!)
+	// 1) Match by Window Title containing username (e.g. "hardlinegame14837 [PID 25020]")
+	for _, r := range v.records {
+		if _, already := v.bindings[r.ID]; already || r.Username == "" {
+			continue
+		}
+		uLow := strings.ToLower(r.Username)
+		for _, c := range clients {
+			if usedPIDs[c.PID] {
+				continue
+			}
+			if c.Title != "" && strings.Contains(strings.ToLower(c.Title), uLow) {
+				v.bindings[r.ID] = &runtimeBinding{PID: c.PID, LaunchedAt: time.Now().Add(-30 * time.Second)}
+				usedPIDs[c.PID] = true
+				bindingsDirty = true
+				break
+			}
+		}
+	}
+
+	// 2) Match remaining unbound accounts via active Roblox log UserID/Username
+	if v.tele != nil {
+		for _, r := range v.records {
+			if _, already := v.bindings[r.ID]; already {
+				continue
+			}
+			if pid := v.tele.FindRunningPIDForUser(r.Username, r.UserID, clientByPID, usedPIDs); pid != 0 {
+				v.bindings[r.ID] = &runtimeBinding{PID: pid, LaunchedAt: time.Now().Add(-30 * time.Second)}
+				usedPIDs[pid] = true
+				bindingsDirty = true
+			}
+		}
+	}
+
+	if bindingsDirty {
+		v.saveBindingsLocked()
+	}
+
+	views := make([]AccountView, 0, len(v.records))
+	counts := SummaryCounts{Total: len(v.records)}
+
+	for _, r := range v.records {
+		av := AccountView{
+			ID:          r.ID,
+			Username:    r.Username,
+			DisplayName: r.DisplayName,
+			UserID:      r.UserID,
+			Group:       r.Group,
+			Note:        r.Note,
+			LastChecked: r.LastChecked,
+			LastError:   r.LastError,
+		}
+
+		// Check if bound PID is still alive
+		var live *optimizer.ClientInstance
+		if b, ok := v.bindings[r.ID]; ok {
+			if c, alive := clientByPID[b.PID]; alive {
+				cp := c
+				live = &cp
+				av.PID = c.PID
+				av.WorkingMB = c.WorkingMB
+				av.PrivateMB = c.PrivateMB
+				av.Width = c.Width
+				av.Height = c.Height
+				av.CpuCapped = c.CpuCapped
+				av.CpuCapPct = c.CpuCapPct
+				av.EcoQoS = c.EcoQoS
+				av.Minimized = c.Minimized
+				av.Hung = c.Hung
+				av.UptimeSec = int64(time.Since(b.LaunchedAt).Seconds())
+			}
+		}
+
+		if v.tele != nil {
+			av.Telemetry = v.tele.Get(r.Username, r.UserID, av.PID)
+		}
+
+		// Determine status
+		switch {
+		case live != nil && av.UptimeSec < 25:
+			av.Status = "running"
+			av.StatusLabel = "BOOTING"
+			counts.Running++
+		case live != nil && av.Telemetry != nil && av.Telemetry.LogError != "":
+			av.Status = "warning"
+			av.StatusLabel = strings.ToUpper(av.Telemetry.LogError)
+			counts.Warning++
+		case live != nil && (live.Hung || (cfg.LeakThresholdMB > 0 && live.PrivateMB > float64(cfg.LeakThresholdMB))):
+			av.Status = "warning"
+			if live.Hung {
+				av.StatusLabel = "NOT RESPONDING"
+			} else {
+				av.StatusLabel = "HIGH RAM"
+			}
+			counts.Warning++
+		case live != nil && live.Minimized:
+			av.Status = "sleep"
+			av.StatusLabel = "GHOST AFK"
+			counts.Sleep++
+		case live != nil:
+			av.Status = "running"
+			if av.Telemetry != nil && av.Telemetry.HasCurrency {
+				av.StatusLabel = "FARMING"
+			} else {
+				av.StatusLabel = "RUNNING"
+			}
+			counts.Running++
+		case av.Telemetry != nil && av.Telemetry.PresenceType == 2:
+			av.Status = "running"
+			if av.Telemetry.HasCurrency {
+				av.StatusLabel = "FARMING"
+			} else {
+				av.StatusLabel = "IN-GAME"
+			}
+			counts.Running++
+		case r.BaseStatus == "dead":
+			av.Status = "dead"
+			av.StatusLabel = "DEAD COOKIE"
+			counts.Dead++
+		case r.BaseStatus == "warning":
+			av.Status = "warning"
+			av.StatusLabel = "WARNING"
+			counts.Warning++
+		default:
+			av.Status = "active"
+			if r.BaseStatus == "unchecked" {
+				av.StatusLabel = "READY"
+			} else {
+				av.StatusLabel = "ACTIVE"
+			}
+			counts.Active++
+		}
+		views = append(views, av)
+	}
+
+	sort.SliceStable(views, func(i, j int) bool {
+		// Running / Sleep first, then Active, Warning, Dead
+		order := map[string]int{"running": 0, "sleep": 1, "active": 2, "warning": 3, "dead": 4}
+		if order[views[i].Status] != order[views[j].Status] {
+			return order[views[i].Status] < order[views[j].Status]
+		}
+		return strings.ToLower(views[i].Username) < strings.ToLower(views[j].Username)
+	})
+	return views, counts
+}
+
+// GetAuthTicket exchanges a .ROBLOSECURITY cookie for a one-time rbx-authentication-ticket.
+func (v *Vault) GetAuthTicket(cookie string) (string, error) {
+	doPost := func(csrf string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPost, v.authTicketURL, strings.NewReader("{}"))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Cookie", ".ROBLOSECURITY="+cookie)
+		req.Header.Set("Referer", "https://www.roblox.com/")
+		req.Header.Set("Origin", "https://www.roblox.com")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", robloxUserAgent)
+		if csrf != "" {
+			req.Header.Set("x-csrf-token", csrf)
+		}
+		return v.http.Do(req)
+	}
+
+	resp, err := doPost("")
+	if err != nil {
+		return "", err
+	}
+	csrf := resp.Header.Get("x-csrf-token")
+	_ = resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return "", fmt.Errorf("cookie kadaluarsa / tidak valid (HTTP 401)")
+	}
+	if csrf != "" {
+		resp, err = doPost(csrf)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+	} else if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("gagal memperoleh CSRF token Roblox (HTTP %d)", resp.StatusCode)
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return "", fmt.Errorf("cookie kadaluarsa / tidak valid (HTTP 401)")
+	}
+	ticket := resp.Header.Get("rbx-authentication-ticket")
+	if ticket == "" {
+		return "", fmt.Errorf("rbx-authentication-ticket kosong (HTTP %d)", resp.StatusCode)
+	}
+	return ticket, nil
+}
+
+func randomTrackerID() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(900000000000))
+	if err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano()%900000000000+100000000000)
+	}
+	return fmt.Sprintf("%d", n.Int64()+100000000000)
+}
+
+var reLinkCode = regexp.MustCompile(`(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)`)
+var rePlaceID = regexp.MustCompile(`/games/(\d+)`)
+
+// BuildRobloxPlayerURI constructs the official roblox-player: protocol launch URI.
+func BuildRobloxPlayerURI(ticket, placeInput, jobID, privateCode string) (string, error) {
+	placeID := strings.TrimSpace(placeInput)
+	if m := rePlaceID.FindStringSubmatch(placeID); len(m) >= 2 {
+		placeID = m[1]
+	}
+	if privateCode == "" {
+		if m := reLinkCode.FindStringSubmatch(placeInput); len(m) >= 2 {
+			privateCode = m[1]
+		}
+	}
+	if placeID == "" {
+		return "", fmt.Errorf("Place ID wajib diisi")
+	}
+
+	btid := randomTrackerID()
+	launchTime := time.Now().UnixMilli()
+
+	var launcherURL string
+	switch {
+	case strings.TrimSpace(privateCode) != "":
+		code := strings.TrimSpace(privateCode)
+		if m := reLinkCode.FindStringSubmatch(code); len(m) >= 2 {
+			code = m[1]
+		}
+		launcherURL = fmt.Sprintf(
+			"https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestPrivateGame&browserTrackerId=%s&placeId=%s&linkCode=%s",
+			btid, url.QueryEscape(placeID), url.QueryEscape(code),
+		)
+	case strings.TrimSpace(jobID) != "":
+		launcherURL = fmt.Sprintf(
+			"https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestGameJob&browserTrackerId=%s&placeId=%s&gameId=%s&isPlayTogetherGame=false",
+			btid, url.QueryEscape(placeID), url.QueryEscape(strings.TrimSpace(jobID)),
+		)
+	default:
+		launcherURL = fmt.Sprintf(
+			"https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestGame&browserTrackerId=%s&placeId=%s&isPlayTogetherGame=false",
+			btid, url.QueryEscape(placeID),
+		)
+	}
+
+	uri := fmt.Sprintf(
+		"roblox-player:1+launchmode:play+gameinfo:%s+launchtime:%d+placelauncherurl:%s+browsertrackerid:%s+robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp",
+		ticket, launchTime, url.QueryEscape(launcherURL), btid,
+	)
+	return uri, nil
+}
+
+type DirectWaveRequest struct {
+	AccountIDs  []string `json:"accountIds"`
+	PlaceID     string   `json:"placeId"`
+	JobID       string   `json:"jobId"`
+	PrivateCode string   `json:"privateCode"`
+}
+
+func (v *Vault) GetWaveStatus() DirectWaveStatus {
+	v.waveMu.Lock()
+	defer v.waveMu.Unlock()
+	cp := v.wave
+	cp.LaunchedIDs = append([]string(nil), v.wave.LaunchedIDs...)
+	return cp
+}
+
+func (v *Vault) CancelWave() {
+	v.waveMu.Lock()
+	cancel := v.waveCancel
+	v.waveMu.Unlock()
+	if cancel != nil {
+		cancel()
+		v.engine.Log("warn", "Direct Cookie Wave-Launch dibatalkan.")
+	}
+}
+
+func (v *Vault) StartDirectWave(req DirectWaveRequest) error {
+	if len(req.AccountIDs) == 0 {
+		return fmt.Errorf("pilih minimal 1 akun untuk diluncurkan")
+	}
+	if strings.TrimSpace(req.PlaceID) == "" {
+		return fmt.Errorf("Place ID game wajib diisi")
+	}
+
+	v.waveMu.Lock()
+	if v.wave.Running {
+		v.waveMu.Unlock()
+		return fmt.Errorf("Wave-Launch sedang berjalan")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	v.waveCancel = cancel
+	v.wave = DirectWaveStatus{
+		Running:     true,
+		Total:       len(req.AccountIDs),
+		Phase:       "Menyiapkan Multi-Instance Mutex & antrean...",
+		LaunchedIDs: []string{},
+	}
+	v.waveMu.Unlock()
+
+	// Persist last used PlaceID & JobID
+	_ = v.store.Update(func(c *config.Config) {
+		c.DefaultPlaceID = strings.TrimSpace(req.PlaceID)
+		c.DefaultJobID = strings.TrimSpace(req.JobID)
+	})
+
+	// Ensure Multi-Instance Mutex is active automatically when launching multiple accounts!
+	if !v.holder.Status().Active {
+		if st, err := v.holder.Enable(); err != nil {
+			v.engine.Log("error", "Gagal mengaktifkan Multi-Instance Mutex: %v", err)
+		} else {
+			v.engine.Log("info", "Multi-Instance Mutex otomatis aktif (EventOwned=%v, Conflict=%v).", st.EventOwned, st.Conflict)
+		}
+	}
+
+	go v.runDirectWave(ctx, req)
+	return nil
+}
+
+func (v *Vault) setWavePhase(phase, errMsg string) {
+	v.waveMu.Lock()
+	v.wave.Phase = phase
+	if errMsg != "" {
+		v.wave.LastError = errMsg
+	}
+	v.waveMu.Unlock()
+}
+
+func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
+	defer func() {
+		v.waveMu.Lock()
+		v.wave.Running = false
+		v.wave.CurrentAccount = ""
+		if v.wave.Phase == "" || strings.HasPrefix(v.wave.Phase, "Menunggu") || strings.HasPrefix(v.wave.Phase, "Meluncurkan") {
+			v.wave.Phase = "Selesai"
+		}
+		v.waveCancel = nil
+		v.waveMu.Unlock()
+	}()
+
+	v.engine.Log("info", "Direct Cookie Wave-Launch dimulai untuk %d akun (PlaceID: %s).", len(req.AccountIDs), req.PlaceID)
+
+	for idx, accID := range req.AccountIDs {
+		if ctx.Err() != nil {
+			v.setWavePhase("Dibatalkan", "")
+			return
+		}
+		cfg := v.store.Get()
+
+		// Skip if this account already has a live bound PID
+		v.mu.Lock()
+		bound := v.bindings[accID]
+		v.mu.Unlock()
+		if bound != nil {
+			alive := false
+			for _, c := range v.engine.ListClients() {
+				if c.PID == bound.PID {
+					alive = true
+					break
+				}
+			}
+			if alive {
+				v.engine.Log("info", "Akun ID %s sudah aktif (PID %d), dilewati agar tidak Error 273.", accID, bound.PID)
+				continue
+			}
+		}
+
+		// Wait until system CPU & Commit RAM are healthy before next account
+		if idx > 0 {
+			if err := v.waitSystemCalm(ctx, cfg); err != nil {
+				v.setWavePhase("Dihentikan demi keamanan RAM", err.Error())
+				v.engine.Log("warn", "Direct Wave-Launch berhenti: %v", err)
+				return
+			}
+		}
+
+		rec, cookie, err := v.getDecryptedCookie(accID)
+		if err != nil {
+			v.waveMu.Lock()
+			v.wave.Failed++
+			v.wave.LastError = err.Error()
+			v.waveMu.Unlock()
+			continue
+		}
+
+		v.waveMu.Lock()
+		v.wave.CurrentAccount = rec.Username
+		v.wave.Phase = fmt.Sprintf("[%d/%d] Mengambil auth ticket untuk %s...", idx+1, len(req.AccountIDs), rec.Username)
+		v.waveMu.Unlock()
+
+		ticket, err := v.GetAuthTicket(cookie)
+		if err != nil {
+			v.waveMu.Lock()
+			v.wave.Failed++
+			v.wave.LastError = rec.Username + ": " + err.Error()
+			v.waveMu.Unlock()
+			if strings.Contains(err.Error(), "401") {
+				v.updateCheckResult(accID, rec.Username, rec.DisplayName, rec.UserID, "dead", time.Now().Format("15:04:05"), err.Error())
+			} else {
+				v.updateCheckResult(accID, rec.Username, rec.DisplayName, rec.UserID, "warning", time.Now().Format("15:04:05"), err.Error())
+			}
+			v.engine.Log("error", "Gagal auth ticket %s: %v", rec.Username, err)
+			continue
+		}
+
+		uri, err := BuildRobloxPlayerURI(ticket, req.PlaceID, req.JobID, req.PrivateCode)
+		if err != nil {
+			v.waveMu.Lock()
+			v.wave.Failed++
+			v.wave.LastError = err.Error()
+			v.waveMu.Unlock()
+			continue
+		}
+
+		// Snapshot PIDs before launch
+		beforePIDs := map[uint32]bool{}
+		for _, c := range v.engine.ListClients() {
+			beforePIDs[c.PID] = true
+		}
+
+		v.setWavePhase(fmt.Sprintf("[%d/%d] Meluncurkan %s...", idx+1, len(req.AccountIDs), rec.Username), "")
+		if err := winapi.OpenProtocolURI(uri); err != nil {
+			v.waveMu.Lock()
+			v.wave.Failed++
+			v.wave.LastError = err.Error()
+			v.waveMu.Unlock()
+			v.engine.Log("error", "Gagal membuka Roblox untuk %s: %v", rec.Username, err)
+			continue
+		}
+
+		v.waveMu.Lock()
+		v.wave.Completed++
+		v.wave.LaunchedIDs = append(v.wave.LaunchedIDs, accID)
+		v.wave.Phase = fmt.Sprintf("Menunggu proses %s muncul...", rec.Username)
+		v.waveMu.Unlock()
+
+		// Wait up to 18s for new RobloxPlayerBeta PID to spawn, then let it boot at FULL speed!
+		// Background optimizer will smoothly apply CPU Cap / EcoQoS / Trim RAM after StartupGraceSec (25s).
+		newPID := v.waitForNewPID(ctx, beforePIDs, 18*time.Second)
+		if newPID != 0 {
+			v.mu.Lock()
+			v.bindings[accID] = &runtimeBinding{PID: newPID, LaunchedAt: time.Now()}
+			v.saveBindingsLocked()
+			v.mu.Unlock()
+
+			// Rename window asynchronously once Roblox finishes creating its main window (non-blocking!)
+			go func(pid uint32, username string) {
+				for tries := 0; tries < 10; tries++ {
+					time.Sleep(3 * time.Second)
+					if err := v.engine.RenamePIDWindow(pid, fmt.Sprintf("%s [PID %d]", username, pid)); err == nil {
+						return
+					}
+				}
+			}(newPID, rec.Username)
+
+			v.engine.Log("info", "Akun %s diluncurkan (PID %d). Booting dengan kecepatan penuh (optimasi otomatis aktif setelah %d dtk).", rec.Username, newPID, cfg.StartupGraceSec)
+		} else {
+			v.engine.Log("warn", "Proses baru untuk %s belum terdeteksi dalam 18 dtk (pastikan Roblox Player terinstall & Mutex aktif sebelum Roblox dibuka).", rec.Username)
+		}
+
+		// Safe wave delay before next account
+		if idx < len(req.AccountIDs)-1 {
+			delay := cfg.WaveDelaySec
+			if delay < 4 {
+				delay = 4
+			}
+			v.setWavePhase(fmt.Sprintf("Jeda aman %d dtk sebelum akun berikutnya...", delay), "")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(delay) * time.Second):
+			}
+		}
+	}
+
+	v.setWavePhase("Direct Cookie Wave-Launch selesai!", "")
+	v.engine.Log("info", "Direct Cookie Wave-Launch selesai.")
+}
+
+func (v *Vault) waitSystemCalm(ctx context.Context, cfg config.Config) error {
+	maxCPU := float64(cfg.WaveMaxCpuPct)
+	if maxCPU <= 0 {
+		maxCPU = 80
+	}
+	maxRAM := float64(cfg.WaveMaxRamPct)
+	if maxRAM <= 0 {
+		maxRAM = 92
+	}
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		mem, _ := winapi.GetSystemMemory()
+		cpu := winapi.GetSystemCPUPercent()
+		if mem.CommitLoadPct >= maxRAM {
+			return fmt.Errorf("Commit RAM penuh (%.1f%% >= %.0f%%). Klik Trim RAM atau perbesar Pagefile", mem.CommitLoadPct, maxRAM)
+		}
+		if cpu <= maxCPU || time.Now().After(deadline) {
+			return nil
+		}
+		v.setWavePhase(fmt.Sprintf("Menunggu CPU tenang (%.0f%% -> <= %.0f%%)...", cpu, maxCPU), "")
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (v *Vault) waitForNewPID(ctx context.Context, before map[uint32]bool, timeout time.Duration) uint32 {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return 0
+		}
+		for _, c := range v.engine.ListClients() {
+			if !before[c.PID] {
+				return c.PID
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(1 * time.Second):
+		}
+	}
+	return 0
+}
