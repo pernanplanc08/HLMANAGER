@@ -55,22 +55,23 @@ type AccountView struct {
 	UserID      int64                       `json:"userId,omitempty"`
 	Group       string                      `json:"group,omitempty"`
 	Note        string                      `json:"note,omitempty"`
-	Status      string                      `json:"status"` // "active", "running", "sleep", "warning", "dead"
-	StatusLabel string                      `json:"statusLabel"`
-	LastChecked string                      `json:"lastChecked,omitempty"`
-	LastError   string                      `json:"lastError,omitempty"`
-	PID         uint32                      `json:"pid,omitempty"`
-	WorkingMB   float64                     `json:"workingMB,omitempty"`
-	PrivateMB   float64                     `json:"privateMB,omitempty"`
-	Width       int32                       `json:"width,omitempty"`
-	Height      int32                       `json:"height,omitempty"`
-	CpuCapped   bool                        `json:"cpuCapped,omitempty"`
-	CpuCapPct   int                         `json:"cpuCapPct,omitempty"`
-	EcoQoS      bool                        `json:"ecoQos,omitempty"`
-	Minimized   bool                        `json:"minimized,omitempty"`
-	Hung        bool                        `json:"hung,omitempty"`
-	UptimeSec   int64                       `json:"uptimeSec,omitempty"`
-	Telemetry   *telemetry.AccountTelemetry `json:"telemetry,omitempty"`
+	Status       string                      `json:"status"` // "active", "running", "sleep", "warning", "dead"
+	StatusLabel  string                      `json:"statusLabel"`
+	LaunchSource string                      `json:"launchSource,omitempty"` // "HLM" or "Volt"
+	LastChecked  string                      `json:"lastChecked,omitempty"`
+	LastError    string                      `json:"lastError,omitempty"`
+	PID          uint32                      `json:"pid,omitempty"`
+	WorkingMB    float64                     `json:"workingMB,omitempty"`
+	PrivateMB    float64                     `json:"privateMB,omitempty"`
+	Width        int32                       `json:"width,omitempty"`
+	Height       int32                       `json:"height,omitempty"`
+	CpuCapped    bool                        `json:"cpuCapped,omitempty"`
+	CpuCapPct    int                         `json:"cpuCapPct,omitempty"`
+	EcoQoS       bool                        `json:"ecoQos,omitempty"`
+	Minimized    bool                        `json:"minimized,omitempty"`
+	Hung         bool                        `json:"hung,omitempty"`
+	UptimeSec    int64                       `json:"uptimeSec,omitempty"`
+	Telemetry    *telemetry.AccountTelemetry `json:"telemetry,omitempty"`
 }
 
 type SummaryCounts struct {
@@ -108,6 +109,7 @@ type runtimeBinding struct {
 	PlaceID     string    `json:"placeId,omitempty"`
 	JobID       string    `json:"jobId,omitempty"`
 	PrivateCode string    `json:"privateCode,omitempty"`
+	Source      string    `json:"source,omitempty"` // "HLM" or "Volt"
 }
 
 type Vault struct {
@@ -907,7 +909,11 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 				continue
 			}
 			if matchWindowTitleWithPrefixes(c.Title, r.Username, cfg.RobloxWindowPrefixes) {
-				rb := &runtimeBinding{PID: c.PID, LaunchedAt: time.Now().Add(-30 * time.Second)}
+				src := "Volt"
+				if strings.Contains(c.Title, " [PID ") {
+					src = "HLM"
+				}
+				rb := &runtimeBinding{PID: c.PID, LaunchedAt: time.Now().Add(-30 * time.Second), Source: src}
 				if tgt, ok := v.lastTargets[r.ID]; ok {
 					rb.PlaceID = tgt.PlaceID
 					rb.JobID = tgt.JobID
@@ -921,14 +927,14 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 		}
 	}
 
-	// 2) Match remaining unbound accounts via active Roblox log UserID/Username
+	// 2) Match remaining unbound accounts via active Roblox log UserID/Username (typically launched via Volt / external)
 	if v.tele != nil {
 		for _, r := range v.records {
 			if _, already := v.bindings[r.ID]; already {
 				continue
 			}
 			if pid := v.tele.FindRunningPIDForUser(r.Username, r.UserID, clientByPID, usedPIDs); pid != 0 {
-				v.bindings[r.ID] = &runtimeBinding{PID: pid, LaunchedAt: time.Now().Add(-30 * time.Second)}
+				v.bindings[r.ID] = &runtimeBinding{PID: pid, LaunchedAt: time.Now().Add(-30 * time.Second), Source: "Volt"}
 				usedPIDs[pid] = true
 				bindingsDirty = true
 			}
@@ -971,6 +977,11 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 				av.Minimized = c.Minimized
 				av.Hung = c.Hung
 				av.UptimeSec = int64(time.Since(b.LaunchedAt).Seconds())
+				if b.Source == "Volt" {
+					av.LaunchSource = "Volt"
+				} else {
+					av.LaunchSource = "HLM"
+				}
 			}
 		}
 
@@ -1010,10 +1021,11 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			counts.Running++
 		case av.Telemetry != nil && av.Telemetry.PresenceType == 2:
 			av.Status = "running"
+			av.LaunchSource = "Volt"
 			if av.Telemetry.HasCurrency {
 				av.StatusLabel = "FARMING"
 			} else {
-				av.StatusLabel = "IN-GAME (EXT)"
+				av.StatusLabel = "IN-GAME"
 			}
 			counts.Running++
 		case r.BaseStatus == "dead":
@@ -1032,79 +1044,6 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			av.Status = "active"
 			av.StatusLabel = "OFFLINE"
 			counts.Active++
-		}
-		views = append(views, av)
-	}
-
-	// Auto-detect external RobloxPlayerBeta.exe processes (e.g. launched via Volt Executor Account Manager)
-	// so they appear live in both the local dashboard and Cloud Hub even without vault cookies.
-	for _, c := range clients {
-		if usedPIDs[c.PID] {
-			continue
-		}
-		extName := ""
-		var extUID int64
-		var extTele *telemetry.AccountTelemetry
-		if v.tele != nil {
-			extName, extUID, extTele = v.tele.LookupExternalPID(c.PID)
-		}
-		if extName == "" {
-			title := strings.TrimSpace(c.Title)
-			if title != "" && !strings.EqualFold(title, "Roblox") {
-				if idx := strings.Index(title, " [PID"); idx > 0 {
-					extName = strings.TrimSpace(title[:idx])
-				} else {
-					extName = title
-				}
-			}
-		}
-		if extName == "" {
-			if extUID > 0 {
-				extName = fmt.Sprintf("User-%d", extUID)
-			} else {
-				extName = fmt.Sprintf("Roblox-PID-%d", c.PID)
-			}
-		}
-		av := AccountView{
-			ID:        fmt.Sprintf("ext-pid-%d", c.PID),
-			Username:  extName,
-			UserID:    extUID,
-			Group:     "Volt / External",
-			Note:      "Terdeteksi otomatis dari proses Roblox eksternal",
-			PID:       c.PID,
-			WorkingMB: c.WorkingMB,
-			PrivateMB: c.PrivateMB,
-			Width:     c.Width,
-			Height:    c.Height,
-			CpuCapped: c.CpuCapped,
-			CpuCapPct: c.CpuCapPct,
-			EcoQoS:    c.EcoQoS,
-			Minimized: c.Minimized,
-			Hung:      c.Hung,
-			Telemetry: extTele,
-		}
-		counts.Total++
-		switch {
-		case extTele != nil && extTele.LogError != "":
-			av.Status = "warning"
-			av.StatusLabel = strings.ToUpper(extTele.LogError)
-			counts.Warning++
-		case c.Hung || (cfg.LeakThresholdMB > 0 && c.PrivateMB > float64(cfg.LeakThresholdMB)):
-			av.Status = "warning"
-			if c.Hung {
-				av.StatusLabel = "NOT RESPONDING"
-			} else {
-				av.StatusLabel = "HIGH RAM"
-			}
-			counts.Warning++
-		case c.Minimized:
-			av.Status = "sleep"
-			av.StatusLabel = "GHOST EXT"
-			counts.Sleep++
-		default:
-			av.Status = "running"
-			av.StatusLabel = "VOLT / EXT"
-			counts.Running++
 		}
 		views = append(views, av)
 	}
@@ -1556,6 +1495,7 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 				PlaceID:     req.PlaceID,
 				JobID:       req.JobID,
 				PrivateCode: req.PrivateCode,
+				Source:      "HLM",
 			}
 			v.saveBindingsLocked()
 			v.mu.Unlock()

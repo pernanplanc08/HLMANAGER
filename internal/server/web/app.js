@@ -503,13 +503,18 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
         : `<span title="Remote VPS">🌐</span>`)
     : `<input type="checkbox" ${isSel ? "checked" : ""} onchange="toggleRowSelect('${a.id}', this.checked)" />`;
 
+  const srcVal = a.launchSource || (a.statusLabel === "IN-GAME (EXT)" ? "Volt" : (a.pid ? "HLM" : ""));
+  const srcBadge = srcVal === "Volt"
+    ? `<span class="src-badge src-volt" title="Diluncurkan via Volt / External">⚡ Volt</span>`
+    : (srcVal === "HLM" ? `<span class="src-badge src-hlm" title="Diluncurkan via HLMANAGER">🚀 HLM</span>` : "");
+
   return `<tr class="${isSel ? "row-selected" : ""}">
     <td class="col-cb">${cbHtml}</td>
     <td class="col-num">${idx}</td>
     <td class="col-user" title="${escapeHtml(a.displayName || a.username)}">${escapeHtml(a.username)}${nodeTag}${grpBadge}</td>
     <td class="col-status"><span class="st-badge ${stClass}">${stIcon}${escapeHtml(a.statusLabel || a.status.toUpperCase())}</span></td>
     <td class="col-desc"><div class="desc-line">${parts.join("")}</div></td>
-    <td class="col-act"><div class="row-actions">${actions}</div></td>
+    <td class="col-act"><div class="row-actions">${srcBadge}${actions}</div></td>
   </tr>`;
 }
 
