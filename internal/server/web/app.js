@@ -437,10 +437,12 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
     if (t.hasCurrency) {
       const curLbl = t.currencyLabel ? ` ${escapeHtml(t.currencyLabel)}` : "";
       parts.push(`<span class="d-item d-gold">💰 ${fmtNum(t.currency)}${curLbl}</span>`);
-      if (t.ratePerHour > 0 || t.gained !== 0) {
-        const gainSign = t.gained >= 0 ? "+" : "";
-        const gainTxt = t.gained !== 0 ? ` <span class="d-green">(${gainSign}${fmtNum(t.gained)})</span>` : "";
-        parts.push(`<span class="d-item d-gold">💰 ${fmtNum(t.ratePerHour)}/h${gainTxt}</span>`);
+      const gVal = Number(t.gained || 0);
+      const rVal = Number(t.ratePerHour || 0);
+      if (rVal > 0 || gVal !== 0) {
+        const gainSign = gVal >= 0 ? "+" : "";
+        const gainTxt = gVal !== 0 ? ` <span class="d-green">(${gainSign}${fmtNum(gVal)})</span>` : "";
+        parts.push(`<span class="d-item d-gold">💰 ${fmtNum(rVal)}/h${gainTxt}</span>`);
       }
     }
     if (t.hasLevel) {
@@ -453,6 +455,9 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
     }
     if (t.expPerHour > 0) {
       parts.push(`<span class="d-item d-green">📈 ${fmtNum(t.expPerHour)} EXP/h</span>`);
+    }
+    if (t.questsDone > 0) {
+      parts.push(`<span class="d-item d-muted">✓ ${t.questsDone} Q</span>`);
     }
     if (t.fps > 0) {
       const avgTxt = t.avgFps > 0 ? ` <span class="d-muted">(avg ${Math.round(t.avgFps)})</span>` : "";

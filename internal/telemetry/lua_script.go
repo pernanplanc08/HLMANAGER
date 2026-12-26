@@ -61,9 +61,12 @@ func GenerateAutoExecLua(port int, profile, customCurrencyKey string) string {
 	escKey := strings.ReplaceAll(strings.TrimSpace(customCurrencyKey), `\`, `\\`)
 	escKey = strings.ReplaceAll(escKey, `"`, `\"`)
 
-	const tpl = `-- HLMANAGER v3.4 Dynamic Telemetry Script (Profile: __PROFILE__ | 100% Lokal, Read-Only, Zero-Cookie)
-if getgenv and getgenv()._HLM_TELE_V34 then return end
-if getgenv then getgenv()._HLM_TELE_V34 = true end
+	const tpl = `-- HLMANAGER v3.4.1 Dynamic Telemetry Script (Profile: __PROFILE__ | 100% Lokal, Read-Only, Zero-Cookie)
+local TELE_VER = "3.4.1"
+if getgenv then
+    if getgenv()._HLM_TELE_VER == TELE_VER then return end
+    getgenv()._HLM_TELE_VER = TELE_VER
+end
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -78,9 +81,25 @@ local PROFILE = "__PROFILE__"
 local CUSTOM_KEY = "__CUSTOM_KEY__"
 local RAYCITY_PLACE_ID = 117419079466193
 local FALLBACK_KEYS = { "rain", "coins", "coin", "cash", "money", "gold", "gems", "beli", "yen", "points", "balance" }
+local ANCHOR_SET = {
+    ["rain"] = true,
+    ["rain per hour"] = true,
+    ["exp per hour"] = true,
+    ["quests done"] = true,
+    ["current quest"] = true,
+    ["boost tickets running"] = true,
+    ["aoi capsule points"] = true,
+    ["fps"] = true,
+    ["show the game"] = true,
+}
 
 local fpsSamples, fpsCount = 0, 0
-RunService.RenderStepped:Connect(function(dt)
+local fpsConn
+fpsConn = RunService.RenderStepped:Connect(function(dt)
+    if getgenv and getgenv()._HLM_TELE_VER ~= TELE_VER then
+        if fpsConn then fpsConn:Disconnect() end
+        return
+    end
     if dt > 0 and dt < 1 then
         fpsSamples = fpsSamples + (1 / dt)
         fpsCount = fpsCount + 1
@@ -94,9 +113,11 @@ local function stripRich(s)
     return clean
 end
 
-local function parseNumber(s)
+-- Strict pure numeric token parser: matches "15.9M", "1,285,353", "+3,645,553", "5"
+-- Rejects prose like "Set in Way2DXY Hub - General" or "HP 82%".
+local function parsePureNumber(s)
     if type(s) ~= "string" then return nil end
-    local m = s:match("([%+%-]?%d[%d,%.]*%s*[kKmMbB]?)")
+    local m = s:match("^%s*([%+%-]?%d[%d,%.]*%s*[kKmMbB]?)%s*$")
     if not m then return nil end
     local mult = 1
     local last = m:sub(-1):lower()
@@ -109,12 +130,45 @@ local function parseNumber(s)
     return nil
 end
 
+-- Parses combined "1,285,353 +3,645,553" or single "1,285,353" or "+3,645,553"
+local function parseRateAndDelta(s)
+    if type(s) ~= "string" then return nil, nil end
+    local a, b = s:match("^%s*(%d[%d,%.]*%s*[kKmMbB]?)%s+([%+%-]%d[%d,%.]*%s*[kKmMbB]?)%s*$")
+    if a and b then
+        return parsePureNumber(a), parsePureNumber(b)
+    end
+    local signed = s:match("^%s*([%+%-]%d[%d,%.]*%s*[kKmMbB]?)%s*$")
+    if signed then
+        return nil, parsePureNumber(signed)
+    end
+    return parsePureNumber(s), nil
+end
+
 local function parseTimerSec(s)
     local h, m, sec = s:match("^(%d+):(%d%d):(%d%d)$")
     if h and m and sec then
         return tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(sec)
     end
     return nil
+end
+
+-- True visibility check: every ancestor GuiObject must be Visible, ScreenGui must be Enabled,
+-- and the label must have non-zero AbsoluteSize and visible text.
+local function isReallyVisible(obj)
+    if not obj or not obj:IsA("GuiObject") then return false end
+    if obj:IsA("TextLabel") and obj.TextTransparency >= 0.95 then return false end
+    local sz = obj.AbsoluteSize
+    if not sz or sz.X < 2 or sz.Y < 2 then return false end
+    local cur = obj
+    while cur do
+        if cur:IsA("GuiObject") then
+            if not cur.Visible then return false end
+        elseif cur:IsA("ScreenGui") then
+            return cur.Enabled == true
+        end
+        cur = cur.Parent
+    end
+    return true
 end
 
 local function readLeaderstats(plr)
@@ -153,28 +207,32 @@ local function collectRoots(plr)
     return roots
 end
 
-local function collectSiblingTexts(lbl)
-    local out = {}
-    local p = lbl.Parent
-    if not p then return out end
-    for _, ch in ipairs(p:GetChildren()) do
-        if ch ~= lbl and (ch:IsA("TextLabel") or ch:IsA("TextButton")) and ch.Visible then
-            local t = stripRich(ch.Text)
-            if t ~= "" then table.insert(out, t) end
-        end
-    end
-    if #out == 0 and p.Parent then
-        for _, d in ipairs(p.Parent:GetDescendants()) do
-            if d ~= lbl and (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
-                local t = stripRich(d.Text)
-                if t ~= "" then table.insert(out, t) end
+-- Collects nearby truly-visible TextLabel candidates for an anchor label,
+-- preferring direct siblings and closest spatial neighbors inside the same card/row.
+local function findNearbyLabels(anchor, allLabels, maxDx, maxDy)
+    local direct = {}
+    local spatial = {}
+    for _, item in ipairs(allLabels) do
+        if item.obj ~= anchor.obj and not ANCHOR_SET[item.low] then
+            local dx = item.cx - anchor.cx
+            local dy = item.cy - anchor.cy
+            local dist2 = dx * dx + dy * dy
+            if item.parent == anchor.parent then
+                table.insert(direct, { item = item, dist2 = dist2, dx = dx, dy = dy })
+            elseif math.abs(dx) <= (maxDx or 140) and math.abs(dy) <= (maxDy or 75) then
+                table.insert(spatial, { item = item, dist2 = dist2, dx = dx, dy = dy })
             end
         end
     end
-    return out
+    table.sort(direct, function(a, b) return a.dist2 < b.dist2 end)
+    table.sort(spatial, function(a, b) return a.dist2 < b.dist2 end)
+    local merged = {}
+    for _, e in ipairs(direct) do table.insert(merged, e) end
+    for _, e in ipairs(spatial) do table.insert(merged, e) end
+    return merged
 end
 
--- Smart anchor-based reader for Raycity RB farm overlay GUI (works even when GUI object names are obfuscated)
+-- Smart visibility-verified + spatial-proximity reader for Raycity RB farm overlay GUI
 local function readRaycityOverlay(plr)
     local out = {}
     local roots = collectRoots(plr)
@@ -184,9 +242,9 @@ local function readRaycityOverlay(plr)
         local ok, desc = pcall(function() return root:GetDescendants() end)
         if ok and desc then
             for _, obj in ipairs(desc) do
-                if obj:IsA("TextLabel") then
+                if obj:IsA("TextLabel") and isReallyVisible(obj) then
                     local low = string.lower(stripRich(obj.Text))
-                    if low == "rain per hour" or low == "boost tickets running" or low == "aoi capsule points" then
+                    if low == "rain per hour" or low == "quests done" or low == "exp per hour" or low == "boost tickets running" or low == "aoi capsule points" then
                         overlayGui = obj:FindFirstAncestorWhichIsA("ScreenGui") or obj.Parent
                         break
                     end
@@ -200,86 +258,179 @@ local function readRaycityOverlay(plr)
     local ok, desc = pcall(function() return overlayGui:GetDescendants() end)
     if not ok or not desc then return out end
 
+    -- Collect ONLY truly visible TextLabels (never TextButtons or hidden Hub settings)
+    local visLabels = {}
     for _, obj in ipairs(desc) do
-        if obj:IsA("TextLabel") and obj.Visible then
+        if obj:IsA("TextLabel") and isReallyVisible(obj) then
             local txt = stripRich(obj.Text)
-            local low = string.lower(txt)
-            if txt == "" then
-                -- skip
-            elseif low == "rain" then
-                for _, st in ipairs(collectSiblingTexts(obj)) do
-                    local n = parseNumber(st)
-                    if n then out.currency = n; out.currencyLabel = "Rain"; break end
+            if txt ~= "" then
+                local pos = obj.AbsolutePosition
+                local sz = obj.AbsoluteSize
+                table.insert(visLabels, {
+                    obj = obj,
+                    text = txt,
+                    low = string.lower(txt),
+                    parent = obj.Parent,
+                    cx = pos.X + sz.X * 0.5,
+                    cy = pos.Y + sz.Y * 0.5,
+                    w = sz.X,
+                    h = sz.Y,
+                })
+            end
+        end
+    end
+
+    local myNameLow = string.lower(plr.Name or "")
+    local myDispLow = string.lower(plr.DisplayName or "")
+    local exactUserLevel = nil
+    local fallbackLevel = nil
+    local timerItem = nil
+    local lvItems = {}
+
+    for _, item in ipairs(visLabels) do
+        local low = item.low
+        local txt = item.text
+
+        if low == "rain" then
+            for _, cand in ipairs(findNearbyLabels(item, visLabels, 110, 65)) do
+                local n = parsePureNumber(cand.item.text)
+                if n and n >= 0 then
+                    out.currency = n
+                    out.currencyLabel = "Rain"
+                    break
                 end
-            elseif low == "rain per hour" then
-                local sibs = collectSiblingTexts(obj)
-                for _, st in ipairs(sibs) do
-                    if st:sub(1, 1) == "+" or st:sub(1, 1) == "-" then
-                        local g = parseNumber(st)
-                        if g then out.gained = g end
-                    else
-                        local r = parseNumber(st)
-                        if r and not out.ratePerHour then out.ratePerHour = r end
-                        local plusPart = st:match("([%+%-][%d,%.]+[kKmMbB]?)")
-                        if plusPart then
-                            local g = parseNumber(plusPart)
-                            if g then out.gained = g end
-                        end
-                    end
+            end
+
+        elseif low == "rain per hour" then
+            for _, cand in ipairs(findNearbyLabels(item, visLabels, 160, 65)) do
+                local rate, delta = parseRateAndDelta(cand.item.text)
+                if rate and rate >= 0 and not out.ratePerHour then
+                    out.ratePerHour = rate
                 end
-            elseif low == "exp per hour" then
-                for _, st in ipairs(collectSiblingTexts(obj)) do
-                    local n = parseNumber(st)
-                    if n then out.expPerHour = n; break end
+                if delta and not out.gained then
+                    out.gained = delta
                 end
-            elseif low == "quests done" then
-                for _, st in ipairs(collectSiblingTexts(obj)) do
-                    local n = parseNumber(st)
-                    if n then out.questsDone = math.floor(n); break end
+                if out.ratePerHour and out.gained then break end
+            end
+
+        elseif low == "exp per hour" then
+            for _, cand in ipairs(findNearbyLabels(item, visLabels, 150, 65)) do
+                local n = parsePureNumber(cand.item.text)
+                if n and n >= 0 then
+                    out.expPerHour = n
+                    break
                 end
-            elseif low == "current quest" then
-                for _, st in ipairs(collectSiblingTexts(obj)) do
-                    if string.lower(st) ~= "current quest" then
-                        out.quest = st
-                        break
-                    end
+            end
+
+        elseif low == "quests done" then
+            for _, cand in ipairs(findNearbyLabels(item, visLabels, 110, 65)) do
+                local n = parsePureNumber(cand.item.text)
+                if n and n >= 0 and n < 100000 then
+                    out.questsDone = math.floor(n)
+                    break
                 end
-            elseif low == "boost tickets running" then
-                for _, st in ipairs(collectSiblingTexts(obj)) do
-                    if string.lower(st) ~= "boost tickets running" then
-                        out.boostTickets = st
-                        break
-                    end
+            end
+
+        elseif low == "current quest" then
+            for _, cand in ipairs(findNearbyLabels(item, visLabels, 160, 65)) do
+                local t = cand.item.text
+                if t:find("%a%a") and not string.lower(t):find("way2dxy", 1, true) then
+                    out.quest = t
+                    break
                 end
-            elseif low == "aoi capsule points" then
-                local parts = {}
-                for _, st in ipairs(collectSiblingTexts(obj)) do
-                    if string.lower(st) ~= "aoi capsule points" then
-                        table.insert(parts, st)
-                    end
+            end
+
+        elseif low == "boost tickets running" then
+            for _, cand in ipairs(findNearbyLabels(item, visLabels, 140, 65)) do
+                local t = cand.item.text
+                if t:find("/") or t:find("%a%a") then
+                    out.boostTickets = t
+                    break
                 end
-                if #parts > 0 then out.capsulePoints = table.concat(parts, " ") end
-            elseif string.sub(low, 1, 10) == "next level" then
-                local eta = txt:match("[Nn]ext%s+[Ll]evel%s+(.+)")
-                if eta and eta ~= "" then out.eta = eta end
-            elseif low:find("lv%s+%d+") then
-                local lv = low:match("lv%s+(%d+)")
-                if lv then out.level = tonumber(lv) end
+            end
+
+        elseif low == "aoi capsule points" then
+            for _, cand in ipairs(findNearbyLabels(item, visLabels, 150, 65)) do
+                local t = cand.item.text
+                if t:find("%d") and not string.lower(t):find("way2dxy", 1, true) then
+                    out.capsulePoints = t
+                    break
+                end
+            end
+
+        elseif string.sub(low, 1, 10) == "next level" then
+            local eta = txt:match("[Nn]ext%s+[Ll]evel%s+(.+)")
+            if eta and (eta:find("%d") or string.lower(eta):find("max") or string.lower(eta):find("ready")) then
+                eta = eta:gsub("^[Ii][Nn]%s+", "")
+                out.eta = eta
             else
-                local sec = parseTimerSec(txt)
-                if sec then
-                    out.sessionSec = sec
-                    for _, st in ipairs(collectSiblingTexts(obj)) do
-                        local sl = string.lower(st)
-                        if not parseTimerSec(st) and not sl:find("lv%s+%d+") and #st >= 3 and #st <= 64 then
-                            out.activity = st
-                            break
+                for _, cand in ipairs(findNearbyLabels(item, visLabels, 120, 50)) do
+                    local t = cand.item.text
+                    if t:find("%d+[hms]") or t:find("%d+:%d%d") then
+                        out.eta = t
+                        break
+                    end
+                end
+            end
+
+        elseif low:find("lv%s+%d+") then
+            local lv = low:match("lv%s+(%d+)")
+            if lv then
+                local lvNum = tonumber(lv)
+                table.insert(lvItems, { item = item, lv = lvNum })
+                if (myNameLow ~= "" and low:find(myNameLow, 1, true)) or (myDispLow ~= "" and low:find(myDispLow, 1, true)) then
+                    exactUserLevel = lvNum
+                elseif not fallbackLevel and low:match("^[^%a]*lv%s+%d+$") then
+                    fallbackLevel = lvNum
+                end
+            end
+
+        else
+            local sec = parseTimerSec(txt)
+            if sec and (not timerItem or item.h > timerItem.h) then
+                timerItem = item
+                out.sessionSec = sec
+            end
+        end
+    end
+
+    if not exactUserLevel and timerItem then
+        for _, entry in ipairs(lvItems) do
+            local dy = timerItem.cy - entry.item.cy
+            if dy > 0 and dy <= 60 and math.abs(entry.item.cx - timerItem.cx) <= 180 then
+                exactUserLevel = entry.lv
+                break
+            end
+        end
+    end
+    if exactUserLevel then
+        out.level = exactUserLevel
+    elseif fallbackLevel then
+        out.level = fallbackLevel
+    end
+
+    -- Find activity line directly below the big session timer (e.g. "Swimming the boss - HP 82% - 3:12 left")
+    if timerItem then
+        local bestAct, bestDist = nil, 1e9
+        for _, item in ipairs(visLabels) do
+            if item.obj ~= timerItem.obj and not ANCHOR_SET[item.low] then
+                local dx = math.abs(item.cx - timerItem.cx)
+                local dy = item.cy - timerItem.cy
+                if dy > 4 and dy <= 65 and dx <= 190 then
+                    local t = item.text
+                    if not parseTimerSec(t) and not item.low:find("lv%s+%d+") and t:find("%a%a") and #t >= 3 and #t <= 80 then
+                        local d = dx * dx + dy * dy
+                        if d < bestDist then
+                            bestDist = d
+                            bestAct = t
                         end
                     end
                 end
             end
         end
+        if bestAct then out.activity = bestAct end
     end
+
     return out
 end
 
@@ -287,8 +438,10 @@ task.spawn(function()
     local plr = Players.LocalPlayer or Players.PlayerAdded:Wait()
     local useRaycity = (PROFILE == "raycity") or (PROFILE == "auto" and game.PlaceId == RAYCITY_PLACE_ID)
 
-    while true do
+    while (not getgenv) or getgenv()._HLM_TELE_VER == TELE_VER do
         task.wait(10)
+        if getgenv and getgenv()._HLM_TELE_VER ~= TELE_VER then break end
+
         local fps = fpsCount > 0 and math.floor((fpsSamples / fpsCount) + 0.5) or 0
         fpsSamples, fpsCount = 0, 0
 

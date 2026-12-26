@@ -21,6 +21,10 @@ func TestGenerateAutoExecLuaAndRichIngest(t *testing.T) {
 		`exp per hour`,
 		`boost tickets running`,
 		`aoi capsule points`,
+		`isReallyVisible`,
+		`parsePureNumber`,
+		`findNearbyLabels`,
+		`TELE_VER = "3.4.1"`,
 	} {
 		if !strings.Contains(lua, want) {
 			t.Fatalf("expected generated Lua to contain %q", want)
