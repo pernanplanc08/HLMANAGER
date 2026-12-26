@@ -969,7 +969,38 @@ func RegWriteHKLMMultiSZ(subKey, valueName string, values []string) error {
 }
 
 // OpenDesktopApp launches the dashboard in a sleek Edge/Chrome app window (fallback to default browser).
+func focusExistingManagerWindow() bool {
+	var found uintptr
+	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+		vis, _, _ := procIsWindowVisible.Call(hwnd)
+		if vis == 0 {
+			return 1
+		}
+		n, _, _ := procGetWindowTextLengthW.Call(hwnd)
+		if n == 0 || n > 256 {
+			return 1
+		}
+		buf := make([]uint16, n+1)
+		procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), n+1)
+		title := strings.TrimSpace(syscall.UTF16ToString(buf))
+		if strings.HasPrefix(title, "HLMANAGER ") || strings.HasPrefix(title, "RoScale64 ") {
+			found = hwnd
+			return 0
+		}
+		return 1
+	})
+	procEnumWindows.Call(cb, 0)
+	if found != 0 {
+		FocusWindow(found)
+		return true
+	}
+	return false
+}
+
 func OpenDesktopApp(url string) {
+	if focusExistingManagerWindow() {
+		return
+	}
 	candidates := []string{
 		filepath.Join(os.Getenv("ProgramFiles(x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
 		filepath.Join(os.Getenv("ProgramFiles"), "Microsoft", "Edge", "Application", "msedge.exe"),

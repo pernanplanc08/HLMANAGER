@@ -25,7 +25,7 @@ func TestCompareVersion(t *testing.T) {
 
 func TestBuildSelfUpdateSwapScriptRollback(t *testing.T) {
 	script := BuildSelfUpdateSwapScript(`C:\HLMANAGER\HLMANAGER.exe`, `C:\HLMANAGER\HLMANAGER.new.exe`)
-	for _, want := range []string{"tasklist", "if errorlevel 1", "HLMANAGER.exe.old", "-replace"} {
+	for _, want := range []string{"tasklist", "if errorlevel 1", "HLMANAGER.exe.old", "-replace -no-open"} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("expected swap script to contain %q, got:\n%s", want, script)
 		}

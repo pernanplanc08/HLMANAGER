@@ -2317,6 +2317,26 @@ async function actionCheckUpdate() {
   }
 }
 
+function waitAndReloadAfterUpdate() {
+  let attempts = 0;
+  const check = async () => {
+    attempts++;
+    try {
+      const r = await fetch("/api/system/ping", { cache: "no-store" });
+      if (r.ok) {
+        location.reload();
+        return;
+      }
+    } catch (_) {}
+    if (attempts < 25) {
+      setTimeout(check, 600);
+    } else {
+      location.reload();
+    }
+  };
+  setTimeout(check, 2400);
+}
+
 async function actionDownloadOnlineUpdate() {
   if (!confirm("Unduh HLMANAGER.exe versi terbaru dari GitHub, verifikasi SHA-256, backup brankas otomatis, lalu restart mulus dengan auto-rollback tanpa menutup Roblox?")) return;
   const token = document.getElementById("cfgGhToken")?.value.trim() || "";
@@ -2328,7 +2348,7 @@ async function actionDownloadOnlineUpdate() {
   if (r.ok) {
     if (out) out.textContent = "✅ " + (r.message || "Update diterapkan, memuat ulang...");
     toast(r.message || "Update diterapkan! Memuat ulang halaman...");
-    setTimeout(() => location.reload(), 4000);
+    waitAndReloadAfterUpdate();
   } else if (out) {
     out.textContent = "❌ " + (r.error || "Gagal mengunduh update.");
   }
@@ -2354,7 +2374,7 @@ async function handleOfflineUpdateFile(input) {
     const data = await resp.json();
     if (data.ok) {
       toast(data.message || "Update sedang diterapkan, halaman akan memuat ulang otomatis...");
-      setTimeout(() => location.reload(), 3500);
+      waitAndReloadAfterUpdate();
     } else {
       toast(data.error || "Gagal menerapkan update.", true);
     }

@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const AppVersion = "2.9.0"
+const AppVersion = "2.9.1"
 
 // globalLockDir holds port-scoped cross-mode active locks (e.g. %TEMP%/hlmanager-active-17964.lock)
 // so migrating from AppData RoScale64.exe to Portable HLMANAGER.exe on the same port hands off cleanly
@@ -259,13 +259,13 @@ func BuildSelfUpdateSwapScript(currentExePath, newExePath string) string {
 		"if exist \"%s\" del /f /q \"%s\" >nul 2>&1\r\n"+
 		"move /y \"%s\" \"%s\" >nul 2>&1\r\n"+
 		"move /y \"%s\" \"%s\" >nul 2>&1\r\n"+
-		"start \"\" \"%s\" -replace\r\n"+
+		"start \"\" \"%s\" -replace -no-open\r\n"+
 		"timeout /t 5 /nobreak >nul\r\n"+
 		"tasklist /FI \"IMAGENAME eq %s\" 2>nul | find /I \"%s\" >nul\r\n"+
 		"if errorlevel 1 (\r\n"+
 		"  if exist \"%s\" (\r\n"+
 		"    move /y \"%s\" \"%s\" >nul 2>&1\r\n"+
-		"    start \"\" \"%s\" -replace\r\n"+
+		"    start \"\" \"%s\" -replace -no-open\r\n"+
 		"  )\r\n"+
 		")\r\n"+
 		"del /f /q \"%%~f0\" >nul 2>&1\r\n",
