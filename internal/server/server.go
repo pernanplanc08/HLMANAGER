@@ -1792,9 +1792,64 @@ func (s *Server) registerRoutes() {
 		Prerelease bool             `json:"prerelease"`
 		Assets     []ghReleaseAsset `json:"assets"`
 	}
+	fetchLatestReleaseViaRedirect := func(repo string) (ghReleaseInfo, error) {
+		var rel ghReleaseInfo
+		webURL := fmt.Sprintf("https://github.com/%s/releases/latest", repo)
+		req, err := http.NewRequest(http.MethodHead, webURL, nil)
+		if err != nil {
+			return rel, err
+		}
+		req.Header.Set("User-Agent", "HLMANAGER/"+instance.AppVersion)
+		cli := &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		resp, err := cli.Do(req)
+		if err != nil {
+			return rel, err
+		}
+		defer resp.Body.Close()
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if (resp.StatusCode < 300 || resp.StatusCode >= 400) || !strings.Contains(loc, "/releases/tag/") {
+			return rel, fmt.Errorf("redirect rilis GitHub tidak tersedia (HTTP %d)", resp.StatusCode)
+		}
+		idx := strings.LastIndex(loc, "/releases/tag/")
+		tag := strings.TrimSpace(loc[idx+len("/releases/tag/"):])
+		if q := strings.IndexAny(tag, "?#/"); q >= 0 {
+			tag = tag[:q]
+		}
+		if tag == "" {
+			return rel, fmt.Errorf("tag rilis GitHub kosong")
+		}
+		dlBase := fmt.Sprintf("https://github.com/%s/releases/download/%s/", repo, tag)
+		rel = ghReleaseInfo{
+			TagName: tag,
+			HTMLURL: fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, tag),
+			Name:    "HLMANAGER " + tag,
+			Assets: []ghReleaseAsset{
+				{Name: "HLMANAGER.exe", BrowserDownloadURL: dlBase + "HLMANAGER.exe"},
+				{Name: "HLMANAGER-console.exe", BrowserDownloadURL: dlBase + "HLMANAGER-console.exe"},
+				{Name: "RoScale64.exe", BrowserDownloadURL: dlBase + "RoScale64.exe"},
+				{Name: "SHA256SUMS.txt", BrowserDownloadURL: dlBase + "SHA256SUMS.txt"},
+			},
+		}
+		return rel, nil
+	}
+
 	fetchLatestRelease := func(repo, tok, channel string) (ghReleaseInfo, error) {
 		var rel ghReleaseInfo
 		isBeta := strings.EqualFold(strings.TrimSpace(channel), "beta")
+
+		// For public stable repos without a token, use github.com/releases/latest 302 redirect first:
+		// zero GitHub REST API rate limit (works reliably on shared datacenter/VPS IPs).
+		if !isBeta && tok == "" {
+			if r, err := fetchLatestReleaseViaRedirect(repo); err == nil && r.TagName != "" {
+				return r, nil
+			}
+		}
+
 		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
 		if isBeta {
 			apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=10", repo)
@@ -1811,11 +1866,27 @@ func (s *Server) registerRoutes() {
 		cli := &http.Client{Timeout: 10 * time.Second}
 		resp, err := cli.Do(req)
 		if err != nil {
+			if !isBeta {
+				if r, rerr := fetchLatestReleaseViaRedirect(repo); rerr == nil && r.TagName != "" {
+					return r, nil
+				}
+			}
 			return rel, fmt.Errorf("Gagal menghubungi GitHub Releases: %w", err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode == 404 || resp.StatusCode == 401 {
 			return rel, fmt.Errorf("Repo bersifat Private — isi GitHub Token (read-only) atau gunakan Update Offline dengan memilih file HLMANAGER.exe baru.")
+		}
+		if resp.StatusCode == 403 || resp.StatusCode == 429 {
+			if !isBeta {
+				if r, rerr := fetchLatestReleaseViaRedirect(repo); rerr == nil && r.TagName != "" {
+					return r, nil
+				}
+			}
+			return rel, fmt.Errorf("GitHub API rate limit di IP VPS ini (HTTP %d). Coba lagi beberapa menit atau isi GitHub Token read-only.", resp.StatusCode)
+		}
+		if resp.StatusCode != 200 {
+			return rel, fmt.Errorf("GitHub Releases mengembalikan HTTP %d", resp.StatusCode)
 		}
 		if isBeta {
 			var list []ghReleaseInfo
@@ -1928,12 +1999,16 @@ func (s *Server) registerRoutes() {
 		if onlyIfNewer && instance.CompareVersion(rel.TagName, instance.AppVersion) <= 0 {
 			return false, fmt.Sprintf("Sudah versi terbaru (v%s).", instance.AppVersion), nil
 		}
+		curExePath, _ := os.Executable()
+		wantConsole := strings.Contains(strings.ToLower(filepath.Base(curExePath)), "console")
 		var exeAsset, shaAsset *ghReleaseAsset
 		for i := range rel.Assets {
 			name := rel.Assets[i].Name
-			if strings.EqualFold(name, "HLMANAGER.exe") {
+			if wantConsole && strings.EqualFold(name, "HLMANAGER-console.exe") {
 				exeAsset = &rel.Assets[i]
-			} else if exeAsset == nil && strings.EqualFold(name, "RoScale64.exe") {
+			} else if !wantConsole && strings.EqualFold(name, "HLMANAGER.exe") {
+				exeAsset = &rel.Assets[i]
+			} else if exeAsset == nil && (strings.EqualFold(name, "HLMANAGER.exe") || strings.EqualFold(name, "RoScale64.exe")) {
 				exeAsset = &rel.Assets[i]
 			}
 			if strings.EqualFold(name, "SHA256SUMS.txt") {
@@ -1945,19 +2020,22 @@ func (s *Server) registerRoutes() {
 		}
 
 		downloadAsset := func(a *ghReleaseAsset, maxBytes int64) ([]byte, error) {
-			dlURL := a.URL
-			if dlURL == "" {
-				dlURL = a.BrowserDownloadURL
+			// For public repos without a token, prefer direct browser_download_url (GitHub CDN, no API rate limit).
+			dlURL := a.BrowserDownloadURL
+			if tok != "" && a.URL != "" {
+				dlURL = a.URL
+			} else if dlURL == "" {
+				dlURL = a.URL
 			}
 			req, err := http.NewRequest(http.MethodGet, dlURL, nil)
 			if err != nil {
 				return nil, err
 			}
-			req.Header.Set("Accept", "application/octet-stream")
-			req.Header.Set("User-Agent", "HLMANAGER/"+instance.AppVersion)
-			if tok != "" {
+			if tok != "" && a.URL != "" && dlURL == a.URL {
+				req.Header.Set("Accept", "application/octet-stream")
 				req.Header.Set("Authorization", "Bearer "+tok)
 			}
+			req.Header.Set("User-Agent", "HLMANAGER/"+instance.AppVersion)
 			cli := &http.Client{Timeout: 60 * time.Second}
 			resp, err := cli.Do(req)
 			if err != nil {
