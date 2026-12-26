@@ -715,8 +715,14 @@ function hydrateConfigForm(cfg) {
   if (sfps) sfps.value = cfg.stuckFpsZeroMin || 5;
   const schk = document.getElementById("cfgScheduledCheckHours");
   if (schk) schk.value = cfg.scheduledCheckHours || 0;
-  const srec = document.getElementById("cfgScheduledRecycleHours");
-  if (srec) srec.value = cfg.scheduledRecycleHours || 0;
+  const srec = document.getElementById("cfgScheduledRecycleMinutes");
+  if (srec) srec.value = cfg.scheduledRecycleMinutes || ((cfg.scheduledRecycleHours || 0) * 60) || 0;
+  const rmode = document.getElementById("cfgRelaunchDelayMode");
+  if (rmode) rmode.value = cfg.relaunchDelayMode === "fixed" ? "fixed" : "random";
+  const rmin = document.getElementById("cfgRelaunchDelayMinSec");
+  if (rmin) rmin.value = cfg.relaunchDelayMinSec || 10;
+  const rmax = document.getElementById("cfgRelaunchDelayMaxSec");
+  if (rmax) rmax.value = cfg.relaunchDelayMaxSec || 30;
 
   const dwUrl = document.getElementById("cfgDiscordWebhook");
   if (dwUrl) dwUrl.value = cfg.discordWebhookUrl || "";
@@ -775,8 +781,17 @@ function collectConfigFromForm() {
   if (sfps) c.stuckFpsZeroMin = Math.max(2, Math.min(60, parseInt(sfps.value, 10) || 5));
   const schk = document.getElementById("cfgScheduledCheckHours");
   if (schk) c.scheduledCheckHours = Math.max(0, Math.min(168, parseInt(schk.value, 10) || 0));
-  const srec = document.getElementById("cfgScheduledRecycleHours");
-  if (srec) c.scheduledRecycleHours = Math.max(0, Math.min(168, parseInt(srec.value, 10) || 0));
+  const srec = document.getElementById("cfgScheduledRecycleMinutes");
+  if (srec) {
+    c.scheduledRecycleMinutes = Math.max(0, Math.min(10080, parseInt(srec.value, 10) || 0));
+    c.scheduledRecycleHours = 0;
+  }
+  const rmode = document.getElementById("cfgRelaunchDelayMode");
+  if (rmode) c.relaunchDelayMode = rmode.value === "fixed" ? "fixed" : "random";
+  const rmin = document.getElementById("cfgRelaunchDelayMinSec");
+  if (rmin) c.relaunchDelayMinSec = Math.max(3, Math.min(300, parseInt(rmin.value, 10) || 10));
+  const rmax = document.getElementById("cfgRelaunchDelayMaxSec");
+  if (rmax) c.relaunchDelayMaxSec = Math.max(c.relaunchDelayMinSec || 10, Math.min(300, parseInt(rmax.value, 10) || 30));
   const rmux = document.getElementById("cfgRobloxMutexName");
   if (rmux) c.robloxMutexName = rmux.value.trim() || "ROBLOX_singletonEvent";
   const rwin = document.getElementById("cfgRobloxWindowPrefixes");

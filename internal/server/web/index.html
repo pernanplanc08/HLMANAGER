@@ -898,8 +898,25 @@
                   <input type="number" id="cfgScheduledCheckHours" min="0" max="168" value="0" />
                 </div>
                 <div>
-                  <label class="field-lbl">Rolling Restart (jam, 0=off)</label>
-                  <input type="number" id="cfgScheduledRecycleHours" min="0" max="168" value="0" />
+                  <label class="field-lbl">Auto-Relaunch (menit, 0=off)</label>
+                  <input type="number" id="cfgScheduledRecycleMinutes" min="0" max="10080" value="0" placeholder="60 / 180" />
+                </div>
+              </div>
+              <div class="row-3 mt-10">
+                <div>
+                  <label class="field-lbl">Jeda Per Client (Mode)</label>
+                  <select id="cfgRelaunchDelayMode">
+                    <option value="random">Random (Min - Max dtk)</option>
+                    <option value="fixed">Tetap / Custom (detik)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-lbl">Jeda Min / Custom (dtk)</label>
+                  <input type="number" id="cfgRelaunchDelayMinSec" min="3" max="300" value="10" />
+                </div>
+                <div>
+                  <label class="field-lbl">Jeda Max Random (dtk)</label>
+                  <input type="number" id="cfgRelaunchDelayMaxSec" min="3" max="300" value="30" />
                 </div>
               </div>
               <div class="row-2 mt-10">

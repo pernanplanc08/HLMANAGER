@@ -30,9 +30,13 @@ type OptimizerSummary struct {
 	AutoTrimEnabled        bool   `json:"autoTrimEnabled"`
 	AutoTrimSec            int    `json:"autoTrimSec"`
 	LeakThresholdMB        int    `json:"leakThresholdMB"`
-	AutoRecycleOnLeak      bool   `json:"autoRecycleOnLeak"`
-	ScheduledRecycleHours  int    `json:"scheduledRecycleHours"`
-	AutoCloseBannedEnabled bool   `json:"autoCloseBannedEnabled"`
+	AutoRecycleOnLeak       bool   `json:"autoRecycleOnLeak"`
+	ScheduledRecycleHours   int    `json:"scheduledRecycleHours"`
+	ScheduledRecycleMinutes int    `json:"scheduledRecycleMinutes"`
+	RelaunchDelayMode       string `json:"relaunchDelayMode,omitempty"`
+	RelaunchDelayMinSec     int    `json:"relaunchDelayMinSec"`
+	RelaunchDelayMaxSec     int    `json:"relaunchDelayMaxSec"`
+	AutoCloseBannedEnabled  bool   `json:"autoCloseBannedEnabled"`
 	StuckWatchdogEnabled   bool   `json:"stuckWatchdogEnabled"`
 	StuckFpsZeroMin        int    `json:"stuckFpsZeroMin"`
 	StuckRateZeroMin       int    `json:"stuckRateZeroMin"`
@@ -572,9 +576,13 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 			AutoTrimEnabled:        cfg.AutoTrimEnabled,
 			AutoTrimSec:            cfg.AutoTrimSec,
 			LeakThresholdMB:        cfg.LeakThresholdMB,
-			AutoRecycleOnLeak:      cfg.AutoRecycleOnLeak,
-			ScheduledRecycleHours:  cfg.ScheduledRecycleHours,
-			AutoCloseBannedEnabled: cfg.AutoCloseBannedEnabled,
+			AutoRecycleOnLeak:       cfg.AutoRecycleOnLeak,
+			ScheduledRecycleHours:   cfg.ScheduledRecycleHours,
+			ScheduledRecycleMinutes: accounts.EffectiveRecycleMinutes(cfg),
+			RelaunchDelayMode:       cfg.RelaunchDelayMode,
+			RelaunchDelayMinSec:     cfg.RelaunchDelayMinSec,
+			RelaunchDelayMaxSec:     cfg.RelaunchDelayMaxSec,
+			AutoCloseBannedEnabled:  cfg.AutoCloseBannedEnabled,
 			StuckWatchdogEnabled:   cfg.StuckWatchdogEnabled,
 			StuckFpsZeroMin:        cfg.StuckFpsZeroMin,
 			StuckRateZeroMin:       cfg.StuckRateZeroMin,
@@ -895,16 +903,20 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			AutoTrimEnabled        *bool   `json:"autoTrimEnabled,omitempty"`
 			AutoTrimSec            *int    `json:"autoTrimSec,omitempty"`
 			LeakThresholdMB        *int    `json:"leakThresholdMB,omitempty"`
-			AutoRecycleOnLeak      *bool   `json:"autoRecycleOnLeak,omitempty"`
-			ScheduledRecycleHours  *int    `json:"scheduledRecycleHours,omitempty"`
-			AutoCloseBannedEnabled *bool   `json:"autoCloseBannedEnabled,omitempty"`
-			StuckWatchdogEnabled   *bool   `json:"stuckWatchdogEnabled,omitempty"`
-			StuckFpsZeroMin        *int    `json:"stuckFpsZeroMin,omitempty"`
-			StuckRateZeroMin       *int    `json:"stuckRateZeroMin,omitempty"`
-			AutoStartWindows       *bool   `json:"autoStartWindows,omitempty"`
-			FpsCap                 *int    `json:"fpsCap,omitempty"`
-			TelemetryProfile       *string `json:"telemetryProfile,omitempty"`
-			TelemetryCurrencyKey   *string `json:"telemetryCurrencyKey,omitempty"`
+			AutoRecycleOnLeak       *bool   `json:"autoRecycleOnLeak,omitempty"`
+			ScheduledRecycleHours   *int    `json:"scheduledRecycleHours,omitempty"`
+			ScheduledRecycleMinutes *int    `json:"scheduledRecycleMinutes,omitempty"`
+			RelaunchDelayMode       *string `json:"relaunchDelayMode,omitempty"`
+			RelaunchDelayMinSec     *int    `json:"relaunchDelayMinSec,omitempty"`
+			RelaunchDelayMaxSec     *int    `json:"relaunchDelayMaxSec,omitempty"`
+			AutoCloseBannedEnabled  *bool   `json:"autoCloseBannedEnabled,omitempty"`
+			StuckWatchdogEnabled    *bool   `json:"stuckWatchdogEnabled,omitempty"`
+			StuckFpsZeroMin         *int    `json:"stuckFpsZeroMin,omitempty"`
+			StuckRateZeroMin        *int    `json:"stuckRateZeroMin,omitempty"`
+			AutoStartWindows        *bool   `json:"autoStartWindows,omitempty"`
+			FpsCap                  *int    `json:"fpsCap,omitempty"`
+			TelemetryProfile        *string `json:"telemetryProfile,omitempty"`
+			TelemetryCurrencyKey    *string `json:"telemetryCurrencyKey,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(cmd.OptimizerJSON), &patch); err != nil {
 			m.engine.Log("warn", "Remote Set Optimizer gagal parse JSON: %v", err)
@@ -928,6 +940,25 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			}
 			if patch.ScheduledRecycleHours != nil && *patch.ScheduledRecycleHours >= 0 && *patch.ScheduledRecycleHours <= 168 {
 				c.ScheduledRecycleHours = *patch.ScheduledRecycleHours
+			}
+			if patch.ScheduledRecycleMinutes != nil && *patch.ScheduledRecycleMinutes >= 0 && *patch.ScheduledRecycleMinutes <= 10080 {
+				c.ScheduledRecycleMinutes = *patch.ScheduledRecycleMinutes
+				c.ScheduledRecycleHours = 0
+			}
+			if patch.RelaunchDelayMode != nil {
+				dm := strings.ToLower(strings.TrimSpace(*patch.RelaunchDelayMode))
+				if dm == "fixed" || dm == "random" {
+					c.RelaunchDelayMode = dm
+				}
+			}
+			if patch.RelaunchDelayMinSec != nil && *patch.RelaunchDelayMinSec >= 3 && *patch.RelaunchDelayMinSec <= 300 {
+				c.RelaunchDelayMinSec = *patch.RelaunchDelayMinSec
+			}
+			if patch.RelaunchDelayMaxSec != nil && *patch.RelaunchDelayMaxSec >= 3 && *patch.RelaunchDelayMaxSec <= 300 {
+				c.RelaunchDelayMaxSec = *patch.RelaunchDelayMaxSec
+			}
+			if c.RelaunchDelayMaxSec > 0 && c.RelaunchDelayMaxSec < c.RelaunchDelayMinSec {
+				c.RelaunchDelayMaxSec = c.RelaunchDelayMinSec
 			}
 			if patch.AutoCloseBannedEnabled != nil {
 				c.AutoCloseBannedEnabled = *patch.AutoCloseBannedEnabled
@@ -966,8 +997,8 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 		go func() {
 			n, _ := m.engine.ApplyAll()
 			cur := m.store.Get()
-			m.engine.Log("info", "Remote Set Optimizer diterapkan (%d client): Preset=%s, AutoTrim=%v (%dd), Leak=%dMB, Rolling=%dj, StuckWD=%v, AutoStart=%v, TeleProfile=%s.",
-				n, cur.Preset, cur.AutoTrimEnabled, cur.AutoTrimSec, cur.LeakThresholdMB, cur.ScheduledRecycleHours, cur.StuckWatchdogEnabled, cur.AutoStartWindows, cur.TelemetryProfile)
+			m.engine.Log("info", "Remote Set Optimizer diterapkan (%d client): Preset=%s, AutoTrim=%v (%dd), Leak=%dMB, Relaunch=%dm (jeda %s %d-%dd), StuckWD=%v, AutoStart=%v.",
+				n, cur.Preset, cur.AutoTrimEnabled, cur.AutoTrimSec, cur.LeakThresholdMB, accounts.EffectiveRecycleMinutes(cur), cur.RelaunchDelayMode, cur.RelaunchDelayMinSec, cur.RelaunchDelayMaxSec, cur.StuckWatchdogEnabled, cur.AutoStartWindows)
 		}()
 	case "fetch_roblox_log":
 		m.mu.RLock()

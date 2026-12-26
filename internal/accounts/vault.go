@@ -140,10 +140,11 @@ type Vault struct {
 	rateZeroSince      map[string]time.Time
 	lastRateCurr       map[string]float64
 	rejoinHistory      map[string][]time.Time
-	lastRejoinAt       map[string]time.Time
-	lastGlobalRejoinAt time.Time
-	lastScheduledCheck time.Time
-	rejoinStopCh       chan struct{}
+	lastRejoinAt          map[string]time.Time
+	lastGlobalRejoinAt    time.Time
+	nextGlobalRejoinAfter time.Time
+	lastScheduledCheck    time.Time
+	rejoinStopCh          chan struct{}
 
 	waveMu     sync.Mutex
 	wave       DirectWaveStatus
@@ -1601,13 +1602,10 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 			v.engine.Log("warn", "Proses baru untuk %s belum terdeteksi dalam 18 dtk (pastikan Roblox Player terinstall & Mutex aktif sebelum Roblox dibuka).", rec.Username)
 		}
 
-		// Safe wave delay before next account
+		// Safe per-client delay before next account (supports custom fixed or random Min-Max seconds)
 		if idx < len(req.AccountIDs)-1 {
-			delay := cfg.WaveDelaySec
-			if delay < 4 {
-				delay = 4
-			}
-			v.setWavePhase(fmt.Sprintf("Jeda aman %d dtk sebelum akun berikutnya...", delay), "")
+			delay, label := PickRelaunchDelaySec(cfg)
+			v.setWavePhase(fmt.Sprintf("Jeda %d dtk (%s) sebelum akun berikutnya...", delay, label), "")
 			select {
 			case <-ctx.Done():
 				return
@@ -1692,11 +1690,65 @@ func (v *Vault) CloseStuckOrBanned() (int, []string) {
 	return len(closedNames), closedNames
 }
 
+// EffectiveRecycleMinutes resolves the active scheduled auto-relaunch interval in minutes,
+// supporting both the new ScheduledRecycleMinutes (e.g. 60, 180) and legacy ScheduledRecycleHours.
+func EffectiveRecycleMinutes(cfg config.Config) int {
+	if cfg.ScheduledRecycleMinutes > 0 {
+		return cfg.ScheduledRecycleMinutes
+	}
+	if cfg.ScheduledRecycleHours > 0 {
+		return cfg.ScheduledRecycleHours * 60
+	}
+	return 0
+}
+
+// PickRelaunchDelaySec computes the per-client delay in seconds using either a fixed custom value
+// or a cryptographically uniform random value between RelaunchDelayMinSec and RelaunchDelayMaxSec.
+func PickRelaunchDelaySec(cfg config.Config) (int, string) {
+	minS := cfg.RelaunchDelayMinSec
+	if minS <= 0 {
+		if cfg.WaveDelaySec >= 3 {
+			minS = cfg.WaveDelaySec
+		} else {
+			minS = 10
+		}
+	}
+	if minS < 3 {
+		minS = 3
+	} else if minS > 300 {
+		minS = 300
+	}
+	maxS := cfg.RelaunchDelayMaxSec
+	if maxS < minS {
+		maxS = minS
+	} else if maxS > 300 {
+		maxS = 300
+	}
+	mode := strings.ToLower(strings.TrimSpace(cfg.RelaunchDelayMode))
+	if mode == "random" && maxS > minS {
+		span := maxS - minS + 1
+		nBig, err := rand.Int(rand.Reader, big.NewInt(int64(span)))
+		chosen := minS
+		if err == nil {
+			chosen = minS + int(nBig.Int64())
+		}
+		return chosen, fmt.Sprintf("random %d-%d dtk", minS, maxS)
+	}
+	return minS, fmt.Sprintf("custom %d dtk", minS)
+}
+
+func formatMinutesHuman(mins int) string {
+	if mins >= 60 && mins%60 == 0 {
+		return fmt.Sprintf("%d jam (%d mnt)", mins/60, mins)
+	}
+	return fmt.Sprintf("%d menit", mins)
+}
+
 // StartAutoRejoinLoop runs a lightweight watchdog that checks system Commit RAM alerts,
-// disconnect alerts, optional leak recycling, and opt-in Auto-Rejoin for launched accounts.
+// disconnect alerts, optional leak recycling, scheduled auto-relaunch, and opt-in Auto-Rejoin.
 func (v *Vault) StartAutoRejoinLoop() {
 	go func() {
-		tick := time.NewTicker(10 * time.Second)
+		tick := time.NewTicker(5 * time.Second)
 		defer tick.Stop()
 		for {
 			select {
@@ -1809,7 +1861,8 @@ func (v *Vault) checkAutoRejoinTick() {
 	if cfg.ExecutorCompanionMode || v.GetWaveStatus().Running {
 		return
 	}
-	if !cfg.AutoRejoinEnabled && !cfg.StuckWatchdogEnabled && cfg.ScheduledRecycleHours <= 0 {
+	recycleMin := EffectiveRecycleMinutes(cfg)
+	if !cfg.AutoRejoinEnabled && !cfg.StuckWatchdogEnabled && recycleMin <= 0 {
 		return
 	}
 
@@ -1819,23 +1872,21 @@ func (v *Vault) checkAutoRejoinTick() {
 	var reason string
 	var crashLoopAlertUser string
 	var crashLoopAlertID string
+	var nextDelaySec int
+	var nextDelayLabel string
 
 	fpsZeroDur := time.Duration(cfg.StuckFpsZeroMin) * time.Minute
 	if fpsZeroDur < 2*time.Minute {
 		fpsZeroDur = 5 * time.Minute
 	}
 	rateZeroDur := time.Duration(cfg.StuckRateZeroMin) * time.Minute
-	staggerGap := time.Duration(cfg.WaveDelaySec) * time.Second
-	if staggerGap < 8*time.Second {
-		staggerGap = 8 * time.Second
-	}
 
 	const maxRestartsPerHour = 3
 
 	v.mu.Lock()
-	// Staggered Wave Rejoin: wait at least WaveDelaySec (>=8s) between consecutive account relaunches
-	// so mass disconnects never spike VPS CPU/RAM to 100% simultaneously.
-	if !v.lastGlobalRejoinAt.IsZero() && now.Sub(v.lastGlobalRejoinAt) < staggerGap {
+	// Staggered Per-Client Delay: wait until nextGlobalRejoinAfter (custom fixed or random Min-Max seconds)
+	// so scheduled relaunches and mass disconnects rotate smoothly client-by-client.
+	if !v.nextGlobalRejoinAfter.IsZero() && now.Before(v.nextGlobalRejoinAfter) {
 		v.mu.Unlock()
 		return
 	}
@@ -1857,14 +1908,27 @@ func (v *Vault) checkAutoRejoinTick() {
 		return true
 	}
 
+	scheduleNextDelay := func() {
+		nextDelaySec, nextDelayLabel = PickRelaunchDelaySec(cfg)
+		v.lastGlobalRejoinAt = now
+		v.nextGlobalRejoinAfter = now.Add(time.Duration(nextDelaySec) * time.Second)
+	}
+
 	recordAutoRestart := func(accID string) {
 		v.lastRejoinAt[accID] = now
-		v.lastGlobalRejoinAt = now
+		scheduleNextDelay()
 		v.rejoinHistory[accID] = append(v.rejoinHistory[accID], now)
 		delete(v.disconnectedAt, accID)
 		delete(v.stuckSince, accID)
 		delete(v.rateZeroSince, accID)
 	}
+
+	// Track oldest eligible client for Scheduled Auto-Relaunch (rotates oldest -> newest)
+	var oldestSchedID string
+	var oldestSchedReq DirectWaveRequest
+	var oldestSchedPID uint32
+	var oldestSchedName string
+	var oldestSchedUptime int64
 
 	for accID, req := range v.lastTargets {
 		av, ok := viewByID[accID]
@@ -1985,19 +2049,28 @@ func (v *Vault) checkAutoRejoinTick() {
 			}
 		}
 
-		// C) Scheduled Rolling Anti-Leak Restart (HLM clients older than ScheduledRecycleHours)
-		if cfg.ScheduledRecycleHours > 0 && av.PID != 0 && av.LaunchSource == "HLM" && av.UptimeSec >= int64(cfg.ScheduledRecycleHours)*3600 {
-			cp := req
-			toRejoin = &cp
-			killPID = av.PID
-			targetName = av.Username
-			reason = fmt.Sprintf("Scheduled Rolling Restart (uptime >%d jam)", cfg.ScheduledRecycleHours)
-			v.lastRejoinAt[accID] = now
-			v.lastGlobalRejoinAt = now
-			delete(v.stuckSince, accID)
-			delete(v.rateZeroSince, accID)
-			break
+		// C) Scheduled Auto-Relaunch (custom minutes, e.g. 60m / 180m — rotates oldest client first)
+		if recycleMin > 0 && av.PID != 0 && av.LaunchSource == "HLM" && av.UptimeSec >= int64(recycleMin)*60 {
+			if av.UptimeSec > oldestSchedUptime {
+				oldestSchedID = accID
+				oldestSchedReq = req
+				oldestSchedPID = av.PID
+				oldestSchedName = av.Username
+				oldestSchedUptime = av.UptimeSec
+			}
 		}
+	}
+
+	if toRejoin == nil && oldestSchedID != "" {
+		cp := oldestSchedReq
+		toRejoin = &cp
+		killPID = oldestSchedPID
+		targetName = oldestSchedName
+		reason = fmt.Sprintf("Auto-Relaunch Terjadwal (uptime >%s)", formatMinutesHuman(recycleMin))
+		v.lastRejoinAt[oldestSchedID] = now
+		scheduleNextDelay()
+		delete(v.stuckSince, oldestSchedID)
+		delete(v.rateZeroSince, oldestSchedID)
 	}
 	v.mu.Unlock()
 
@@ -2015,9 +2088,11 @@ func (v *Vault) checkAutoRejoinTick() {
 			_ = v.engine.ClosePID(killPID)
 			time.Sleep(1500 * time.Millisecond)
 		}
-		v.engine.Log("warn", "Auto-Rejoin Watchdog: %s (%s) -> meluncurkan ulang ke Place %s.", targetName, reason, toRejoin.PlaceID)
+		v.engine.Log("warn", "Auto-Relaunch: %s (%s) -> meluncurkan ulang ke Place %s (jeda client berikutnya: %d dtk, %s).",
+			targetName, reason, toRejoin.PlaceID, nextDelaySec, nextDelayLabel)
 		if cfg.NotifyOnDisconnect && v.notifier != nil {
-			v.notifier.SendEvent("rejoin_"+toRejoin.AccountIDs[0], "Auto-Rejoin Dieksekusi", fmt.Sprintf("Akun **%s** (%s) sedang diluncurkan ulang ke Place `%s`.", targetName, reason, toRejoin.PlaceID), 0x38bdf8)
+			v.notifier.SendEvent("rejoin_"+toRejoin.AccountIDs[0], "Auto-Relaunch Dieksekusi",
+				fmt.Sprintf("Akun **%s** (%s) sedang diluncurkan ulang ke Place `%s` (jeda berikut: %d dtk).", targetName, reason, toRejoin.PlaceID, nextDelaySec), 0x38bdf8)
 		}
 		_ = v.StartDirectWave(*toRejoin)
 	}

@@ -89,14 +89,18 @@ type Config struct {
 	RobloxExePath         string `json:"robloxExePath,omitempty"`         // Optional custom path to RobloxPlayerBeta.exe / Bloxstrap.exe / Fishstrap.exe
 	ExecutorCompanionMode bool   `json:"executorCompanionMode,omitempty"` // Volt/Executor-safe mode: skip startup mutex & guard direct launch/auto-rejoin
 
-	// v3.0+ Smart Stuck Watchdog, Scheduled Maintenance & Auto-Start (opt-in)
-	StuckWatchdogEnabled   bool `json:"stuckWatchdogEnabled,omitempty"`   // Auto-restart HLM clients when Hung > 60s, FPS=0, or Rate=0 continuously
-	StuckFpsZeroMin        int  `json:"stuckFpsZeroMin,omitempty"`        // Minutes of continuous FPS=0 before restart (default 5)
-	StuckRateZeroMin       int  `json:"stuckRateZeroMin,omitempty"`       // Minutes of continuous Rate/h=0 (unchanged currency) before restart (0 = off, e.g. 15)
-	ScheduledCheckHours    int  `json:"scheduledCheckHours,omitempty"`    // Periodic auto-check cookies every N hours (0 = off)
-	ScheduledRecycleHours  int  `json:"scheduledRecycleHours,omitempty"`  // Rolling anti-leak restart for HLM clients older than N hours (0 = off)
-	AutoCloseBannedEnabled bool `json:"autoCloseBannedEnabled,omitempty"` // Opt-in: auto-close Roblox window if Error 600 (Banned) is detected
-	AutoStartWindows       bool `json:"autoStartWindows,omitempty"`       // Opt-in: auto-start HLMANAGER on Windows login (HKCU Run)
+	// v3.0+ Smart Stuck Watchdog, Scheduled Auto-Relaunch & Auto-Start (opt-in)
+	StuckWatchdogEnabled    bool   `json:"stuckWatchdogEnabled,omitempty"`    // Auto-restart HLM clients when Hung > 60s, FPS=0, or Rate=0 continuously
+	StuckFpsZeroMin         int    `json:"stuckFpsZeroMin,omitempty"`         // Minutes of continuous FPS=0 before restart (default 5)
+	StuckRateZeroMin        int    `json:"stuckRateZeroMin,omitempty"`        // Minutes of continuous Rate/h=0 (unchanged currency) before restart (0 = off, e.g. 15)
+	ScheduledCheckHours     int    `json:"scheduledCheckHours,omitempty"`     // Periodic auto-check cookies every N hours (0 = off)
+	ScheduledRecycleHours   int    `json:"scheduledRecycleHours,omitempty"`   // Legacy hours-only rolling restart (superseded by ScheduledRecycleMinutes)
+	ScheduledRecycleMinutes int    `json:"scheduledRecycleMinutes,omitempty"` // Custom scheduled auto-relaunch interval in minutes (0 = off, e.g. 60, 180)
+	RelaunchDelayMode       string `json:"relaunchDelayMode,omitempty"`       // "fixed" or "random" delay between clients
+	RelaunchDelayMinSec     int    `json:"relaunchDelayMinSec,omitempty"`     // Fixed delay or random min seconds per client (default 10)
+	RelaunchDelayMaxSec     int    `json:"relaunchDelayMaxSec,omitempty"`     // Random max seconds per client (default 30)
+	AutoCloseBannedEnabled  bool   `json:"autoCloseBannedEnabled,omitempty"`  // Opt-in: auto-close Roblox window if Error 600 (Banned) is detected
+	AutoStartWindows        bool   `json:"autoStartWindows,omitempty"`        // Opt-in: auto-start HLMANAGER on Windows login (HKCU Run)
 }
 
 func Default() Config {
@@ -131,7 +135,7 @@ func Default() Config {
 		RAMHost:             "127.0.0.1",
 		RAMPort:             7963,
 		RAMPassword:         "",
-		WaveDelaySec:        8,
+		WaveDelaySec:        10,
 		WaveMaxCpuPct:       85,
 		WaveMaxRamPct:       92,
 		WaveBatchSize:       1,
@@ -150,6 +154,9 @@ func Default() Config {
 		NotifyOnDeadCookie:  true,
 		NotifyOnNodeOffline: true,
 		StuckFpsZeroMin:     5,
+		RelaunchDelayMode:   "random",
+		RelaunchDelayMinSec: 10,
+		RelaunchDelayMaxSec: 30,
 	}
 }
 
