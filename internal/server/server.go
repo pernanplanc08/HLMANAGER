@@ -100,6 +100,14 @@ func sanitizedConfig(c config.Config, isLocal bool) config.Config {
 //   dashboard and operational APIs after session login, while sensitive endpoints remain STRICTLY localhost-only.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				if s.engine != nil {
+					s.engine.Log("error", "Panic tertangkap pada HTTP %s %s: %v", r.Method, r.URL.Path, rec)
+				}
+				writeErr(w, 500, "internal server error (pulih otomatis)")
+			}
+		}()
 		if !isLoopbackRemote(r.RemoteAddr) {
 			path := r.URL.Path
 			if path == "/api/cluster/heartbeat" {

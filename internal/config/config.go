@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // Config stores persistent settings for RoScale64.
@@ -141,9 +142,10 @@ func Default() Config {
 }
 
 type Store struct {
-	mu   sync.RWMutex
-	path string
-	cfg  Config
+	mu     sync.RWMutex
+	saveMu sync.Mutex
+	path   string
+	cfg    Config
 }
 
 func NewStore(appDir string) *Store {
@@ -158,16 +160,30 @@ func NewStore(appDir string) *Store {
 func (s *Store) Load() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, err := os.ReadFile(s.path)
-	if err != nil {
-		return err
+	tryLoad := func(p string) (Config, error) {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return Config{}, err
+		}
+		c := Default()
+		if err := json.Unmarshal(b, &c); err != nil {
+			return Config{}, err
+		}
+		return c, nil
 	}
-	c := Default()
-	if err := json.Unmarshal(b, &c); err != nil {
-		return err
+	if c, err := tryLoad(s.path); err == nil {
+		s.cfg = c
+		return nil
 	}
-	s.cfg = c
-	return nil
+	// Auto-recover from shadow backup if primary config was interrupted/truncated
+	if c, err := tryLoad(s.path + ".bak"); err == nil {
+		s.cfg = c
+		if raw, rerr := os.ReadFile(s.path + ".bak"); rerr == nil {
+			_ = os.WriteFile(s.path, raw, 0o644)
+		}
+		return nil
+	}
+	return os.ErrNotExist
 }
 
 func (s *Store) Get() Config {
@@ -192,6 +208,8 @@ func (s *Store) Set(c Config) error {
 }
 
 func (s *Store) save(c Config) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
 	}
@@ -199,7 +217,38 @@ func (s *Store) save(c Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, b, 0o644)
+	tmp := s.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	var renameErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		renameErr = os.Rename(tmp, s.path)
+		if renameErr == nil {
+			break
+		}
+		time.Sleep(time.Duration(20*(attempt+1)) * time.Millisecond)
+	}
+	if renameErr != nil {
+		if werr := os.WriteFile(s.path, b, 0o644); werr != nil {
+			_ = os.Remove(tmp)
+			return werr
+		}
+		_ = os.Remove(tmp)
+	}
+	_ = os.WriteFile(s.path+".bak", b, 0o644)
+	return nil
 }
 
 // ApplyPreset updates fields for a named preset without clobbering RAM bridge settings.

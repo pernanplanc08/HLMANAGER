@@ -290,6 +290,7 @@ func (v *Vault) ImportCookies(rawText string, defaultNote string, defaultGroup s
 		v.mu.Unlock()
 	}
 
+	dirty := false
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -325,7 +326,7 @@ func (v *Vault) ImportCookies(rawText string, defaultNote string, defaultGroup s
 				v.records[existingIdx].Group = defaultGroup
 			}
 			id := v.records[existingIdx].ID
-			_ = v.saveLocked()
+			dirty = true
 			v.mu.Unlock()
 			res.Updated++
 			toVerify = append(toVerify, id)
@@ -347,10 +348,22 @@ func (v *Vault) ImportCookies(rawText string, defaultNote string, defaultGroup s
 			AddedAt:     time.Now().Format("2006-01-02 15:04"),
 		}
 		v.records = append(v.records, rec)
-		_ = v.saveLocked()
+		dirty = true
 		v.mu.Unlock()
 		res.Added++
 		toVerify = append(toVerify, rec.ID)
+	}
+
+	if dirty {
+		v.mu.Lock()
+		saveErr := v.saveLocked()
+		v.mu.Unlock()
+		if saveErr != nil {
+			res.Messages = append(res.Messages, "gagal menyimpan brankas: "+saveErr.Error())
+			v.engine.Log("error", "KRITIS: Gagal menyimpan hasil impor cookie ke disk: %v", saveErr)
+		} else if res.Added+res.Updated >= 3 {
+			_, _ = v.CreateRollingBackup("after-import")
+		}
 	}
 
 	if verify && len(toVerify) > 0 {

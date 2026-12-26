@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 )
 
 const (
@@ -155,30 +156,124 @@ func (s *DerivedSession) Open(env Envelope) ([]byte, error) {
 	return plain, nil
 }
 
-// WriteEnvelopeAtomic writes the encrypted JSON envelope atomically with 0600 permissions.
+// WriteEnvelopeAtomic writes the encrypted JSON envelope safely with fsync, Windows AV-lock
+// retry backoff, and a shadow .bak mirror so abrupt crashes or antivirus locks never lose vault data.
 func WriteEnvelopeAtomic(path string, env Envelope) error {
 	b, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+
+	var renameErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		renameErr = os.Rename(tmp, path)
+		if renameErr == nil {
+			break
+		}
+		time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+	}
+	if renameErr != nil {
+		// Fallback for persistent Windows AV/indexer rename lock: write directly with fsync.
+		df, derr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if derr != nil {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("rename gagal (%v) & fallback write gagal: %w", renameErr, derr)
+		}
+		if _, werr := df.Write(b); werr != nil {
+			_ = df.Close()
+			_ = os.Remove(tmp)
+			return werr
+		}
+		_ = df.Sync()
+		_ = df.Close()
+		_ = os.Remove(tmp)
+	}
+
+	// Maintain a shadow backup copy right next to vault.enc.json for automatic crash recovery.
+	_ = writeShadowCopy(path+".bak", b)
+	return nil
 }
 
-// ReadEnvelope parses an encrypted vault file from disk.
-func ReadEnvelope(path string) (Envelope, error) {
-	b, err := os.ReadFile(path)
+func writeShadowCopy(bakPath string, b []byte) error {
+	tmp := bakPath + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
-		return Envelope{}, err
+		return err
+	}
+	_, werr := f.Write(b)
+	_ = f.Sync()
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmp)
+		return werr
+	}
+	if err := os.Rename(tmp, bakPath); err != nil {
+		_ = os.WriteFile(bakPath, b, 0o600)
+		_ = os.Remove(tmp)
+	}
+	return nil
+}
+
+func parseEnvelopeBytes(b []byte) (Envelope, error) {
+	if len(b) == 0 {
+		return Envelope{}, errors.New("file brankas kosong")
 	}
 	var env Envelope
 	if err := json.Unmarshal(b, &env); err != nil {
 		return Envelope{}, err
 	}
+	if env.Version == 0 || env.CiphertextB64 == "" || env.SaltB64 == "" || env.NonceB64 == "" {
+		return Envelope{}, errors.New("struktur brankas tidak lengkap")
+	}
 	return env, nil
+}
+
+// HasValidEnvelope returns true if either path or its shadow backup (.bak) exists and is non-empty.
+func HasValidEnvelope(path string) bool {
+	if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Size() > 0 {
+		return true
+	}
+	if info, err := os.Stat(path + ".bak"); err == nil && !info.IsDir() && info.Size() > 0 {
+		return true
+	}
+	return false
+}
+
+// ReadEnvelope parses an encrypted vault file from disk, automatically recovering from .bak if damaged.
+func ReadEnvelope(path string) (Envelope, error) {
+	b, err := os.ReadFile(path)
+	if err == nil {
+		if env, perr := parseEnvelopeBytes(b); perr == nil {
+			return env, nil
+		}
+	}
+	// Automatic recovery from shadow backup (.bak) if primary file is missing or corrupted
+	bakBytes, berr := os.ReadFile(path + ".bak")
+	if berr == nil {
+		if env, perr := parseEnvelopeBytes(bakBytes); perr == nil {
+			_ = os.WriteFile(path, bakBytes, 0o600)
+			return env, nil
+		}
+	}
+	if err != nil {
+		return Envelope{}, err
+	}
+	return Envelope{}, errors.New("file brankas rusak dan tidak dapat dipulihkan dari .bak")
 }
 
 // SecureDeleteFile overwrites a legacy file with zeroes before deleting it.

@@ -739,50 +739,72 @@ func SetCoolMode(enable bool, maxCpuPct uint32, backup *CoolModeBackup) error {
 	return nil
 }
 
-func EnumWindowsForPIDs(pids map[uint32]bool) []WindowInfo {
-	var result []WindowInfo
-	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
-		var pid uint32
-		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		if !pids[pid] {
-			return 1
-		}
-		// Skip owned/tool windows
-		owner, _, _ := procGetWindow.Call(hwnd, 4) // GW_OWNER
-		if owner != 0 {
-			return 1
-		}
-		tLen, _, _ := procGetWindowTextLengthW.Call(hwnd)
-		title := ""
-		if tLen > 0 {
-			buf := make([]uint16, tLen+1)
-			procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-			title = syscall.UTF16ToString(buf)
-		}
-		vis, _, _ := procIsWindowVisible.Call(hwnd)
-		if title == "" && vis == 0 {
-			return 1
-		}
-		mini, _, _ := procIsIconic.Call(hwnd)
-		hung, _, _ := procIsHungAppWindow.Call(hwnd)
-		var rc Rect
-		procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-		result = append(result, WindowInfo{
-			HWND:      hwnd,
-			PID:       pid,
-			Title:     title,
-			Visible:   vis != 0,
-			Minimized: mini != 0,
-			Hung:      hung != 0,
-			X:         rc.Left,
-			Y:         rc.Top,
-			Width:     rc.Right - rc.Left,
-			Height:    rc.Bottom - rc.Top,
-		})
+var (
+	enumPIDsMu     sync.Mutex
+	enumPIDsOnce   sync.Once
+	enumPIDsCB     uintptr
+	enumPIDsFilter map[uint32]bool
+	enumPIDsResult []WindowInfo
+)
+
+func enumPIDsCallback(hwnd uintptr, lparam uintptr) uintptr {
+	var pid uint32
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if !enumPIDsFilter[pid] {
 		return 1
+	}
+	// Skip owned/tool windows
+	owner, _, _ := procGetWindow.Call(hwnd, 4) // GW_OWNER
+	if owner != 0 {
+		return 1
+	}
+	tLen, _, _ := procGetWindowTextLengthW.Call(hwnd)
+	title := ""
+	if tLen > 0 {
+		buf := make([]uint16, tLen+1)
+		procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		title = syscall.UTF16ToString(buf)
+	}
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	if title == "" && vis == 0 {
+		return 1
+	}
+	mini, _, _ := procIsIconic.Call(hwnd)
+	hung, _, _ := procIsHungAppWindow.Call(hwnd)
+	var rc Rect
+	procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+	enumPIDsResult = append(enumPIDsResult, WindowInfo{
+		HWND:      hwnd,
+		PID:       pid,
+		Title:     title,
+		Visible:   vis != 0,
+		Minimized: mini != 0,
+		Hung:      hung != 0,
+		X:         rc.Left,
+		Y:         rc.Top,
+		Width:     rc.Right - rc.Left,
+		Height:    rc.Bottom - rc.Top,
 	})
-	procEnumWindows.Call(cb, 0)
-	return result
+	return 1
+}
+
+func EnumWindowsForPIDs(pids map[uint32]bool) []WindowInfo {
+	if len(pids) == 0 {
+		return nil
+	}
+	enumPIDsMu.Lock()
+	defer enumPIDsMu.Unlock()
+
+	enumPIDsOnce.Do(func() {
+		enumPIDsCB = syscall.NewCallback(enumPIDsCallback)
+	})
+	enumPIDsFilter = pids
+	enumPIDsResult = nil
+	procEnumWindows.Call(enumPIDsCB, 0)
+	out := enumPIDsResult
+	enumPIDsFilter = nil
+	enumPIDsResult = nil
+	return out
 }
 
 func GetWorkArea() Rect {
@@ -968,28 +990,44 @@ func RegWriteHKLMMultiSZ(subKey, valueName string, values []string) error {
 	return nil
 }
 
+var (
+	focusWinMu    sync.Mutex
+	focusWinOnce  sync.Once
+	focusWinCB    uintptr
+	focusWinFound uintptr
+)
+
+func focusWinCallback(hwnd uintptr, lparam uintptr) uintptr {
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	if vis == 0 {
+		return 1
+	}
+	n, _, _ := procGetWindowTextLengthW.Call(hwnd)
+	if n == 0 || n > 256 {
+		return 1
+	}
+	buf := make([]uint16, n+1)
+	procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), n+1)
+	title := strings.TrimSpace(syscall.UTF16ToString(buf))
+	if strings.HasPrefix(title, "HLMANAGER ") || strings.HasPrefix(title, "RoScale64 ") {
+		focusWinFound = hwnd
+		return 0
+	}
+	return 1
+}
+
 // OpenDesktopApp launches the dashboard in a sleek Edge/Chrome app window (fallback to default browser).
 func focusExistingManagerWindow() bool {
-	var found uintptr
-	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
-		vis, _, _ := procIsWindowVisible.Call(hwnd)
-		if vis == 0 {
-			return 1
-		}
-		n, _, _ := procGetWindowTextLengthW.Call(hwnd)
-		if n == 0 || n > 256 {
-			return 1
-		}
-		buf := make([]uint16, n+1)
-		procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), n+1)
-		title := strings.TrimSpace(syscall.UTF16ToString(buf))
-		if strings.HasPrefix(title, "HLMANAGER ") || strings.HasPrefix(title, "RoScale64 ") {
-			found = hwnd
-			return 0
-		}
-		return 1
+	focusWinMu.Lock()
+	focusWinOnce.Do(func() {
+		focusWinCB = syscall.NewCallback(focusWinCallback)
 	})
-	procEnumWindows.Call(cb, 0)
+	focusWinFound = 0
+	procEnumWindows.Call(focusWinCB, 0)
+	found := focusWinFound
+	focusWinFound = 0
+	focusWinMu.Unlock()
+
 	if found != 0 {
 		FocusWindow(found)
 		return true

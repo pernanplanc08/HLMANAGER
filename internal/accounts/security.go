@@ -37,8 +37,7 @@ type encryptedVaultPayload struct {
 }
 
 func (v *Vault) hasEncryptedVault() bool {
-	_, err := os.Stat(v.encPath)
-	return err == nil
+	return vaultcrypto.HasValidEnvelope(v.encPath)
 }
 
 func (v *Vault) countLegacyAccounts() int {
@@ -559,7 +558,13 @@ func (v *Vault) saveEncryptedLocked() error {
 	if err != nil {
 		return err
 	}
-	return vaultcrypto.WriteEnvelopeAtomic(v.encPath, env)
+	if err := vaultcrypto.WriteEnvelopeAtomic(v.encPath, env); err != nil {
+		if v.engine != nil {
+			v.engine.Log("error", "KRITIS: Gagal menyimpan brankas ke %s: %v", v.encPath, err)
+		}
+		return err
+	}
+	return nil
 }
 
 // BulkSearchResult holds matches and missing usernames for Bulk Username Search.
