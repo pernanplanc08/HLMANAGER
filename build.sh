@@ -29,7 +29,7 @@ touch dist/HLMANAGER/data/.keep dist/HLMANAGER/backups/.keep
 
 cat > dist/HLMANAGER/BACA-DULU.txt << 'EOF'
 ================================================================
-  HLMANAGER (RoScale64) v2.7 — Paket Portable Utuh (Windows x64)
+  HLMANAGER (RoScale64) v2.8 — Bulletproof Portable Edition
 ================================================================
 
 STRUKTUR FOLDER:
@@ -39,25 +39,20 @@ STRUKTUR FOLDER:
   data\                  -> Lokasi brankas terenkripsi (vault.enc.json) & config
   backups\               -> Auto-backup rolling terenkripsi (maks. 10 versi)
 
-CARA PAKAI:
-  1. Ekstrak seluruh folder HLMANAGER ini ke mana saja (misal D:\HLMANAGER).
-  2. Klik 2x HLMANAGER.exe, buat/masukkan Kode Enkripsi Lokal.
-  3. Semua cookie disimpan terenkripsi AES-256-GCM di .\data\vault.enc.json.
-
-CARA UPDATE TANPA MENUTUP ROBLOX:
-  - Cara 1 (Dari dalam aplikasi): Buka tab [Multi-VPS & Update] -> klik
-    [Update Offline (Pilih .exe Baru)] -> pilih HLMANAGER.exe versi baru.
-  - Cara 2 (Langsung): Jalankan HLMANAGER.exe versi baru di folder yang sama;
-    versi baru otomatis melakukan handoff halus dari versi lama tanpa menutup Roblox!
-
-MULTI-VPS / MULTI-PC SYNC (ZERO-COOKIE):
-  1. Di PC Utama / Master: buka tab [Multi-VPS & Update] -> pilih Mode [Master Hub],
-     Bind [0.0.0.0], klik [Generate Token], lalu [Simpan Cluster] & restart 1x.
-  2. Di tiap VPS lain: pilih Mode [Worker Node], isi Nama VPS (mis. VPS-SG-01),
-     masukkan URL Hub (mis. http://IP-HUB:17964 atau IP Tailscale) & tempel Token,
-     lalu klik [Simpan Cluster] & [Tes Koneksi Hub].
-  * Cookie .ROBLOSECURITY TIDAK PERNAH dikirim lewat jaringan; Dashboard & Vault
-    tetap terkunci ketat hanya untuk localhost (127.0.0.1).
+FITUR UTAMA v2.8:
+  - System Tray Icon Windows: Tutup jendela dashboard tidak mematikan aplikasi;
+    klik kanan ikon HLMANAGER di System Tray (dekat jam) untuk Buka Dashboard,
+    Trim RAM, Ghost AFK, Kunci Brankas, atau Keluar Total.
+  - 1-Click Update Otomatis (SHA-256) & Anti Bentrok Cross-Mode:
+    Update langsung dari tab [Multi-VPS & Update] atau buka .exe versi baru —
+    otomatis verifikasi checksum SHA-256 & handoff halus tanpa menutup Roblox.
+  - Auto-Rejoin Permanen + Auto-Recycle Anti-Memory-Leak:
+    Target Place/Job disimpan permanen & client RAM bocor bisa di-restart otomatis.
+  - Notifikasi Real-Time Discord & Telegram Bot:
+    Alert Dead Cookie, Disconnect/Kicked, Commit RAM >= 90%, dan VPS Offline.
+  - Multi-VPS Pro:
+    Remote Bulk Launch, Remote Log Viewer, Cross-VPS Bulk Search, dan
+    E2E Encrypted Vault Sync (hanya ciphertext vault.enc.json AES-256-GCM).
 
 SHORTCUT KEYBOARD:
   Ctrl+F        : Cari username (tempel multi-baris otomatis buka Bulk Search)
@@ -79,4 +74,6 @@ with zipfile.ZipFile("dist/HLMANAGER-win64.zip", "w", zipfile.ZIP_DEFLATED) as z
 '
 fi
 
-ls -lh dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe dist/HLMANAGER-win64.zip
+(cd dist && sha256sum HLMANAGER.exe RoScale64.exe HLMANAGER-console.exe HLMANAGER-win64.zip > SHA256SUMS.txt)
+cat dist/SHA256SUMS.txt
+ls -lh dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe dist/HLMANAGER-win64.zip dist/SHA256SUMS.txt

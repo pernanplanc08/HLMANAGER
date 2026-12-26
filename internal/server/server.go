@@ -628,6 +628,14 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true, "removed": n})
 	})
 
+	s.mux.HandleFunc("/api/accounts/remove-duplicates", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		n := s.vault.RemoveDuplicateAccounts()
+		writeJSON(w, 200, map[string]any{"ok": true, "removed": n})
+	})
+
 	s.mux.HandleFunc("/api/accounts/check", func(w http.ResponseWriter, r *http.Request) {
 		if !s.requireUnlocked(w) {
 			return
@@ -1212,13 +1220,33 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true, "cluster": s.cluster.Snapshot()})
 	})
 
-	// Optional Webhook Notifier (Discord / compatible)
+	s.mux.HandleFunc("/api/cluster/sync-vault", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			NodeName string `json:"nodeName"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.cluster.QueueVaultSync(body.NodeName); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "Brankas terenkripsi (AES-256-GCM ciphertext) dikirim ke VPS " + body.NodeName + "."})
+	})
+
+	// Optional Webhook Notifier (Discord + Telegram Bot)
 	s.mux.HandleFunc("/api/notify/config", func(w http.ResponseWriter, r *http.Request) {
 		if !s.requireUnlocked(w) {
 			return
 		}
 		var body struct {
 			DiscordWebhookURL   string `json:"discordWebhookUrl"`
+			TelegramBotToken    string `json:"telegramBotToken"`
+			TelegramChatID      string `json:"telegramChatId"`
 			NotifyOnDeadCookie  bool   `json:"notifyOnDeadCookie"`
 			NotifyOnDisconnect  bool   `json:"notifyOnDisconnect"`
 			NotifyOnNodeOffline bool   `json:"notifyOnNodeOffline"`
@@ -1230,6 +1258,8 @@ func (s *Server) registerRoutes() {
 		}
 		_ = s.store.Update(func(c *config.Config) {
 			c.DiscordWebhookURL = strings.TrimSpace(body.DiscordWebhookURL)
+			c.TelegramBotToken = strings.TrimSpace(body.TelegramBotToken)
+			c.TelegramChatID = strings.TrimSpace(body.TelegramChatID)
 			c.NotifyOnDeadCookie = body.NotifyOnDeadCookie
 			c.NotifyOnDisconnect = body.NotifyOnDisconnect
 			c.NotifyOnNodeOffline = body.NotifyOnNodeOffline
@@ -1243,10 +1273,12 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		var body struct {
-			WebhookURL string `json:"webhookUrl"`
+			WebhookURL       string `json:"webhookUrl"`
+			TelegramBotToken string `json:"telegramBotToken"`
+			TelegramChatID   string `json:"telegramChatId"`
 		}
 		_ = decodeJSON(r, &body)
-		if err := s.notifier.SendTest(body.WebhookURL); err != nil {
+		if err := s.notifier.SendTest(body.WebhookURL, body.TelegramBotToken, body.TelegramChatID); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
@@ -1290,6 +1322,44 @@ func (s *Server) registerRoutes() {
 		}()
 	})
 
+	type ghReleaseAsset struct {
+		Name               string `json:"name"`
+		URL                string `json:"url"`
+		BrowserDownloadURL string `json:"browser_download_url"`
+	}
+	type ghReleaseInfo struct {
+		TagName string           `json:"tag_name"`
+		HTMLURL string           `json:"html_url"`
+		Name    string           `json:"name"`
+		Assets  []ghReleaseAsset `json:"assets"`
+	}
+	fetchLatestRelease := func(repo, tok string) (ghReleaseInfo, error) {
+		var rel ghReleaseInfo
+		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+		req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+		if err != nil {
+			return rel, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "HLMANAGER/"+instance.AppVersion)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		cli := &http.Client{Timeout: 10 * time.Second}
+		resp, err := cli.Do(req)
+		if err != nil {
+			return rel, fmt.Errorf("Gagal menghubungi GitHub Releases: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == 404 || resp.StatusCode == 401 {
+			return rel, fmt.Errorf("Repo bersifat Private — isi GitHub Token (read-only) atau gunakan Update Offline dengan memilih file HLMANAGER.exe baru.")
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil || rel.TagName == "" {
+			return rel, fmt.Errorf("Respons rilis GitHub tidak valid")
+		}
+		return rel, nil
+	}
+
 	s.mux.HandleFunc("/api/system/check-update", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Repo  string `json:"repo"`
@@ -1315,36 +1385,20 @@ func (s *Server) registerRoutes() {
 			})
 		}
 
-		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
-		req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+		rel, err := fetchLatestRelease(repo, tok)
 		if err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("User-Agent", "HLMANAGER/"+instance.AppVersion)
-		if tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		}
-		cli := &http.Client{Timeout: 8 * time.Second}
-		resp, err := cli.Do(req)
-		if err != nil {
-			writeErr(w, 400, "Gagal menghubungi GitHub Releases: "+err.Error())
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == 404 || resp.StatusCode == 401 {
-			writeErr(w, 400, "Repo bersifat Private — isi GitHub Token (read-only) atau gunakan Update Offline dengan memilih file HLMANAGER.exe baru.")
-			return
-		}
-		var rel struct {
-			TagName string `json:"tag_name"`
-			HTMLURL string `json:"html_url"`
-			Name    string `json:"name"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil || rel.TagName == "" {
-			writeErr(w, 400, "Respons rilis GitHub tidak valid")
-			return
+		hasExe := false
+		hasSha := false
+		for _, a := range rel.Assets {
+			if strings.EqualFold(a.Name, "HLMANAGER.exe") || strings.EqualFold(a.Name, "RoScale64.exe") {
+				hasExe = true
+			}
+			if strings.EqualFold(a.Name, "SHA256SUMS.txt") {
+				hasSha = true
+			}
 		}
 		updateAvail := instance.CompareVersion(rel.TagName, instance.AppVersion) > 0
 		writeJSON(w, 200, map[string]any{
@@ -1352,9 +1406,128 @@ func (s *Server) registerRoutes() {
 			"currentVersion":  instance.AppVersion,
 			"latestVersion":   strings.TrimPrefix(rel.TagName, "v"),
 			"updateAvailable": updateAvail,
+			"canAutoDownload": hasExe,
+			"hasSha256":       hasSha,
 			"releaseUrl":      rel.HTMLURL,
 			"releaseName":     rel.Name,
 		})
+	})
+
+	s.mux.HandleFunc("/api/system/download-update", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			Repo  string `json:"repo"`
+			Token string `json:"token"`
+		}
+		_ = decodeJSON(r, &body)
+		cfg := s.store.Get()
+		repo := strings.TrimSpace(body.Repo)
+		if repo == "" {
+			repo = strings.TrimSpace(cfg.UpdateGitHubRepo)
+		}
+		if repo == "" {
+			repo = "pernanplanc08/HLMANAGER"
+		}
+		tok := strings.TrimSpace(body.Token)
+		if tok == "" {
+			tok = strings.TrimSpace(cfg.UpdateGitHubToken)
+		}
+		rel, err := fetchLatestRelease(repo, tok)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		var exeAsset, shaAsset *ghReleaseAsset
+		for i := range rel.Assets {
+			name := rel.Assets[i].Name
+			if strings.EqualFold(name, "HLMANAGER.exe") {
+				exeAsset = &rel.Assets[i]
+			} else if exeAsset == nil && strings.EqualFold(name, "RoScale64.exe") {
+				exeAsset = &rel.Assets[i]
+			}
+			if strings.EqualFold(name, "SHA256SUMS.txt") {
+				shaAsset = &rel.Assets[i]
+			}
+		}
+		if exeAsset == nil {
+			writeErr(w, 400, "Asset HLMANAGER.exe tidak ditemukan pada rilis "+rel.TagName)
+			return
+		}
+
+		downloadAsset := func(a *ghReleaseAsset, maxBytes int64) ([]byte, error) {
+			dlURL := a.URL
+			if dlURL == "" {
+				dlURL = a.BrowserDownloadURL
+			}
+			req, err := http.NewRequest(http.MethodGet, dlURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Accept", "application/octet-stream")
+			req.Header.Set("User-Agent", "HLMANAGER/"+instance.AppVersion)
+			if tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+			cli := &http.Client{Timeout: 60 * time.Second}
+			resp, err := cli.Do(req)
+			if err != nil {
+				return nil, err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				return nil, fmt.Errorf("unduh %s gagal (HTTP %d)", a.Name, resp.StatusCode)
+			}
+			return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+		}
+
+		exeBytes, err := downloadAsset(exeAsset, 40*1024*1024)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if len(exeBytes) < 1024*64 || exeBytes[0] != 'M' || exeBytes[1] != 'Z' {
+			writeErr(w, 400, "file yang diunduh bukan executable Windows (.exe) yang valid")
+			return
+		}
+		shaVerified := false
+		if shaAsset != nil {
+			if sumBytes, serr := downloadAsset(shaAsset, 256*1024); serr == nil {
+				expected := instance.ParseSHA256Sums(string(sumBytes), exeAsset.Name)
+				if expected != "" {
+					if verr := instance.VerifySHA256(exeBytes, expected); verr != nil {
+						writeErr(w, 400, verr.Error())
+						return
+					}
+					shaVerified = true
+				}
+			}
+		}
+
+		curExe, err := os.Executable()
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		_, _ = s.vault.CreateRollingBackup("before-online-update")
+		newExe := filepath.Join(filepath.Dir(curExe), "HLMANAGER.new.exe")
+		if err := os.WriteFile(newExe, exeBytes, 0o755); err != nil {
+			writeErr(w, 500, "gagal menyimpan binary update: "+err.Error())
+			return
+		}
+		if err := instance.LaunchSelfUpdateSwap(curExe, newExe); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		msg := fmt.Sprintf("Update %s berhasil diunduh (SHA-256=%v)! HLMANAGER restart otomatis dalam 2 dtk tanpa menutup Roblox.", rel.TagName, shaVerified)
+		writeJSON(w, 200, map[string]any{"ok": true, "sha256Verified": shaVerified, "message": msg})
+		go func() {
+			time.Sleep(400 * time.Millisecond)
+			if s.onHandoff != nil {
+				s.onHandoff()
+			}
+		}()
 	})
 
 	s.mux.HandleFunc("/api/system/apply-update", func(w http.ResponseWriter, r *http.Request) {

@@ -199,4 +199,31 @@ func TestVaultEncryptionMigrationGroupsAndBulkSearch(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(portableExeDir, "portable.mode")); err != nil {
 		t.Fatalf("expected portable.mode marker file: %v", err)
 	}
+
+	// Verify v2.8 exact-prefix Window Title match (prevents farm1 matching farm10 [PID 999]!)
+	if !matchWindowTitleExact("farm1 [PID 1234]", "farm1") {
+		t.Fatalf("expected farm1 to match 'farm1 [PID 1234]'")
+	}
+	if matchWindowTitleExact("farm10 [PID 1234]", "farm1") {
+		t.Fatalf("farm1 must NOT false-match 'farm10 [PID 1234]'")
+	}
+
+	// Verify Duplicate Account cleaner
+	vault.mu.Lock()
+	vault.records = append(vault.records, AccountRecord{
+		ID: "dup_copy", Username: "hardlinegame14837", UserID: 999111, BaseStatus: "dead", CookieHash: "dup123",
+	})
+	vault.mu.Unlock()
+	if removedDup := vault.RemoveDuplicateAccounts(); removedDup != 1 {
+		t.Fatalf("expected 1 duplicate removed, got %d", removedDup)
+	}
+
+	// Verify ChangePasscode creates rolling backup safely without deadlock
+	if err := vault.ChangePasscode("NewStrongPin2026", "PinV28Safe!"); err != nil {
+		t.Fatalf("ChangePasscode v2.8 failed: %v", err)
+	}
+	snaps := vault.ListRollingBackups()
+	if len(snaps) == 0 {
+		t.Fatalf("expected rolling backup snapshots after operations")
+	}
 }

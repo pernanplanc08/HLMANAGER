@@ -36,18 +36,20 @@ type HeartbeatPayload struct {
 	AutoRejoin       bool                   `json:"autoRejoin"`
 	AccountCounts    accounts.SummaryCounts `json:"accountCounts"`
 	Accounts         []accounts.AccountView `json:"accounts"`
+	RecentLogs       []optimizer.LogEntry   `json:"recentLogs,omitempty"`
 }
 
 // RemoteCommand is queued by Master Hub and executed by the target Worker VPS on its next heartbeat.
 type RemoteCommand struct {
-	ID          string   `json:"id"`
-	Action      string   `json:"action"` // "launch", "close_pid", "close_all", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off"
-	AccountIDs  []string `json:"accountIds,omitempty"`
-	PlaceID     string   `json:"placeId,omitempty"`
-	JobID       string   `json:"jobId,omitempty"`
-	PrivateCode string   `json:"privateCode,omitempty"`
-	PID         uint32   `json:"pid,omitempty"`
-	CreatedAt   string   `json:"createdAt"`
+	ID                 string   `json:"id"`
+	Action             string   `json:"action"` // "launch", "close_pid", "close_all", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off", "sync_vault"
+	AccountIDs         []string `json:"accountIds,omitempty"`
+	PlaceID            string   `json:"placeId,omitempty"`
+	JobID              string   `json:"jobId,omitempty"`
+	PrivateCode        string   `json:"privateCode,omitempty"`
+	PID                uint32   `json:"pid,omitempty"`
+	EncryptedVaultJSON string   `json:"encryptedVaultJson,omitempty"` // Ciphertext-only vault.enc.json for E2E Vault Sync
+	CreatedAt          string   `json:"createdAt"`
 }
 
 type HeartbeatResponse struct {
@@ -76,6 +78,7 @@ type NodeStatus struct {
 	AutoRejoin       bool                   `json:"autoRejoin"`
 	AccountCounts    accounts.SummaryCounts `json:"accountCounts"`
 	Accounts         []accounts.AccountView `json:"accounts"`
+	RecentLogs       []optimizer.LogEntry   `json:"recentLogs,omitempty"`
 	PendingCommands  int                    `json:"pendingCommands"`
 }
 
@@ -274,6 +277,7 @@ func (m *Manager) Snapshot() ClusterSnapshot {
 			AutoRejoin:       e.payload.AutoRejoin,
 			AccountCounts:    e.payload.AccountCounts,
 			Accounts:         accts,
+			RecentLogs:       append([]optimizer.LogEntry(nil), e.payload.RecentLogs...),
 			PendingCommands:  len(e.pendingCmds),
 		})
 	}
@@ -302,6 +306,19 @@ func (m *Manager) Snapshot() ClusterSnapshot {
 		TotalRemoteAccts:  totalRemoteAcc,
 		TotalRemoteOnline: totalRemoteOn,
 	}
+}
+
+// QueueVaultSync reads the Hub's already-AES-256-GCM-encrypted vault.enc.json (ciphertext only, zero plaintext!)
+// and queues it for E2E encrypted sync to the target Worker VPS.
+func (m *Manager) QueueVaultSync(nodeName string) error {
+	raw, err := m.vault.ReadEncryptedBackup()
+	if err != nil {
+		return err
+	}
+	return m.QueueCommand(nodeName, RemoteCommand{
+		Action:             "sync_vault",
+		EncryptedVaultJSON: string(raw),
+	})
 }
 
 // Start launches the background loop for Worker heartbeat pushes and Hub offline node alerts.
@@ -371,6 +388,10 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 	} else {
 		accts = []accounts.AccountView{}
 	}
+	logs := m.engine.GetLogs()
+	if len(logs) > 25 {
+		logs = logs[len(logs)-25:]
+	}
 	nodeName := strings.TrimSpace(cfg.ClusterNodeName)
 	if nodeName == "" {
 		nodeName = "Worker-Node"
@@ -389,6 +410,7 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 		AutoRejoin:       cfg.AutoRejoinEnabled,
 		AccountCounts:    counts,
 		Accounts:         accts,
+		RecentLogs:       logs,
 	}
 }
 
@@ -487,5 +509,14 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 		_ = m.store.Update(func(c *config.Config) { c.AutoRejoinEnabled = true })
 	case "autorejoin_off":
 		_ = m.store.Update(func(c *config.Config) { c.AutoRejoinEnabled = false })
+	case "sync_vault":
+		if strings.TrimSpace(cmd.EncryptedVaultJSON) == "" {
+			return
+		}
+		if err := m.vault.RestoreEncryptedBackup([]byte(cmd.EncryptedVaultJSON)); err != nil {
+			m.engine.Log("error", "E2E Vault Sync gagal: %v", err)
+		} else {
+			m.engine.Log("info", "E2E Encrypted Vault Sync diterima dari Master Hub! Buka kunci dengan passcode Master.")
+		}
 	}
 }

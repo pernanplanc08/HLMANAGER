@@ -256,26 +256,34 @@ type BackupSnapshot struct {
 	CreatedAt string `json:"createdAt"`
 }
 
-// BackupDir returns the rolling backups directory (.\backups\ in portable mode, or <appDir>\backups).
-func (v *Vault) BackupDir() string {
-	v.mu.Lock()
-	encPath := v.encPath
-	portable := v.isPortable
-	v.mu.Unlock()
-	appDir := filepath.Dir(encPath)
-	if portable && strings.EqualFold(filepath.Base(appDir), "data") {
+func (v *Vault) backupDirLocked() string {
+	appDir := filepath.Dir(v.encPath)
+	if v.isPortable && strings.EqualFold(filepath.Base(appDir), "data") {
 		return filepath.Join(filepath.Dir(appDir), "backups")
 	}
 	return filepath.Join(appDir, "backups")
 }
 
+// BackupDir returns the rolling backups directory (.\backups\ in portable mode, or <appDir>\backups).
+func (v *Vault) BackupDir() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.backupDirLocked()
+}
+
 // CreateRollingBackup copies the current encrypted vault.enc.json into backups/ and prunes to keep latest 10.
 func (v *Vault) CreateRollingBackup(reason string) (string, error) {
-	raw, err := v.ReadEncryptedBackup()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.createRollingBackupLocked(reason)
+}
+
+func (v *Vault) createRollingBackupLocked(reason string) (string, error) {
+	raw, err := os.ReadFile(v.encPath)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("file brankas belum ada: %w", err)
 	}
-	bDir := v.BackupDir()
+	bDir := v.backupDirLocked()
 	if err := os.MkdirAll(bDir, 0o755); err != nil {
 		return "", err
 	}
@@ -508,6 +516,9 @@ func (v *Vault) ChangePasscode(oldPasscode, newPasscode string) error {
 		return fmt.Errorf("kode enkripsi lama salah")
 	}
 	clear(plain)
+
+	// Create automatic rolling backup before re-encrypting vault with new passcode
+	_, _ = v.createRollingBackupLocked("before-passcode-change")
 
 	newSess, err := vaultcrypto.NewSession(newPasscode)
 	if err != nil {

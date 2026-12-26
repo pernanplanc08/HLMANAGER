@@ -7,13 +7,18 @@ let latestBackups = [];
 let activeNodeFilter = "__local__"; // "__local__", "__all_nodes__", or remote nodeName
 let latestSecurity = { unlocked: false, needsSetup: false, needsMigration: false, legacyCount: 0 };
 let selectedIDs = new Set();
+let selectedRemoteIDs = new Set();
 let statusFilter = "all";
 let activeGroupFilter = "__all__"; // "__all__", "__ungrouped__", or exact group name
 let bulkMatchIDs = null; // null = off, Set<string> = active bulk search filter
+let bulkMatchUsernames = null; // null = off, Set<string> (lowercase) = cross-VPS bulk filter
 let lastBulkResult = null;
 let groupedView = true;
 let collapsedGroups = new Set();
 let moveTargetIDs = [];
+let editNoteTargetIDs = [];
+let replaceCookieTargetID = "";
+let tableSortMode = "default";
 let ghostActive = false;
 let mutexActive = false;
 
@@ -169,7 +174,7 @@ function renderGroupBar() {
   box.innerHTML = pills.join("");
 }
 
-// Filters
+// Filters & Sorting
 function toggleFilter(st) {
   statusFilter = (statusFilter === st) ? "all" : st;
   ["active", "running", "sleep", "warning", "dead"].forEach((k) => {
@@ -187,25 +192,106 @@ function toggleFilter(st) {
   renderAccountsTable();
 }
 
+function setSortMode(mode) {
+  tableSortMode = mode || "default";
+  const sel = document.getElementById("tableSortSelect");
+  if (sel && sel.value !== tableSortMode) {
+    if (Array.from(sel.options).some((o) => o.value === tableSortMode)) sel.value = tableSortMode;
+    else sel.value = "default";
+  }
+  const indU = document.getElementById("sortIndUser");
+  const indS = document.getElementById("sortIndStatus");
+  if (indU) indU.textContent = tableSortMode === "username_asc" ? "▲" : (tableSortMode === "username_desc" ? "▼" : "");
+  if (indS) indS.textContent = tableSortMode === "status_asc" ? "▲" : "";
+  renderAccountsTable();
+}
+
+function cycleSort(col) {
+  if (col === "username") {
+    if (tableSortMode === "username_asc") setSortMode("username_desc");
+    else if (tableSortMode === "username_desc") setSortMode("default");
+    else setSortMode("username_asc");
+  } else if (col === "status") {
+    setSortMode(tableSortMode === "status_asc" ? "default" : "status_asc");
+  }
+}
+
+function sortAccountsList(list) {
+  if (!tableSortMode || tableSortMode === "default") return list;
+  const copy = list.slice();
+  const statusRank = { running: 0, sleep: 1, warning: 2, active: 3, dead: 4 };
+  copy.sort((a, b) => {
+    switch (tableSortMode) {
+      case "username_asc":
+        return String(a.username || "").localeCompare(String(b.username || ""), undefined, { sensitivity: "base" });
+      case "username_desc":
+        return String(b.username || "").localeCompare(String(a.username || ""), undefined, { sensitivity: "base" });
+      case "status_asc": {
+        const ra = statusRank[a.status] ?? 9;
+        const rb = statusRank[b.status] ?? 9;
+        if (ra !== rb) return ra - rb;
+        return String(a.username || "").localeCompare(String(b.username || ""), undefined, { sensitivity: "base" });
+      }
+      case "ram_desc":
+        return (b.workingMB || 0) - (a.workingMB || 0);
+      case "uptime_desc":
+        return (b.uptimeSec || 0) - (a.uptimeSec || 0);
+      case "rate_desc":
+        return ((b.telemetry && b.telemetry.ratePerHour) || 0) - ((a.telemetry && a.telemetry.ratePerHour) || 0);
+      default:
+        return 0;
+    }
+  });
+  return copy;
+}
+
 function clearSingleSearch() {
   document.getElementById("searchInput").value = "";
   renderAccountsTable();
 }
 
+function updateDynamicKPIs() {
+  const src = getSourceAccountsForActiveNode();
+  let active = 0, running = 0, sleep = 0, warning = 0, dead = 0;
+  src.forEach((a) => {
+    switch (a.status) {
+      case "running": running++; break;
+      case "sleep": sleep++; break;
+      case "warning": warning++; break;
+      case "dead": dead++; break;
+      default: active++; break;
+    }
+  });
+  document.getElementById("cntActive").textContent = active;
+  document.getElementById("cntRunning").textContent = running;
+  document.getElementById("cntSleep").textContent = sleep;
+  document.getElementById("cntWarning").textContent = warning;
+  document.getElementById("cntDead").textContent = dead;
+  document.getElementById("cntTotal").textContent = src.length;
+}
+
+function updateRemoteSelectionCount() {
+  const el = document.getElementById("remoteSelCnt");
+  if (el) el.textContent = selectedRemoteIDs.size;
+}
+
 function updateSelectionBar() {
-  const cnt = selectedIDs.size;
+  const isRemoteSingle = activeNodeFilter !== "__local__" && activeNodeFilter !== "__all_nodes__";
+  const cnt = isRemoteSingle ? selectedRemoteIDs.size : selectedIDs.size;
   const elCnt = document.getElementById("cntSelected");
   if (elCnt) elCnt.textContent = cnt;
   const bar = document.getElementById("bulkSelectionBar");
   const barCnt = document.getElementById("selBarCount");
-  if (barCnt) barCnt.textContent = cnt;
+  if (barCnt) barCnt.textContent = selectedIDs.size;
   if (bar) {
-    bar.classList.toggle("hidden", cnt === 0 || activeNodeFilter !== "__local__");
+    bar.classList.toggle("hidden", selectedIDs.size === 0 || activeNodeFilter !== "__local__");
   }
+  updateRemoteSelectionCount();
 }
 
 function clearAllSelections() {
   selectedIDs.clear();
+  selectedRemoteIDs.clear();
   const cbAll = document.getElementById("cbSelectAll");
   if (cbAll) cbAll.checked = false;
   updateSelectionBar();
@@ -213,11 +299,15 @@ function clearAllSelections() {
 }
 
 function toggleSelectAll(checked) {
-  const visible = getFilteredAccounts().filter((a) => !a._remoteNode);
-  if (checked) {
-    visible.forEach((a) => selectedIDs.add(a.id));
+  const isRemoteSingle = activeNodeFilter !== "__local__" && activeNodeFilter !== "__all_nodes__";
+  if (isRemoteSingle) {
+    const visible = getFilteredAccounts().filter((a) => a._remoteNode === activeNodeFilter);
+    if (checked) visible.forEach((a) => selectedRemoteIDs.add(a.id));
+    else visible.forEach((a) => selectedRemoteIDs.delete(a.id));
   } else {
-    visible.forEach((a) => selectedIDs.delete(a.id));
+    const visible = getFilteredAccounts().filter((a) => !a._remoteNode);
+    if (checked) visible.forEach((a) => selectedIDs.add(a.id));
+    else visible.forEach((a) => selectedIDs.delete(a.id));
   }
   updateSelectionBar();
   renderAccountsTable();
@@ -226,6 +316,12 @@ function toggleSelectAll(checked) {
 function toggleRowSelect(id, checked) {
   if (checked) selectedIDs.add(id);
   else selectedIDs.delete(id);
+  updateSelectionBar();
+}
+
+function toggleRemoteRowSelect(id, checked) {
+  if (checked) selectedRemoteIDs.add(id);
+  else selectedRemoteIDs.delete(id);
   updateSelectionBar();
 }
 
@@ -253,10 +349,10 @@ function getFilteredAccounts() {
   const src = getSourceAccountsForActiveNode();
   return src.filter((a) => {
     if (bulkMatchIDs !== null) {
+      const unameLow = String(a.username || "").toLowerCase();
       if (a._remoteNode) {
-        const names = new Set(((lastBulkResult && lastBulkResult.matchedUsernames) || []).map((u) => u.toLowerCase()));
-        if (!names.has(String(a.username || "").toLowerCase())) return false;
-      } else if (!bulkMatchIDs.has(a.id)) {
+        if (!bulkMatchUsernames || !bulkMatchUsernames.has(unameLow)) return false;
+      } else if (!bulkMatchIDs.has(a.id) && !(bulkMatchUsernames && bulkMatchUsernames.has(unameLow))) {
         return false;
       }
     }
@@ -282,7 +378,8 @@ function fmtNum(v) {
 
 function buildAccountRowHTML(a, idx, showGroupTag) {
   const isRemote = !!a._remoteNode;
-  const isSel = !isRemote && selectedIDs.has(a.id);
+  const canRemoteCheck = isRemote && activeNodeFilter !== "__all_nodes__";
+  const isSel = isRemote ? (canRemoteCheck && selectedRemoteIDs.has(a.id)) : selectedIDs.has(a.id);
   let stClass = "st-" + (a.status || "active");
   if (a.statusLabel === "OFFLINE") stClass = "st-offline";
   else if (a.statusLabel === "ONLINE WEB") stClass = "st-web";
@@ -371,14 +468,16 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
       : `
         <button class="btn-xs play" onclick="launchSingle('${a.id}')">Launch</button>
         <button class="btn-xs" onclick="openMoveGroupModal(['${a.id}'])">Grup</button>
-        <button class="btn-xs" onclick="editNote('${a.id}', '${escapeJs(a.note || "")}')">Note</button>
-        <button class="btn-xs" onclick="replaceAccountCookie('${a.id}', '${escapeJs(a.username)}')" title="Ganti cookie tanpa hapus Note & Grup">Cookie</button>
+        <button class="btn-xs" onclick="openEditNoteModal('${a.id}', '${escapeJs(a.note || "")}')">Note</button>
+        <button class="btn-xs" onclick="openReplaceCookieModal('${a.id}', '${escapeJs(a.username)}')" title="Ganti cookie tanpa hapus Note & Grup">Cookie</button>
         <button class="btn-xs" onclick="checkSingle('${a.id}')">Cek</button>
       `;
   }
 
   const cbHtml = isRemote
-    ? `<span title="Remote VPS">🌐</span>`
+    ? (canRemoteCheck
+        ? `<input type="checkbox" ${isSel ? "checked" : ""} onchange="toggleRemoteRowSelect('${escapeJs(a.id)}', this.checked)" />`
+        : `<span title="Remote VPS">🌐</span>`)
     : `<input type="checkbox" ${isSel ? "checked" : ""} onchange="toggleRowSelect('${a.id}', this.checked)" />`;
 
   return `<tr class="${isSel ? "row-selected" : ""}">
@@ -392,7 +491,7 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
 }
 
 function renderAccountsTable() {
-  const rows = getFilteredAccounts();
+  const rows = sortAccountsList(getFilteredAccounts());
   updateSelectionBar();
   const tbody = document.getElementById("accountsBody");
 
@@ -498,6 +597,8 @@ function hydrateConfigForm(cfg) {
   document.getElementById("waveMaxRam").value = cfg.waveMaxRamPct || 90;
   const arCb = document.getElementById("cfgAutoRejoin");
   if (arCb) arCb.checked = !!cfg.autoRejoinEnabled;
+  const alCb = document.getElementById("cfgAutoRecycleLeak");
+  if (alCb) alCb.checked = !!cfg.autoRecycleOnLeak;
   document.getElementById("placeIdInput").value = cfg.defaultPlaceId || "";
   document.getElementById("jobIdInput").value = cfg.defaultJobId || "";
   const tf = document.getElementById("cfgTelemetryFolder");
@@ -520,8 +621,16 @@ function hydrateConfigForm(cfg) {
 
   const dwUrl = document.getElementById("cfgDiscordWebhook");
   if (dwUrl) dwUrl.value = cfg.discordWebhookUrl || "";
+  const tgTok = document.getElementById("cfgTgToken");
+  if (tgTok) tgTok.value = cfg.telegramBotToken || "";
+  const tgChat = document.getElementById("cfgTgChatId");
+  if (tgChat) tgChat.value = cfg.telegramChatId || "";
   const nd = document.getElementById("cfgNotifyDead");
   if (nd) nd.checked = cfg.notifyOnDeadCookie !== false;
+  const ndisc = document.getElementById("cfgNotifyDisconnect");
+  if (ndisc) ndisc.checked = !!cfg.notifyOnDisconnect;
+  const nhr = document.getElementById("cfgNotifyHighRam");
+  if (nhr) nhr.checked = !!cfg.notifyOnHighRam;
   const nn = document.getElementById("cfgNotifyNodeOff");
   if (nn) nn.checked = cfg.notifyOnNodeOffline !== false;
 }
@@ -549,6 +658,8 @@ function collectConfigFromForm() {
   c.waveMaxRamPct = parseInt(document.getElementById("waveMaxRam").value, 10) || 90;
   const arCb = document.getElementById("cfgAutoRejoin");
   if (arCb) c.autoRejoinEnabled = !!arCb.checked;
+  const alCb = document.getElementById("cfgAutoRecycleLeak");
+  if (alCb) c.autoRecycleOnLeak = !!alCb.checked;
   c.defaultPlaceId = document.getElementById("placeIdInput").value.trim();
   c.defaultJobId = document.getElementById("jobIdInput").value.trim();
   const tf = document.getElementById("cfgTelemetryFolder");
@@ -568,7 +679,6 @@ async function pollStatus() {
   const mem = sys.memory || {};
   const mx = data.mutex || {};
   const gfx = data.graphics || {};
-  const counts = data.accountCounts || {};
   const dw = data.directWave || {};
   const ck = data.cookieCheck || {};
   const tele = data.telemetry || {};
@@ -649,14 +759,6 @@ async function pollStatus() {
   bMutex.textContent = mx.active ? (mx.conflict ? "Mutex: Shared" : "Mutex: ON") : "Mutex: Off";
   bMutex.className = mx.active ? (mx.conflict ? "mini-pill warn" : "mini-pill ok") : "mini-pill muted";
 
-  // KPI counters
-  document.getElementById("cntActive").textContent = counts.active || 0;
-  document.getElementById("cntRunning").textContent = counts.running || 0;
-  document.getElementById("cntSleep").textContent = counts.sleep || 0;
-  document.getElementById("cntWarning").textContent = counts.warning || 0;
-  document.getElementById("cntDead").textContent = counts.dead || 0;
-  document.getElementById("cntTotal").textContent = counts.total || 0;
-
   // Check card live state
   document.getElementById("checkSub").textContent = ck.running ? ck.phase : "Check Cookies";
   document.getElementById("checkVal").textContent = ck.running ? `${ck.done}/${ck.total}` : "Check";
@@ -713,9 +815,21 @@ async function pollStatus() {
   for (const id of Array.from(selectedIDs)) {
     if (!aliveIds.has(id)) selectedIDs.delete(id);
   }
+  if (activeNodeFilter !== "__local__" && activeNodeFilter !== "__all_nodes__") {
+    const rNode = (latestCluster.nodes || []).find((n) => n.nodeName === activeNodeFilter);
+    const rAlive = new Set(((rNode && rNode.accounts) || []).map((a) => a.id));
+    for (const id of Array.from(selectedRemoteIDs)) {
+      if (!rAlive.has(id)) selectedRemoteIDs.delete(id);
+    }
+  }
   renderNodeStrip();
+  updateDynamicKPIs();
   renderGroupBar();
   renderAccountsTable();
+  const rLogModal = document.getElementById("modalRemoteLogs");
+  if (rLogModal && !rLogModal.classList.contains("hidden")) {
+    renderRemoteLogsContent();
+  }
 
   // Raw process list inside logs tab
   const procs = sys.clients || [];
@@ -879,14 +993,8 @@ async function actionRemoveSelected() {
   }
 }
 
-async function editNote(id, curNote) {
-  const next = prompt("Ubah catatan / label akun:", curNote || "");
-  if (next === null) return;
-  const r = await api("/api/accounts/note", { id, note: next });
-  if (r.ok) {
-    toast("Catatan diperbarui.");
-    pollStatus();
-  }
+function editNote(id, curNote) {
+  openEditNoteModal(id, curNote);
 }
 
 async function checkSingle(id) {
@@ -1149,9 +1257,14 @@ function clearBulkSearchInput() {
 
 function syncBulkFilterUI() {
   const active = bulkMatchIDs !== null;
-  const count = active ? bulkMatchIDs.size : 0;
+  const count = (lastBulkResult && lastBulkResult._totalMatchedAll) != null
+    ? lastBulkResult._totalMatchedAll
+    : (active ? bulkMatchIDs.size : 0);
   const totalQ = (lastBulkResult && lastBulkResult.totalQueries) || count;
-  const missCnt = (lastBulkResult && lastBulkResult.notFoundCount) || 0;
+  const missCnt = (lastBulkResult && lastBulkResult._notFoundAllCount != null)
+    ? lastBulkResult._notFoundAllCount
+    : ((lastBulkResult && lastBulkResult.notFoundCount) || 0);
+  const breakdown = (lastBulkResult && lastBulkResult._statusSummary) || "";
 
   // 1) Topbar Bulk Search button + quick clear X
   const topBtn = document.getElementById("btnTopBulkSearch");
@@ -1172,7 +1285,8 @@ function syncBulkFilterUI() {
     banner.classList.toggle("hidden", !active);
   }
   if (detail && active) {
-    detail.textContent = `— Menampilkan ${count} dari ${totalQ} dicari${missCnt > 0 ? ` (${missCnt} tidak ditemukan)` : " (semua ketemu!)"}`;
+    const bdPart = breakdown ? ` [${breakdown}]` : "";
+    detail.textContent = `— Menampilkan ${count} dari ${totalQ} dicari${bdPart}${missCnt > 0 ? ` • ${missCnt} tidak ditemukan` : " • semua ketemu!"}`;
   }
   if (btnMiss) {
     btnMiss.classList.toggle("hidden", !(active && missCnt > 0));
@@ -1198,25 +1312,96 @@ async function runBulkSearch(autoApply = false) {
   if (!r.ok) return;
 
   lastBulkResult = r.result;
-  document.getElementById("bulkFoundCnt").textContent = lastBulkResult.matchedCount || 0;
-  document.getElementById("bulkMissingCnt").textContent = lastBulkResult.notFoundCount || 0;
-  document.getElementById("bulkTotalQ").textContent = lastBulkResult.totalQueries || 0;
-  document.getElementById("bulkSearchResults").classList.remove("hidden");
+
+  // Parse unique query tokens identically to backend to also match remote VPS accounts
+  const rawTokens = usernames.split(/[\r\n,;\t ]+/).map((t) => t.trim().replace(/^["']|["']$/g, "").split(":")[0].trim()).filter(Boolean);
+  const queryList = [];
+  const seenQ = new Set();
+  rawTokens.forEach((tok) => {
+    const low = tok.toLowerCase();
+    if (!seenQ.has(low)) {
+      seenQ.add(low);
+      queryList.push(tok);
+    }
+  });
 
   const accById = new Map(latestAccounts.map((a) => [a.id, a]));
+  const matchedEntries = [];
+  const matchedUsernamesAll = new Set();
+  const matchedQuerySet = new Set();
+
+  (lastBulkResult.matchedIds || []).forEach((id) => {
+    const a = accById.get(id);
+    if (!a) return;
+    matchedEntries.push({ acc: a, nodeLabel: latestCluster.nodeName || "Lokal", isRemote: false });
+    matchedUsernamesAll.add(String(a.username || "").toLowerCase());
+  });
+
+  // Also scan connected remote VPS nodes (Cross-VPS Bulk Search!)
+  const remoteNodes = (latestCluster && latestCluster.nodes) || [];
+  remoteNodes.forEach((node) => {
+    (node.accounts || []).forEach((ra) => {
+      const uLow = String(ra.username || "").toLowerCase();
+      const dLow = String(ra.displayName || "").toLowerCase();
+      const hit = queryList.some((q) => {
+        const ql = q.toLowerCase();
+        return mode === "contains" ? (uLow.includes(ql) || dLow.includes(ql)) : (uLow === ql || dLow === ql);
+      });
+      if (hit) {
+        matchedEntries.push({ acc: ra, nodeLabel: node.nodeName, isRemote: true });
+        matchedUsernamesAll.add(uLow);
+      }
+    });
+  });
+
+  // Recompute missing list across local + remote nodes
+  queryList.forEach((q) => {
+    const ql = q.toLowerCase();
+    const hit = matchedEntries.some(({ acc }) => {
+      const uLow = String(acc.username || "").toLowerCase();
+      const dLow = String(acc.displayName || "").toLowerCase();
+      return mode === "contains" ? (uLow.includes(ql) || dLow.includes(ql)) : (uLow === ql || dLow === ql);
+    });
+    if (hit) matchedQuerySet.add(ql);
+  });
+  const missingAll = queryList.filter((q) => !matchedQuerySet.has(q.toLowerCase()));
+
+  // Compute real-time status breakdown
+  let cntOnline = 0, cntOffline = 0, cntWarn = 0, cntDead = 0;
+  matchedEntries.forEach(({ acc }) => {
+    if (acc.status === "running" || acc.status === "sleep") cntOnline++;
+    else if (acc.status === "dead") cntDead++;
+    else if (acc.status === "warning") cntWarn++;
+    else cntOffline++;
+  });
+  const bdParts = [];
+  if (cntOnline > 0) bdParts.push(`${cntOnline} ONLINE`);
+  if (cntOffline > 0) bdParts.push(`${cntOffline} OFFLINE`);
+  if (cntWarn > 0) bdParts.push(`${cntWarn} WARNING`);
+  if (cntDead > 0) bdParts.push(`${cntDead} DEAD`);
+
+  lastBulkResult._totalMatchedAll = matchedEntries.length;
+  lastBulkResult._matchedUsernamesAll = Array.from(matchedUsernamesAll);
+  lastBulkResult._notFoundAll = missingAll;
+  lastBulkResult._notFoundAllCount = missingAll.length;
+  lastBulkResult._statusSummary = bdParts.join(" • ");
+
+  document.getElementById("bulkFoundCnt").textContent = matchedEntries.length;
+  document.getElementById("bulkMissingCnt").textContent = missingAll.length;
+  document.getElementById("bulkTotalQ").textContent = lastBulkResult.totalQueries || queryList.length;
+  document.getElementById("bulkSearchResults").classList.remove("hidden");
+
   const foundWrap = document.getElementById("bulkFoundWrap");
   const foundList = document.getElementById("bulkFoundList");
-  const matchedIds = lastBulkResult.matchedIds || [];
-  if (matchedIds.length > 0) {
-    document.getElementById("bulkFoundBox").value = (lastBulkResult.matchedUsernames || []).join("\n");
+  if (matchedEntries.length > 0) {
+    document.getElementById("bulkFoundBox").value = matchedEntries.map(({ acc }) => acc.username).join("\n");
     if (foundList) {
-      foundList.innerHTML = matchedIds.map((id) => {
-        const a = accById.get(id);
-        if (!a) return "";
+      foundList.innerHTML = matchedEntries.map(({ acc: a, nodeLabel, isRemote }) => {
         const stCls = a.statusLabel === "OFFLINE" ? "st-offline" : (a.statusLabel === "ONLINE WEB" ? "st-web" : `st-${a.status}`);
         const grp = a.group ? `<span class="grp-tag">${escapeHtml(a.group)}</span>` : "";
+        const nodeBadge = isRemote ? `<span class="grp-tag" style="border-color:#34d39955">🌐 ${escapeHtml(nodeLabel)}</span>` : "";
         return `<div class="bulk-found-item">
-          <span><b>${escapeHtml(a.username)}</b> ${grp}</span>
+          <span><b>${escapeHtml(a.username)}</b> ${nodeBadge}${grp}</span>
           <span class="st-badge ${stCls}" style="font-size:11px">${escapeHtml(a.statusLabel || a.status.toUpperCase())}</span>
         </div>`;
       }).join("");
@@ -1227,13 +1412,14 @@ async function runBulkSearch(autoApply = false) {
   }
 
   const missWrap = document.getElementById("bulkMissingWrap");
-  if ((lastBulkResult.notFound || []).length > 0) {
-    document.getElementById("bulkMissingBox").value = lastBulkResult.notFound.join("\n");
+  if (missingAll.length > 0) {
+    document.getElementById("bulkMissingBox").value = missingAll.join("\n");
     missWrap.classList.remove("hidden");
   } else {
     missWrap.classList.add("hidden");
   }
-  toast(`Bulk Search: ${lastBulkResult.matchedCount} ditemukan, ${lastBulkResult.notFoundCount} tidak ditemukan.`);
+  const bdToast = bdParts.length > 0 ? ` (${bdParts.join(", ")})` : "";
+  toast(`Bulk Search: ${matchedEntries.length} ditemukan${bdToast}, ${missingAll.length} tidak ditemukan.`);
   if (autoApply) {
     applyBulkSearchFilter();
   }
@@ -1242,6 +1428,7 @@ async function runBulkSearch(autoApply = false) {
 function applyBulkSearchFilter() {
   if (!lastBulkResult) return;
   bulkMatchIDs = new Set(lastBulkResult.matchedIds || []);
+  bulkMatchUsernames = new Set(lastBulkResult._matchedUsernamesAll || (lastBulkResult.matchedUsernames || []).map((u) => u.toLowerCase()));
   syncBulkFilterUI();
   closeModal("modalBulkSearch");
   renderAccountsTable();
@@ -1251,12 +1438,13 @@ function selectBulkMatched() {
   if (!lastBulkResult) return;
   (lastBulkResult.matchedIds || []).forEach((id) => selectedIDs.add(id));
   updateSelectionBar();
-  toast(`${(lastBulkResult.matchedIds || []).length} akun hasil pencarian dicentang.`);
+  toast(`${(lastBulkResult.matchedIds || []).length} akun hasil pencarian lokal dicentang.`);
   renderAccountsTable();
 }
 
 function clearBulkFilter() {
   bulkMatchIDs = null;
+  bulkMatchUsernames = null;
   syncBulkFilterUI();
   renderAccountsTable();
 }
@@ -1516,25 +1704,65 @@ async function actionRestartAdmin() {
   if (r.ok) toast(r.message || "Memulai ulang sebagai Administrator...");
 }
 
-// v2.7 Bulk Note, Replace Cookie & Dead Cookie Cleaner
-async function actionBulkEditNote() {
-  const ids = Array.from(selectedIDs);
-  if (ids.length === 0) return toast("Centang minimal 1 akun terlebih dahulu.", true);
-  const note = prompt(`Ubah catatan / label untuk ${ids.length} akun terpilih:`, "");
-  if (note === null) return;
-  const r = await api("/api/accounts/note-bulk", { ids, note });
-  if (r.ok) {
-    toast(`Catatan diperbarui untuk ${r.updated} akun.`);
-    pollStatus();
+// v2.8 Dark-Mode Edit Note (Single/Bulk), Replace Cookie, Dead Cookie & Duplicate Cleaner
+function openEditNoteModal(singleId = null, curNote = "") {
+  if (singleId) {
+    editNoteTargetIDs = [singleId];
+    document.getElementById("editNoteTitle").textContent = "Ubah Catatan Akun";
+    document.getElementById("editNoteInput").value = curNote || "";
+  } else {
+    const ids = Array.from(selectedIDs);
+    if (ids.length === 0) return toast("Centang minimal 1 akun terlebih dahulu.", true);
+    editNoteTargetIDs = ids;
+    document.getElementById("editNoteTitle").textContent = `Ubah Catatan (${ids.length} Akun Terpilih)`;
+    document.getElementById("editNoteInput").value = "";
+  }
+  openModal("modalEditNote");
+  setTimeout(() => document.getElementById("editNoteInput").focus(), 50);
+}
+
+async function submitEditNote(e) {
+  e.preventDefault();
+  if (!editNoteTargetIDs || editNoteTargetIDs.length === 0) return;
+  const note = document.getElementById("editNoteInput").value;
+  if (editNoteTargetIDs.length === 1) {
+    const r = await api("/api/accounts/note", { id: editNoteTargetIDs[0], note });
+    if (r.ok) {
+      toast("Catatan akun diperbarui.");
+      closeModal("modalEditNote");
+      pollStatus();
+    }
+  } else {
+    const r = await api("/api/accounts/note-bulk", { ids: editNoteTargetIDs, note });
+    if (r.ok) {
+      toast(`Catatan diperbarui untuk ${r.updated} akun.`);
+      closeModal("modalEditNote");
+      pollStatus();
+    }
   }
 }
 
-async function replaceAccountCookie(id, username) {
-  const cookie = prompt(`Ganti cookie .ROBLOSECURITY untuk akun "${username}" (Note & Grup tetap dipertahankan):`);
-  if (!cookie || !cookie.trim()) return;
-  const r = await api("/api/accounts/replace-cookie", { id, cookie: cookie.trim(), verify: true });
+function openReplaceCookieModal(id, username) {
+  replaceCookieTargetID = id;
+  document.getElementById("replaceCookieAccId").value = id;
+  document.getElementById("replaceCookieUser").textContent = username || "-";
+  document.getElementById("replaceCookieInput").value = "";
+  document.getElementById("replaceCookieVerify").checked = true;
+  openModal("modalReplaceCookie");
+  setTimeout(() => document.getElementById("replaceCookieInput").focus(), 50);
+}
+
+async function submitReplaceCookie(e) {
+  e.preventDefault();
+  const id = replaceCookieTargetID || document.getElementById("replaceCookieAccId").value;
+  const cookie = (document.getElementById("replaceCookieInput").value || "").trim();
+  const verify = !!document.getElementById("replaceCookieVerify").checked;
+  if (!id || !cookie) return toast("Masukkan cookie .ROBLOSECURITY baru.", true);
+  const r = await api("/api/accounts/replace-cookie", { id, cookie, verify });
   if (r.ok) {
-    toast(`Cookie untuk ${username} diperbarui & sedang diverifikasi...`);
+    document.getElementById("replaceCookieInput").value = "";
+    closeModal("modalReplaceCookie");
+    toast(verify ? "Cookie diperbarui & sedang diverifikasi..." : "Cookie berhasil diperbarui.");
     pollStatus();
   }
 }
@@ -1546,6 +1774,15 @@ async function actionCleanDeadCookies() {
   const r = await api("/api/accounts/remove-dead", {});
   if (r.ok) {
     toast(`${r.removed} akun DEAD dihapus (snapshot backup tersimpan otomatis).`);
+    pollStatus();
+  }
+}
+
+async function actionCleanDuplicates() {
+  if (!confirm("Scan & hapus akun duplikat (UserID / Username yang sama)? Akun terbaik/terbaru tetap disimpan dan snapshot backup otomatis dibuat terlebih dahulu.")) return;
+  const r = await api("/api/accounts/remove-duplicates", {});
+  if (r.ok) {
+    toast(r.removed > 0 ? `${r.removed} akun duplikat dibersihkan (backup tersimpan otomatis).` : "Tidak ditemukan akun duplikat di brankas.");
     pollStatus();
   }
 }
@@ -1580,6 +1817,7 @@ async function actionRestoreSnapshot(name) {
   const r = await api("/api/vault/backups/restore", { name });
   if (r.ok) {
     selectedIDs.clear();
+    selectedRemoteIDs.clear();
     clearBulkFilter();
     closeModal("modalOptimizer");
     updateLockOverlay(r.security || { unlocked: false, needsSetup: false });
@@ -1648,6 +1886,7 @@ function renderNodeStrip() {
   if (activeNodeFilter !== "__local__" && activeNodeFilter !== "__all_nodes__") {
     if (!nodes.some((n) => n.nodeName === activeNodeFilter)) {
       activeNodeFilter = "__local__";
+      selectedRemoteIDs.clear();
     }
   }
 
@@ -1700,6 +1939,7 @@ function renderNodeStrip() {
       if (title) {
         title.textContent = `🌐 Remote VPS: ${activeRemote.nodeName} (${activeRemote.online ? "ONLINE" : "OFFLINE"} • CPU ${(activeRemote.cpuPercent || 0).toFixed(0)}% • RAM ${(activeRemote.ramUsedGB || 0).toFixed(1)}/${(activeRemote.ramTotalGB || 0).toFixed(0)} GB • Commit ${(activeRemote.commitLoadPct || 0).toFixed(0)}%)`;
       }
+      updateRemoteSelectionCount();
     } else {
       rCtrl.classList.add("hidden");
     }
@@ -1708,7 +1948,11 @@ function renderNodeStrip() {
 
 function selectNodeFilter(nodeKey) {
   activeNodeFilter = nodeKey;
+  selectedRemoteIDs.clear();
+  const cbAll = document.getElementById("cbSelectAll");
+  if (cbAll) cbAll.checked = false;
   renderNodeStrip();
+  updateDynamicKPIs();
   renderAccountsTable();
 }
 
@@ -1760,6 +2004,33 @@ async function sendRemoteCmd(action) {
   if (r.ok) toast(`Perintah "${action}" dikirim ke VPS ${activeNodeFilter} (eksekusi dalam ~4 dtk).`);
 }
 
+async function remoteLaunchSelected() {
+  if (activeNodeFilter === "__local__" || activeNodeFilter === "__all_nodes__") return;
+  const placeId = document.getElementById("placeIdInput").value.trim();
+  const jobOrPriv = document.getElementById("jobIdInput").value.trim();
+  if (!placeId) return toast("Isi Place ID game di bar bawah terlebih dahulu!", true);
+
+  let ids = Array.from(selectedRemoteIDs);
+  if (ids.length === 0) {
+    ids = getFilteredAccounts().filter((a) => a._remoteNode === activeNodeFilter && a.status === "active").map((a) => a.id);
+  }
+  if (ids.length === 0) return toast("Tidak ada akun remote terpilih / OFFLINE untuk diluncurkan.", true);
+
+  const payload = { nodeName: activeNodeFilter, action: "launch", accountIds: ids, placeId };
+  if (jobOrPriv.includes("privateServerLinkCode") || jobOrPriv.includes("linkCode")) {
+    payload.privateCode = jobOrPriv;
+  } else {
+    payload.jobId = jobOrPriv;
+  }
+  const r = await api("/api/cluster/command", payload);
+  if (r.ok) {
+    selectedRemoteIDs.clear();
+    updateSelectionBar();
+    renderAccountsTable();
+    toast(`Remote Bulk Launch dikirim ke VPS ${activeNodeFilter} untuk ${ids.length} akun!`);
+  }
+}
+
 async function remoteLaunchAccount(nodeName, accountId) {
   const placeId = document.getElementById("placeIdInput").value.trim();
   const jobOrPriv = document.getElementById("jobIdInput").value.trim();
@@ -1779,21 +2050,58 @@ async function remoteClosePid(nodeName, pid) {
   if (r.ok) toast(`Perintah Remote Tutup PID ${pid} dikirim ke VPS ${nodeName}.`);
 }
 
+function renderRemoteLogsContent() {
+  const node = ((latestCluster && latestCluster.nodes) || []).find((n) => n.nodeName === activeNodeFilter);
+  const title = document.getElementById("remoteLogsTitle");
+  const box = document.getElementById("remoteLogsBox");
+  if (!box) return;
+  if (!node) {
+    if (title) title.textContent = "📋 Live Log Remote VPS";
+    box.innerHTML = `<div class="muted">Node VPS tidak ditemukan.</div>`;
+    return;
+  }
+  if (title) title.textContent = `📋 Live Log VPS: ${node.nodeName} (${node.online ? "ONLINE" : "OFFLINE"})`;
+  const logs = (node.recentLogs || []).slice().reverse();
+  if (logs.length === 0) {
+    box.innerHTML = `<div class="muted">Belum ada baris log yang diterima dari VPS ini.</div>`;
+    return;
+  }
+  box.innerHTML = logs.map((l) =>
+    `<div class="log-line ${escapeHtml(l.level || "info")}"><span class="t">[${escapeHtml(l.time || "")}]</span>${escapeHtml(l.message || "")}</div>`
+  ).join("");
+}
+
+function openRemoteLogsModal() {
+  if (activeNodeFilter === "__local__" || activeNodeFilter === "__all_nodes__") return;
+  renderRemoteLogsContent();
+  openModal("modalRemoteLogs");
+}
+
+async function actionSyncVaultToCurrentRemote() {
+  if (activeNodeFilter === "__local__" || activeNodeFilter === "__all_nodes__") return;
+  if (!confirm(`Kirim brankas terenkripsi (vault.enc.json AES-256-GCM ciphertext) ke VPS "${activeNodeFilter}"?\n\nBrankas di VPS tujuan akan di-backup dulu lalu dikunci (buka di VPS dengan kode enkripsi yang sama). Cookie plaintext TIDAK pernah dikirim lewat jaringan.`)) return;
+  const r = await api("/api/cluster/sync-vault", { nodeName: activeNodeFilter });
+  if (r.ok) toast(r.message || `Sync Vault E2E dikirim ke VPS ${activeNodeFilter}!`);
+}
+
 async function actionRemoveCurrentRemoteNode() {
   if (activeNodeFilter === "__local__" || activeNodeFilter === "__all_nodes__") return;
   if (!confirm(`Hapus node "${activeNodeFilter}" dari daftar Master Hub?`)) return;
   const r = await api("/api/cluster/remove-node", { nodeName: activeNodeFilter });
   if (r.ok) {
     activeNodeFilter = "__local__";
+    selectedRemoteIDs.clear();
     toast("Node dihapus dari daftar.");
     pollStatus();
   }
 }
 
-// Seamless Updater & Discord Webhook Handlers
+// Seamless Updater (1-Click Online SHA-256 + Offline) & Discord + Telegram Notifier
 async function actionCheckUpdate() {
   const token = document.getElementById("cfgGhToken")?.value.trim() || "";
   const out = document.getElementById("lblUpdateResult");
+  const dlBtn = document.getElementById("btnOnlineAutoUpdate");
+  if (dlBtn) dlBtn.classList.add("hidden");
   if (out) out.textContent = "Memeriksa rilis terbaru di GitHub...";
   const r = await api("/api/system/check-update", { token });
   if (!r.ok) {
@@ -1801,9 +2109,29 @@ async function actionCheckUpdate() {
     return;
   }
   if (out) {
-    out.innerHTML = r.updateAvailable
-      ? `🎉 Versi baru tersedia: <b>v${escapeHtml(r.latestVersion)}</b> (sekarang v${escapeHtml(r.currentVersion)}) — <a href="${escapeHtml(r.releaseUrl)}" target="_blank" style="color:#38bdf8">Unduh di GitHub</a>`
-      : `✅ Kamu sudah memakai versi terbaru (<b>v${escapeHtml(r.currentVersion)}</b>).`;
+    if (r.updateAvailable) {
+      const shaNote = r.hasSha256 ? " • SHA-256 verified" : "";
+      out.innerHTML = `🎉 Versi baru tersedia: <b>v${escapeHtml(r.latestVersion)}</b> (sekarang v${escapeHtml(r.currentVersion)}${shaNote}) — <a href="${escapeHtml(r.releaseUrl)}" target="_blank" style="color:#38bdf8">Lihat di GitHub</a>`;
+      if (dlBtn && r.canAutoDownload) dlBtn.classList.remove("hidden");
+    } else {
+      out.innerHTML = `✅ Kamu sudah memakai versi terbaru (<b>v${escapeHtml(r.currentVersion)}</b>).`;
+    }
+  }
+}
+
+async function actionDownloadOnlineUpdate() {
+  if (!confirm("Unduh HLMANAGER.exe versi terbaru dari GitHub, verifikasi SHA-256, backup brankas otomatis, lalu restart mulus tanpa menutup Roblox?")) return;
+  const token = document.getElementById("cfgGhToken")?.value.trim() || "";
+  const out = document.getElementById("lblUpdateResult");
+  if (out) out.textContent = "⏳ Mengunduh binary & memverifikasi checksum SHA-256...";
+  toast("Mengunduh update & memverifikasi SHA-256...");
+  const r = await api("/api/system/download-update", { token });
+  if (r.ok) {
+    if (out) out.textContent = "✅ " + (r.message || "Update diterapkan, memuat ulang...");
+    toast(r.message || "Update diterapkan! Memuat ulang halaman...");
+    setTimeout(() => location.reload(), 4000);
+  } else if (out) {
+    out.textContent = "❌ " + (r.error || "Gagal mengunduh update.");
   }
 }
 
@@ -1840,16 +2168,30 @@ async function handleOfflineUpdateFile(input) {
 
 async function saveNotifyConfig() {
   const discordWebhookUrl = document.getElementById("cfgDiscordWebhook")?.value.trim() || "";
+  const telegramBotToken = document.getElementById("cfgTgToken")?.value.trim() || "";
+  const telegramChatId = document.getElementById("cfgTgChatId")?.value.trim() || "";
   const notifyOnDeadCookie = !!document.getElementById("cfgNotifyDead")?.checked;
+  const notifyOnDisconnect = !!document.getElementById("cfgNotifyDisconnect")?.checked;
+  const notifyOnHighRam = !!document.getElementById("cfgNotifyHighRam")?.checked;
   const notifyOnNodeOffline = !!document.getElementById("cfgNotifyNodeOff")?.checked;
-  const r = await api("/api/notify/config", { discordWebhookUrl, notifyOnDeadCookie, notifyOnNodeOffline });
-  if (r.ok) toast("Pengaturan Webhook Notifikasi disimpan.");
+  const r = await api("/api/notify/config", {
+    discordWebhookUrl,
+    telegramBotToken,
+    telegramChatId,
+    notifyOnDeadCookie,
+    notifyOnDisconnect,
+    notifyOnHighRam,
+    notifyOnNodeOffline,
+  });
+  if (r.ok) toast("Pengaturan Notifikasi (Discord & Telegram) disimpan.");
 }
 
 async function testNotifyWebhook() {
   const webhookUrl = document.getElementById("cfgDiscordWebhook")?.value.trim() || "";
-  const r = await api("/api/notify/test", { webhookUrl });
-  if (r.ok) toast("Pesan tes berhasil dikirim ke Discord Webhook!");
+  const telegramBotToken = document.getElementById("cfgTgToken")?.value.trim() || "";
+  const telegramChatId = document.getElementById("cfgTgChatId")?.value.trim() || "";
+  const r = await api("/api/notify/test", { webhookUrl, telegramBotToken, telegramChatId });
+  if (r.ok) toast("Pesan tes berhasil dikirim ke channel notifikasi aktif!");
 }
 
 // Auto-detect multi-line paste in topbar search box -> open Bulk Search & apply filter immediately

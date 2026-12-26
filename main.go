@@ -57,16 +57,6 @@ func main() {
 	appDir, isPortable := resolveAppDir()
 	_ = os.MkdirAll(appDir, 0o755)
 
-	// Single-Instance Guard & Seamless Version Handoff
-	existingURL, shouldExit, handedOff, _ := instance.CheckExistingOrHandoff(appDir, instance.AppVersion, *replaceFlag)
-	if shouldExit {
-		fmt.Printf("HLMANAGER sudah berjalan di %s — membuka jendela aktif...\n", existingURL)
-		if !*noOpen && winapi.IsWindows() {
-			winapi.OpenDesktopApp(existingURL)
-		}
-		return
-	}
-
 	store := config.NewStore(appDir)
 	cfg := store.Get()
 	port := cfg.Port
@@ -77,6 +67,16 @@ func main() {
 		port = 17964
 	}
 
+	// Single-Instance Guard & Seamless Version Handoff (port-scoped cross-mode lock)
+	existingURL, shouldExit, handedOff, _ := instance.CheckExistingOrHandoff(appDir, instance.AppVersion, port, *replaceFlag)
+	if shouldExit {
+		fmt.Printf("HLMANAGER sudah berjalan di %s — membuka jendela aktif...\n", existingURL)
+		if !*noOpen && winapi.IsWindows() {
+			winapi.OpenDesktopApp(existingURL)
+		}
+		return
+	}
+
 	engine := optimizer.NewEngine(store)
 	holder := mutex.NewHolder()
 	notifier := notify.New(store)
@@ -84,6 +84,7 @@ func main() {
 	vault := accounts.NewVault(appDir, store, engine, holder)
 	vault.SetPortable(isPortable)
 	vault.SetTelemetry(tele)
+	vault.SetNotifier(notifier)
 	bridge := rambridge.NewBridge(store, engine)
 	clust := cluster.NewManager(store, engine, vault, notifier)
 
@@ -148,7 +149,8 @@ func main() {
 
 	var httpSrv *http.Server
 	cleanup := func() {
-		instance.RemoveLock(appDir, handoffToken)
+		winapi.StopTray()
+		instance.RemoveLock(appDir, actualPort, handoffToken)
 		clust.Stop()
 		vault.StopAutoRejoinLoop()
 		vault.CancelWave()
@@ -174,6 +176,31 @@ func main() {
 	httpSrv = &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Start native Windows System Tray icon so closing the UI window keeps HLMANAGER alive & reachable!
+	if winapi.IsWindows() {
+		winapi.StartTray("HLMANAGER v"+instance.AppVersion, winapi.TrayCallbacks{
+			OnOpen: func() { winapi.OpenDesktopApp(actualURL) },
+			OnTrimRAM: func() {
+				engine.TrimAllRAM()
+			},
+			OnToggleGhost: func() {
+				snap := engine.Snapshot()
+				engine.SetGhostMode(!snap.GhostModeActive)
+			},
+			OnLockVault: func() {
+				vault.Lock()
+				engine.Log("info", "Brankas dikunci melalui System Tray.")
+			},
+			OnQuit: func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = httpSrv.Shutdown(ctx)
+				cleanup()
+				os.Exit(0)
+			},
+		})
 	}
 
 	fmt.Printf("HLMANAGER v%s berjalan di %s (bind=%s:%d)\n", instance.AppVersion, actualURL, bindHost, actualPort)

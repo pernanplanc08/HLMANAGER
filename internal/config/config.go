@@ -55,12 +55,15 @@ type Config struct {
 	ClusterBindAddr string `json:"clusterBindAddr"` // Hub bind: "127.0.0.1" or "0.0.0.0" (non-cluster routes stay localhost-only!)
 	ClusterSecret   string `json:"clusterSecret"`   // Shared Bearer token for Hub <-> Worker auth
 
-	// Optional Webhook Notifications (Discord / compatible)
+	// Optional Webhook Notifications (Discord + Telegram)
 	DiscordWebhookURL   string `json:"discordWebhookUrl"`
+	TelegramBotToken    string `json:"telegramBotToken,omitempty"`
+	TelegramChatID      string `json:"telegramChatId,omitempty"`
 	NotifyOnDeadCookie  bool   `json:"notifyOnDeadCookie"`
 	NotifyOnDisconnect  bool   `json:"notifyOnDisconnect"`
 	NotifyOnNodeOffline bool   `json:"notifyOnNodeOffline"`
 	NotifyOnHighRam     bool   `json:"notifyOnHighRam"`
+	AutoRecycleOnLeak   bool   `json:"autoRecycleOnLeak"`
 
 	// Optional GitHub Releases Update Checker
 	UpdateGitHubRepo  string `json:"updateGitHubRepo"`

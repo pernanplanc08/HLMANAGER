@@ -21,6 +21,7 @@ import (
 
 	"roscale64/internal/config"
 	"roscale64/internal/mutex"
+	"roscale64/internal/notify"
 	"roscale64/internal/optimizer"
 	"roscale64/internal/telemetry"
 	"roscale64/internal/vaultcrypto"
@@ -101,8 +102,11 @@ type CheckStatus struct {
 }
 
 type runtimeBinding struct {
-	PID        uint32    `json:"pid"`
-	LaunchedAt time.Time `json:"launchedAt"`
+	PID         uint32    `json:"pid"`
+	LaunchedAt  time.Time `json:"launchedAt"`
+	PlaceID     string    `json:"placeId,omitempty"`
+	JobID       string    `json:"jobId,omitempty"`
+	PrivateCode string    `json:"privateCode,omitempty"`
 }
 
 type Vault struct {
@@ -114,6 +118,7 @@ type Vault struct {
 	engine     *optimizer.Engine
 	holder     *mutex.Holder
 	tele       *telemetry.Manager
+	notifier   *notify.Notifier
 	http       *http.Client
 
 	mu             sync.Mutex
@@ -124,7 +129,7 @@ type Vault struct {
 	lastActivity   time.Time
 	records        []AccountRecord
 	groups         []GroupRecord
-	bindings       map[string]*runtimeBinding // accountID -> bound PID
+	bindings       map[string]*runtimeBinding // accountID -> bound PID + persistent rejoin target
 	lastTargets    map[string]DirectWaveRequest
 	disconnectedAt map[string]time.Time
 	lastRejoinAt   map[string]time.Time
@@ -171,6 +176,12 @@ func (v *Vault) SetPortable(portable bool) {
 	v.mu.Unlock()
 }
 
+func (v *Vault) SetNotifier(n *notify.Notifier) {
+	v.mu.Lock()
+	v.notifier = n
+	v.mu.Unlock()
+}
+
 func (v *Vault) loadBindings() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -184,6 +195,16 @@ func (v *Vault) loadBindings() error {
 	}
 	if loaded != nil {
 		v.bindings = loaded
+		for accID, rb := range loaded {
+			if rb != nil && strings.TrimSpace(rb.PlaceID) != "" {
+				v.lastTargets[accID] = DirectWaveRequest{
+					AccountIDs:  []string{accID},
+					PlaceID:     rb.PlaceID,
+					JobID:       rb.JobID,
+					PrivateCode: rb.PrivateCode,
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -384,6 +405,72 @@ func (v *Vault) RemoveDeadCookies() int {
 	return v.RemoveIDs(deadIDs)
 }
 
+// RemoveDuplicateAccounts detects duplicate accounts (same UserID > 0 or same lowercase Username),
+// creates a rolling backup first, and removes duplicates while keeping the healthiest/newest entry.
+func (v *Vault) RemoveDuplicateAccounts() int {
+	v.mu.Lock()
+	seenUID := make(map[int64]int)
+	seenUser := make(map[string]int)
+	dropMap := make(map[string]bool)
+
+	score := func(r AccountRecord) int {
+		s := 0
+		if r.BaseStatus == "active" {
+			s += 3
+		} else if r.BaseStatus != "dead" {
+			s += 1
+		}
+		if r.UserID > 0 {
+			s += 2
+		}
+		if r.Group != "" {
+			s++
+		}
+		if r.Note != "" {
+			s++
+		}
+		return s
+	}
+
+	for i, r := range v.records {
+		if r.UserID > 0 {
+			if prev, ok := seenUID[r.UserID]; ok {
+				if score(r) > score(v.records[prev]) {
+					dropMap[v.records[prev].ID] = true
+					seenUID[r.UserID] = i
+				} else {
+					dropMap[r.ID] = true
+				}
+				continue
+			}
+			seenUID[r.UserID] = i
+		}
+		uKey := strings.ToLower(strings.TrimSpace(r.Username))
+		if uKey != "" {
+			if prev, ok := seenUser[uKey]; ok && !dropMap[v.records[prev].ID] {
+				if score(r) > score(v.records[prev]) {
+					dropMap[v.records[prev].ID] = true
+					seenUser[uKey] = i
+				} else {
+					dropMap[r.ID] = true
+				}
+				continue
+			}
+			seenUser[uKey] = i
+		}
+	}
+	var dropIDs []string
+	for id := range dropMap {
+		dropIDs = append(dropIDs, id)
+	}
+	v.mu.Unlock()
+
+	if len(dropIDs) == 0 {
+		return 0
+	}
+	return v.RemoveIDs(dropIDs)
+}
+
 func (v *Vault) UpdateNote(id, note string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -560,7 +647,11 @@ func (v *Vault) CheckAccount(id string) (AccountRecord, error) {
 		rec.BaseStatus = "active"
 		return rec, nil
 	case http.StatusUnauthorized:
+		wasDead := rec.BaseStatus == "dead"
 		v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "dead", nowStr, "Cookie mati / expired (HTTP 401)")
+		if !wasDead && v.notifier != nil && v.store.Get().NotifyOnDeadCookie {
+			v.notifier.SendEvent("dead_"+rec.ID, "DEAD COOKIE Terdeteksi", fmt.Sprintf("Akun **%s** (Grup: %s) mengembalikan HTTP 401 — cookie expired/mati.", rec.Username, rec.Group), 0xf87171)
+		}
 		return rec, nil
 	case http.StatusForbidden:
 		v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "warning", nowStr, "Akses ditolak sementara / WAF (HTTP 403) — coba Cek ulang")
@@ -722,6 +813,16 @@ func (v *Vault) AnyValidCookie() string {
 	return ""
 }
 
+// matchWindowTitleExact prevents false-matches like "farm1" matching "farm10 [PID 1234]".
+func matchWindowTitleExact(title, username string) bool {
+	t := strings.ToLower(strings.TrimSpace(title))
+	u := strings.ToLower(strings.TrimSpace(username))
+	if t == "" || u == "" {
+		return false
+	}
+	return t == u || strings.HasPrefix(t, u+" [pid ") || strings.HasPrefix(t, u+" - ")
+}
+
 // ListWithLiveState merges stored vault records with live Roblox process & game telemetry.
 func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 	clients := v.engine.ListClients()
@@ -750,19 +851,24 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 		}
 	}
 
-	// Auto-reattach unbound running RobloxPlayerBeta.exe windows (zero relaunch needed after RoScale64 restart/update!)
-	// 1) Match by Window Title containing username (e.g. "hardlinegame14837 [PID 25020]")
+	// Auto-reattach unbound running RobloxPlayerBeta.exe windows (zero relaunch needed after restart/update!)
+	// 1) Exact-prefix match on Window Title (e.g. "hardlinegame14837 [PID 25020]") — prevents farm1 vs farm10 collision!
 	for _, r := range v.records {
 		if _, already := v.bindings[r.ID]; already || r.Username == "" {
 			continue
 		}
-		uLow := strings.ToLower(r.Username)
 		for _, c := range clients {
 			if usedPIDs[c.PID] {
 				continue
 			}
-			if c.Title != "" && strings.Contains(strings.ToLower(c.Title), uLow) {
-				v.bindings[r.ID] = &runtimeBinding{PID: c.PID, LaunchedAt: time.Now().Add(-30 * time.Second)}
+			if matchWindowTitleExact(c.Title, r.Username) {
+				rb := &runtimeBinding{PID: c.PID, LaunchedAt: time.Now().Add(-30 * time.Second)}
+				if tgt, ok := v.lastTargets[r.ID]; ok {
+					rb.PlaceID = tgt.PlaceID
+					rb.JobID = tgt.JobID
+					rb.PrivateCode = tgt.PrivateCode
+				}
+				v.bindings[r.ID] = rb
 				usedPIDs[c.PID] = true
 				bindingsDirty = true
 				break
@@ -1203,7 +1309,13 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 		newPID := v.waitForNewPID(ctx, beforePIDs, 18*time.Second)
 		if newPID != 0 {
 			v.mu.Lock()
-			v.bindings[accID] = &runtimeBinding{PID: newPID, LaunchedAt: time.Now()}
+			v.bindings[accID] = &runtimeBinding{
+				PID:         newPID,
+				LaunchedAt:  time.Now(),
+				PlaceID:     req.PlaceID,
+				JobID:       req.JobID,
+				PrivateCode: req.PrivateCode,
+			}
 			v.saveBindingsLocked()
 			v.mu.Unlock()
 
@@ -1268,8 +1380,8 @@ func (v *Vault) MarkAllManuallyClosed() {
 	v.saveBindingsLocked()
 }
 
-// StartAutoRejoinLoop runs a lightweight opt-in watchdog (default OFF) that relaunches
-// previously launched accounts if their Roblox process crashes or hits a disconnect error for >20s.
+// StartAutoRejoinLoop runs a lightweight watchdog that checks system Commit RAM alerts,
+// disconnect alerts, optional leak recycling, and opt-in Auto-Rejoin for launched accounts.
 func (v *Vault) StartAutoRejoinLoop() {
 	go func() {
 		tick := time.NewTicker(10 * time.Second)
@@ -1294,19 +1406,48 @@ func (v *Vault) StopAutoRejoinLoop() {
 }
 
 func (v *Vault) checkAutoRejoinTick() {
-	if !v.store.Get().AutoRejoinEnabled || !v.IsUnlocked() || v.GetWaveStatus().Running {
+	cfg := v.store.Get()
+
+	// 1) System Commit RAM High Alert (runs even if Auto-Rejoin is off)
+	if cfg.NotifyOnHighRam && v.notifier != nil {
+		if mem, err := winapi.GetSystemMemory(); err == nil && mem.CommitLoadPct >= 90 {
+			v.notifier.SendEvent(
+				"high_ram_system",
+				"Peringatan Commit RAM Tinggi",
+				fmt.Sprintf("Commit RAM / Pagefile mencapai **%.1f%%** (Terpakai %.1f / %.1f GB). Klik Trim RAM atau perbesar Pagefile.", mem.CommitLoadPct, float64(mem.UsedCommitMB)/1024.0, float64(mem.TotalCommitMB)/1024.0),
+				0xfbbf24,
+			)
+		}
+	}
+
+	if !v.IsUnlocked() {
 		return
 	}
+
 	views, _ := v.ListWithLiveState()
 	viewByID := make(map[string]AccountView, len(views))
 	for _, av := range views {
 		viewByID[av.ID] = av
+		// 2) Disconnect / Kicked alert for any running client with Roblox log error
+		if cfg.NotifyOnDisconnect && v.notifier != nil && av.PID != 0 && av.Telemetry != nil && av.Telemetry.LogError != "" {
+			v.notifier.SendEvent(
+				"disconnect_"+av.ID,
+				"Akun Disconnect / Kicked",
+				fmt.Sprintf("Akun **%s** (PID %d) mengalami error: **%s**.", av.Username, av.PID, av.Telemetry.LogError),
+				0xfbbf24,
+			)
+		}
+	}
+
+	if !cfg.AutoRejoinEnabled || v.GetWaveStatus().Running {
+		return
 	}
 
 	now := time.Now()
 	var toRejoin *DirectWaveRequest
 	var killPID uint32
 	var targetName string
+	var reason string
 
 	v.mu.Lock()
 	for accID, req := range v.lastTargets {
@@ -1317,7 +1458,8 @@ func (v *Vault) checkAutoRejoinTick() {
 			continue
 		}
 		hasLogErr := av.PID != 0 && av.Telemetry != nil && av.Telemetry.LogError != ""
-		isDown := (av.PID == 0 && (av.Telemetry == nil || av.Telemetry.PresenceType != 2)) || hasLogErr
+		hasLeak := cfg.AutoRecycleOnLeak && cfg.LeakThresholdMB > 0 && av.PID != 0 && av.UptimeSec >= 60 && av.PrivateMB > float64(cfg.LeakThresholdMB)
+		isDown := (av.PID == 0 && (av.Telemetry == nil || av.Telemetry.PresenceType != 2)) || hasLogErr || hasLeak
 		if !isDown {
 			delete(v.disconnectedAt, accID)
 			continue
@@ -1335,10 +1477,17 @@ func (v *Vault) checkAutoRejoinTick() {
 		}
 		cp := req
 		toRejoin = &cp
-		if hasLogErr {
+		if hasLogErr || hasLeak {
 			killPID = av.PID
 		}
 		targetName = av.Username
+		if hasLeak {
+			reason = fmt.Sprintf("RAM leak %.0f MB > %d MB", av.PrivateMB, cfg.LeakThresholdMB)
+		} else if hasLogErr {
+			reason = av.Telemetry.LogError
+		} else {
+			reason = "offline/crash >20 dtk"
+		}
 		v.lastRejoinAt[accID] = now
 		delete(v.disconnectedAt, accID)
 		break // Rejoin one account at a time via Wave-Launch safety queue
@@ -1350,7 +1499,10 @@ func (v *Vault) checkAutoRejoinTick() {
 			_ = v.engine.ClosePID(killPID)
 			time.Sleep(1500 * time.Millisecond)
 		}
-		v.engine.Log("warn", "Auto-Rejoin Watchdog: %s terdeteksi offline/disconnect >20 dtk -> meluncurkan ulang ke Place %s.", targetName, toRejoin.PlaceID)
+		v.engine.Log("warn", "Auto-Rejoin Watchdog: %s (%s) -> meluncurkan ulang ke Place %s.", targetName, reason, toRejoin.PlaceID)
+		if cfg.NotifyOnDisconnect && v.notifier != nil {
+			v.notifier.SendEvent("rejoin_"+toRejoin.AccountIDs[0], "Auto-Rejoin Dieksekusi", fmt.Sprintf("Akun **%s** (%s) sedang diluncurkan ulang ke Place `%s`.", targetName, reason, toRejoin.PlaceID), 0x38bdf8)
+		}
 		_ = v.StartDirectWave(*toRejoin)
 	}
 }

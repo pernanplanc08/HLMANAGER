@@ -47,6 +47,7 @@ jobs:
             dist/RoScale64.exe
             dist/HLMANAGER-console.exe
             dist/HLMANAGER-win64.zip
+            dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
@@ -58,9 +59,9 @@ jobs:
             TAG="${{ inputs.tag }}"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/HLMANAGER-win64.zip dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe --clobber
+            gh release upload "$TAG" dist/HLMANAGER-win64.zip dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe dist/SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" dist/HLMANAGER-win64.zip dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe \
-              --title "HLMANAGER $TAG (Portable + Multi-VPS Edition)" \
-              --notes "Download **\`HLMANAGER-win64.zip\`** untuk paket folder utuh portable (\`HLMANAGER/\` dengan \`portable.mode\`, \`data/\`, \`backups/\`, \`BACA-DULU.txt\`), atau \`HLMANAGER.exe\` langsung untuk update/handoff."
+            gh release create "$TAG" dist/HLMANAGER-win64.zip dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe dist/SHA256SUMS.txt \
+              --title "HLMANAGER $TAG (Bulletproof Portable + Multi-VPS Edition)" \
+              --notes "Download **\`HLMANAGER-win64.zip\`** untuk paket folder utuh portable (\`HLMANAGER/\` dengan \`portable.mode\`, \`data/\`, \`backups/\`, \`BACA-DULU.txt\`), atau gunakan **1-Click Update Otomatis (SHA-256)** langsung dari dalam HLMANAGER."
           fi

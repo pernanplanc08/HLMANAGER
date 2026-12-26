@@ -91,6 +91,32 @@ func TestHubWorkerZeroCookieSyncAndRemoteCommand(t *testing.T) {
 	if !wkStore.Get().AutoRejoinEnabled {
 		t.Fatalf("expected worker to execute remote command autorejoin_on")
 	}
+	snap2 := hubMgr.Snapshot()
+	if len(snap2.Nodes[0].RecentLogs) == 0 {
+		t.Fatalf("expected worker RecentLogs to sync to Master Hub")
+	}
+
+	// 3) E2E Encrypted Vault Sync (Master -> Worker): pushes ciphertext only, Worker replaces vault & locks
+	if _, err := hubVault.SetupPasscode("MasterPin28!"); err != nil {
+		t.Fatal(err)
+	}
+	hubVault.ImportCookies("master_synced_acc:pw:_|WARNING:-DO-NOT-SHARE-THIS.--MASTER_COOKIE_012345678901234567890123456", "Synced", "MasterGrp", false)
+	if err := hubMgr.QueueVaultSync("VPS-SG-01"); err != nil {
+		t.Fatalf("QueueVaultSync failed: %v", err)
+	}
+	if err := wkMgr.TestWorkerConnection(); err != nil {
+		t.Fatalf("third worker heartbeat failed: %v", err)
+	}
+	if wkVault.IsUnlocked() {
+		t.Fatalf("expected worker vault to lock automatically after E2E sync_vault")
+	}
+	if err := wkVault.Unlock("MasterPin28!"); err != nil {
+		t.Fatalf("worker unlock with master passcode after E2E sync failed: %v", err)
+	}
+	wkViews, _ := wkVault.ListWithLiveState()
+	if len(wkViews) != 1 || wkViews[0].Username != "master_synced_acc" {
+		t.Fatalf("expected master_synced_acc on worker after E2E vault sync, got %+v", wkViews)
+	}
 }
 
 func containsSecret(haystack, needle string) bool {

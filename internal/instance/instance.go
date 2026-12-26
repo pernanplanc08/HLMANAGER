@@ -3,6 +3,7 @@ package instance
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,9 +17,24 @@ import (
 	"time"
 )
 
-const AppVersion = "2.7.0"
+const AppVersion = "2.8.0"
 
-// LockInfo is written to <appDir>/instance.lock while HLMANAGER is running.
+// globalLockDir holds port-scoped cross-mode active locks (e.g. %TEMP%/hlmanager-active-17964.lock)
+// so migrating from AppData RoScale64.exe to Portable HLMANAGER.exe on the same port hands off cleanly
+// while intentional multi-port instances (--port=17965) do not collide.
+var globalLockDir = os.TempDir()
+
+func globalLockPathForPort(port int) string {
+	if globalLockDir == "" {
+		return ""
+	}
+	if port <= 0 {
+		port = 17964
+	}
+	return filepath.Join(globalLockDir, fmt.Sprintf("hlmanager-active-%d.lock", port))
+}
+
+// LockInfo is written to <appDir>/instance.lock and globalLockPathForPort(info.Port) while HLMANAGER is running.
 type LockInfo struct {
 	PID       int    `json:"pid"`
 	Port      int    `json:"port"`
@@ -43,7 +59,38 @@ func GenerateToken() string {
 	return hex.EncodeToString(b[:])
 }
 
-// CompareVersion compares two semver strings like "2.7.0" vs "2.6.0".
+// VerifySHA256 verifies raw bytes against an expected hex SHA-256 digest (case-insensitive).
+func VerifySHA256(data []byte, expectedHex string) error {
+	want := strings.ToLower(strings.TrimSpace(expectedHex))
+	if want == "" {
+		return nil
+	}
+	sum := sha256.Sum256(data)
+	got := hex.EncodeToString(sum[:])
+	if got != want {
+		return fmt.Errorf("verifikasi SHA-256 gagal (diharapkan %s, didapat %s)", want[:12], got[:12])
+	}
+	return nil
+}
+
+// ParseSHA256Sums extracts the expected SHA-256 hex for targetFile from a standard SHA256SUMS.txt file.
+func ParseSHA256Sums(sumsText, targetFile string) string {
+	want := strings.ToLower(filepath.Base(strings.TrimSpace(targetFile)))
+	for _, line := range strings.Split(strings.ReplaceAll(sumsText, "\r\n", "\n"), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.ToLower(fields[0])
+		name := strings.ToLower(filepath.Base(strings.TrimPrefix(fields[1], "*")))
+		if len(hash) == 64 && name == want {
+			return hash
+		}
+	}
+	return ""
+}
+
+// CompareVersion compares two semver strings like "2.8.0" vs "2.7.0".
 // Returns 1 if a > b, -1 if a < b, 0 if equal.
 func CompareVersion(a, b string) int {
 	pa := parseVer(a)
@@ -77,54 +124,71 @@ func lockPath(appDir string) string {
 	return filepath.Join(appDir, "instance.lock")
 }
 
-// WriteLock persists the active instance lock atomically.
-func WriteLock(appDir string, info LockInfo) error {
-	if err := os.MkdirAll(appDir, 0o755); err != nil {
+func writeAtomicLock(path string, b []byte) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// WriteLock persists the active instance lock atomically in both appDir and port-scoped global pointer.
+func WriteLock(appDir string, info LockInfo) error {
 	b, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := lockPath(appDir) + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := writeAtomicLock(lockPath(appDir), b); err != nil {
 		return err
 	}
-	return os.Rename(tmp, lockPath(appDir))
+	_ = writeAtomicLock(globalLockPathForPort(info.Port), b)
+	return nil
 }
 
-// RemoveLock removes instance.lock only if it still belongs to this instance's token.
-func RemoveLock(appDir, token string) {
-	raw, err := os.ReadFile(lockPath(appDir))
+func removeLockIfOwned(path, token string) {
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
 	var info LockInfo
 	if json.Unmarshal(raw, &info) != nil || info.Token == token {
-		_ = os.Remove(lockPath(appDir))
+		_ = os.Remove(path)
 	}
 }
 
-// CheckExistingOrHandoff prevents duplicate HLMANAGER instances from colliding on vault/config files.
-// - If an existing instance of the SAME or NEWER version is alive and forceReplace==false -> returns shouldExit=true and existingURL.
-// - If an existing instance of an OLDER version is alive (or forceReplace==true) -> sends graceful /api/system/handoff
-//   so the old instance exits WITHOUT killing Roblox, waits for it to release the port, and returns handedOff=true.
-func CheckExistingOrHandoff(appDir, currentVersion string, forceReplace bool) (existingURL string, shouldExit bool, handedOff bool, err error) {
-	raw, rerr := os.ReadFile(lockPath(appDir))
+// RemoveLock removes instance.lock and port-scoped global pointer if they still belong to this instance's token.
+func RemoveLock(appDir string, port int, token string) {
+	removeLockIfOwned(lockPath(appDir), token)
+	removeLockIfOwned(globalLockPathForPort(port), token)
+}
+
+func checkSingleLockFile(path, currentVersion string, forceReplace bool) (existingURL string, shouldExit bool, handedOff bool, err error) {
+	if path == "" {
+		return "", false, false, nil
+	}
+	raw, rerr := os.ReadFile(path)
 	if rerr != nil {
 		return "", false, false, nil
 	}
 	var info LockInfo
 	if json.Unmarshal(raw, &info) != nil || strings.TrimSpace(info.URL) == "" {
-		_ = os.Remove(lockPath(appDir))
+		_ = os.Remove(path)
 		return "", false, false, nil
 	}
 
 	client := &http.Client{Timeout: 1200 * time.Millisecond}
 	resp, perr := client.Get(strings.TrimRight(info.URL, "/") + "/api/system/ping")
 	if perr != nil {
-		// Stale lock file from crashed/killed previous run
-		_ = os.Remove(lockPath(appDir))
+		_ = os.Remove(path)
 		return "", false, false, nil
 	}
 	var ping PingResponse
@@ -132,7 +196,7 @@ func CheckExistingOrHandoff(appDir, currentVersion string, forceReplace bool) (e
 	_ = resp.Body.Close()
 
 	if !ping.OK {
-		_ = os.Remove(lockPath(appDir))
+		_ = os.Remove(path)
 		return "", false, false, nil
 	}
 
@@ -141,12 +205,10 @@ func CheckExistingOrHandoff(appDir, currentVersion string, forceReplace bool) (e
 		runningVer = info.Version
 	}
 
-	// Same or newer version already running -> focus existing UI & exit!
 	if !forceReplace && CompareVersion(currentVersion, runningVer) <= 0 {
 		return info.URL, true, false, nil
 	}
 
-	// Newer version (or explicit -replace) -> ask old instance for graceful handoff (keeps Roblox alive!)
 	body, _ := json.Marshal(map[string]string{
 		"token":      info.Token,
 		"newVersion": currentVersion,
@@ -157,7 +219,6 @@ func CheckExistingOrHandoff(appDir, currentVersion string, forceReplace bool) (e
 	}
 	_ = hResp.Body.Close()
 
-	// Wait up to 4.5s for old instance to release port cleanly
 	deadline := time.Now().Add(4500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		time.Sleep(250 * time.Millisecond)
@@ -168,6 +229,23 @@ func CheckExistingOrHandoff(appDir, currentVersion string, forceReplace bool) (e
 		_ = r2.Body.Close()
 	}
 	return "", false, true, nil
+}
+
+// CheckExistingOrHandoff prevents duplicate HLMANAGER instances from colliding on port or vault files,
+// even when transitioning across AppData vs Portable directories on the same port.
+func CheckExistingOrHandoff(appDir, currentVersion string, targetPort int, forceReplace bool) (existingURL string, shouldExit bool, handedOff bool, err error) {
+	paths := []string{lockPath(appDir)}
+	gp := globalLockPathForPort(targetPort)
+	if gp != "" && filepath.Clean(gp) != filepath.Clean(lockPath(appDir)) {
+		paths = append(paths, gp)
+	}
+	for _, p := range paths {
+		u, exit, ho, e := checkSingleLockFile(p, currentVersion, forceReplace)
+		if exit || ho || e != nil {
+			return u, exit, ho, e
+		}
+	}
+	return "", false, false, nil
 }
 
 // LaunchSelfUpdateSwap writes a small Windows batch helper that waits for the current process to exit,

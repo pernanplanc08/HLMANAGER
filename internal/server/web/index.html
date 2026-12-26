@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HLMANAGER v2.7 — Portable Encrypted Multi-Client &amp; Multi-VPS Manager</title>
+  <title>HLMANAGER v2.8 — Bulletproof Portable &amp; Multi-VPS Manager</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -29,7 +29,7 @@
       </form>
 
       <div class="lock-meta">
-        <span>🔒 PBKDF2-HMAC-SHA256 (310k) &bull; AES-256-GCM &bull; v2.7</span>
+        <span>🔒 PBKDF2-HMAC-SHA256 (310k) &bull; AES-256-GCM &bull; v2.8</span>
       </div>
     </div>
   </div>
@@ -39,7 +39,7 @@
     <header class="topbar">
       <div class="top-left">
         <div class="brand-emblem">HL</div>
-        <span class="brand-title">HLMANAGER <b>2.7</b></span>
+        <span class="brand-title">HLMANAGER <b>2.8</b></span>
         <span class="divider">|</span>
         <div class="sys-strip">
           <span id="topSysCpu">CPU 0%</span>
@@ -170,11 +170,14 @@
     <section id="remoteCtrlBar" class="remote-ctrl-bar hidden">
       <span id="remoteCtrlTitle" style="font-size:12.5px; font-weight:700">Remote VPS</span>
       <div class="row-gap" style="flex-wrap:wrap">
-        <button class="btn-xs play" onclick="sendRemoteCmd('trim_ram')">Remote Trim RAM</button>
-        <button class="btn-xs" onclick="sendRemoteCmd('ghost_on')">Remote Ghost AFK</button>
-        <button class="btn-xs" onclick="sendRemoteCmd('ghost_off')">Remote Wake</button>
-        <button class="btn-xs" onclick="sendRemoteCmd('check_all')">Remote Cek Cookie</button>
-        <button class="btn-xs danger" onclick="sendRemoteCmd('close_all')">Remote Close All</button>
+        <button class="btn-xs play" onclick="remoteLaunchSelected()">▶ Remote Launch (<span id="remoteSelCnt">0</span>)</button>
+        <button class="btn-xs" onclick="sendRemoteCmd('trim_ram')">Trim RAM</button>
+        <button class="btn-xs" onclick="sendRemoteCmd('ghost_on')">Ghost AFK</button>
+        <button class="btn-xs" onclick="sendRemoteCmd('ghost_off')">Wake</button>
+        <button class="btn-xs" onclick="sendRemoteCmd('check_all')">Cek Cookie</button>
+        <button class="btn-xs" onclick="openRemoteLogsModal()">📋 Log VPS</button>
+        <button class="btn-xs" onclick="actionSyncVaultToCurrentRemote()" title="Push file vault.enc.json terenkripsi AES-256-GCM ke VPS ini">🔐 Sync Vault (E2E)</button>
+        <button class="btn-xs danger" onclick="sendRemoteCmd('close_all')">Close All</button>
         <button class="btn-xs" onclick="actionRemoveCurrentRemoteNode()">Hapus Node</button>
       </div>
     </section>
@@ -202,7 +205,7 @@
         <button class="btn-xs play" onclick="actionLaunchSelected()">▶ Launch Terpilih</button>
         <button class="btn-xs" onclick="actionCheckAllCookies()">Cek Cookie</button>
         <button class="btn-xs" onclick="openMoveGroupModal()">Pindah Grup</button>
-        <button class="btn-xs" onclick="actionBulkEditNote()">Ubah Note</button>
+        <button class="btn-xs" onclick="openEditNoteModal(null)">Ubah Note</button>
         <button class="btn-xs" onclick="actionExportCookies()">Export</button>
         <button class="btn-xs danger" onclick="actionRemoveSelected()">Hapus</button>
         <button class="btn-xs" onclick="clearAllSelections()">Batal Pilih</button>
@@ -226,12 +229,20 @@
             <tr>
               <th class="col-cb"><input type="checkbox" id="cbSelectAll" onchange="toggleSelectAll(this.checked)" /></th>
               <th class="col-num">#</th>
-              <th class="col-user">USERNAME</th>
-              <th class="col-status">STATUS</th>
+              <th class="col-user th-sort" onclick="cycleSort('username')" title="Klik untuk urutkan Username A-Z / Z-A">USERNAME <span id="sortIndUser"></span></th>
+              <th class="col-status th-sort" onclick="cycleSort('status')" title="Klik untuk urutkan Status">STATUS <span id="sortIndStatus"></span></th>
               <th class="col-desc">
                 <div class="desc-head">
                   <span>DESCRIPTION</span>
                   <div class="filter-bar">
+                    <select id="tableSortSelect" class="sort-select" onchange="setSortMode(this.value)" title="Urutkan baris tabel">
+                      <option value="default">Urut: Default</option>
+                      <option value="username_asc">Username A→Z</option>
+                      <option value="username_desc">Username Z→A</option>
+                      <option value="ram_desc">RAM Tertinggi</option>
+                      <option value="uptime_desc">Uptime Terlama</option>
+                      <option value="rate_desc">Currency/jam Tertinggi</option>
+                    </select>
                     <span id="bulkFilterPill" class="filter-pill cyan-pill hidden" onclick="clearBulkFilter()"></span>
                     <span id="activeFilterPill" class="filter-pill hidden" onclick="toggleFilter('all')"></span>
                     <span class="total-pill">Total: <b id="cntTotal">0</b> &bull; Terpilih: <b id="cntSelected">0</b></span>
@@ -332,7 +343,7 @@
   <div id="modalOptimizer" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalOptimizer')">
     <div class="modal-card lg">
       <div class="modal-head">
-        <h3>HLMANAGER v2.7 — Optimizer, Multi-VPS &amp; System Control</h3>
+        <h3>HLMANAGER v2.8 — Optimizer, Multi-VPS &amp; System Control</h3>
         <button class="icon-btn" onclick="closeModal('modalOptimizer')">&times;</button>
       </div>
 
@@ -591,6 +602,7 @@
               <div class="row-gap" style="flex-wrap:wrap">
                 <button class="bar-btn danger-outline" onclick="actionLockVault()">🔒 Kunci Brankas</button>
                 <button class="bar-btn ghost" onclick="actionCleanDeadCookies()">🧹 Hapus Semua Dead Cookie</button>
+                <button class="bar-btn ghost" onclick="actionCleanDuplicates()">🧹 Hapus Akun Duplikat</button>
               </div>
             </div>
           </div>
@@ -650,30 +662,43 @@
 
             <div class="subcard">
               <h4>⬆ Seamless Update (Anti Bentrok / Tanpa Tutup Roblox)</h4>
-              <p class="muted">Versi aktif: <b id="lblAppVersion">v2.7.0</b>. Jika kamu membuka versi baru, HLMANAGER otomatis melakukan <i>handoff</i> halus ke versi baru tanpa mematikan Roblox yang sedang jalan.</p>
+              <p class="muted">Versi aktif: <b id="lblAppVersion">v2.8.0</b>. Jika kamu membuka versi baru (termasuk migrasi dari AppData ke Portable), HLMANAGER otomatis melakukan <i>handoff</i> halus tanpa mematikan Roblox yang sedang jalan.</p>
               <div class="field-group mt-10">
-                <label class="field-lbl">GitHub Token Read-Only (opsional untuk cek rilis repo Private)</label>
+                <label class="field-lbl">GitHub Token Read-Only (opsional untuk cek &amp; 1-Click Update repo Private)</label>
                 <input type="password" id="cfgGhToken" placeholder="ghp_... (opsional — atau gunakan Update Offline di bawah)" />
               </div>
               <div class="row-gap mt-10" style="flex-wrap:wrap">
                 <button class="bar-btn compact" onclick="actionCheckUpdate()">🔍 Cek Update GitHub</button>
-                <button class="bar-btn compact launch-btn" onclick="triggerOfflineUpdateFile()">⬆ Update Offline (Pilih .exe Baru)</button>
+                <button id="btnOnlineAutoUpdate" class="bar-btn compact launch-btn hidden" onclick="actionDownloadOnlineUpdate()">⬇ Download &amp; Update Otomatis (SHA-256)</button>
+                <button class="bar-btn compact" onclick="triggerOfflineUpdateFile()">⬆ Update Offline (.exe)</button>
                 <input type="file" id="offlineUpdateFile" accept=".exe" class="hidden" onchange="handleOfflineUpdateFile(this)" />
               </div>
               <p id="lblUpdateResult" class="muted mt-10"></p>
 
               <hr class="sep" />
-              <h4>🔔 Notifikasi Webhook (Discord)</h4>
+              <h4>🔔 Notifikasi Real-Time (Discord &amp; Telegram Bot)</h4>
               <div class="field-group mt-10">
                 <label class="field-lbl">Discord Webhook URL (opsional)</label>
                 <input type="text" id="cfgDiscordWebhook" placeholder="https://discord.com/api/webhooks/..." />
               </div>
               <div class="row-2 mt-10">
+                <div>
+                  <label class="field-lbl">Telegram Bot Token (opsional)</label>
+                  <input type="password" id="cfgTgToken" placeholder="123456:ABC-DEF..." />
+                </div>
+                <div>
+                  <label class="field-lbl">Telegram Chat ID</label>
+                  <input type="text" id="cfgTgChatId" placeholder="-100123456789 atau ID user" />
+                </div>
+              </div>
+              <div class="row-2 mt-10">
                 <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgNotifyDead" checked /> <span>Alert Dead Cookie</span></label>
+                <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgNotifyDisconnect" /> <span>Alert Disconnect / Kicked</span></label>
+                <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgNotifyHighRam" /> <span>Alert Commit RAM &ge; 90%</span></label>
                 <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgNotifyNodeOff" checked /> <span>Alert VPS Offline</span></label>
               </div>
               <div class="row-gap mt-10">
-                <button class="bar-btn compact" onclick="saveNotifyConfig()">Simpan Webhook</button>
+                <button class="bar-btn compact" onclick="saveNotifyConfig()">Simpan Notifikasi</button>
                 <button class="bar-btn compact ghost" onclick="testNotifyWebhook()">Tes Kirim Notif</button>
               </div>
             </div>
@@ -701,7 +726,11 @@
               </div>
               <label class="check-row mt-10">
                 <input type="checkbox" id="cfgAutoRejoin" onchange="submitAutoRejoinSetting()" />
-                <span><b>Auto-Rejoin Watchdog</b> — launch ulang otomatis jika akun crash/disconnect &gt;20 dtk (nonaktif jika ditutup manual)</span>
+                <span><b>Auto-Rejoin Watchdog</b> — launch ulang otomatis jika akun crash/disconnect &gt;20 dtk (target Place/Job disimpan permanen)</span>
+              </label>
+              <label class="check-row mt-10">
+                <input type="checkbox" id="cfgAutoRecycleLeak" />
+                <span><b>Auto-Recycle Anti-Memory-Leak</b> — restart client otomatis jika RAM melewati Leak Limit MB (butuh Auto-Rejoin ON &amp; Leak Limit &gt; 0)</span>
               </label>
               <div class="row-gap mt-10">
                 <button class="bar-btn launch-btn" onclick="saveConfig(false)">Simpan Pengaturan Wave</button>
@@ -910,6 +939,73 @@
           <button type="submit" class="bar-btn launch-btn">Konfirmasi &amp; Export</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL 8: REPLACE COOKIE (DARK MODE) -->
+  <div id="modalReplaceCookie" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalReplaceCookie')">
+    <div class="modal-card sm">
+      <div class="modal-head">
+        <h3>🔑 Ganti Cookie: <span id="replaceCookieUser">-</span></h3>
+        <button class="icon-btn" onclick="closeModal('modalReplaceCookie')">&times;</button>
+      </div>
+      <form onsubmit="submitReplaceCookie(event)">
+        <div class="modal-body">
+          <input type="hidden" id="replaceCookieAccId" />
+          <p class="muted">Ganti cookie <code>.ROBLOSECURITY</code> baru tanpa menghapus Note, Grup, atau riwayat akun.</p>
+          <div class="field-group mt-10">
+            <label class="field-lbl">Cookie .ROBLOSECURITY Baru</label>
+            <textarea id="replaceCookieInput" rows="4" placeholder="_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_..." required></textarea>
+          </div>
+          <label class="check-row mt-10">
+            <input type="checkbox" id="replaceCookieVerify" checked />
+            <span>Verifikasi otomatis ke Roblox API setelah diganti</span>
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="bar-btn ghost" onclick="closeModal('modalReplaceCookie')">Batal</button>
+          <button type="submit" class="bar-btn launch-btn">Simpan Cookie Baru</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 9: EDIT NOTE (SINGLE & BULK, DARK MODE) -->
+  <div id="modalEditNote" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalEditNote')">
+    <div class="modal-card sm">
+      <div class="modal-head">
+        <h3 id="editNoteTitle">Ubah Catatan Akun</h3>
+        <button class="icon-btn" onclick="closeModal('modalEditNote')">&times;</button>
+      </div>
+      <form onsubmit="submitEditNote(event)">
+        <div class="modal-body">
+          <div class="field-group">
+            <label class="field-lbl">Catatan / Label Akun (kosongkan untuk hapus label)</label>
+            <input type="text" id="editNoteInput" placeholder="Contoh: Farm Blox Fruits / Alt Slot 1..." />
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="bar-btn ghost" onclick="closeModal('modalEditNote')">Batal</button>
+          <button type="submit" class="bar-btn launch-btn">Simpan Catatan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 10: REMOTE VPS LIVE LOG VIEWER -->
+  <div id="modalRemoteLogs" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalRemoteLogs')">
+    <div class="modal-card md">
+      <div class="modal-head">
+        <h3 id="remoteLogsTitle">📋 Live Log Remote VPS</h3>
+        <button class="icon-btn" onclick="closeModal('modalRemoteLogs')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-bottom:8px">Menampilkan hingga 25 baris log aktivitas terbaru dari Worker VPS ini (diperbarui tiap ~4 detik lewat heartbeat).</p>
+        <div id="remoteLogsBox" class="log-box" style="max-height:360px"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="bar-btn ghost" onclick="closeModal('modalRemoteLogs')">Tutup</button>
+      </div>
     </div>
   </div>
 
