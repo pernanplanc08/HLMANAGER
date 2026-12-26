@@ -45,6 +45,7 @@ type Config struct {
 	DefaultPlaceID  string `json:"defaultPlaceId"`
 	DefaultJobID    string `json:"defaultJobId"`
 	TelemetryFolder string `json:"telemetryFolder"`
+	AutoLockMinutes int    `json:"autoLockMinutes"` // 0 = disabled
 }
 
 func Default() Config {

@@ -23,6 +23,7 @@ import (
 	"roscale64/internal/mutex"
 	"roscale64/internal/optimizer"
 	"roscale64/internal/telemetry"
+	"roscale64/internal/vaultcrypto"
 	"roscale64/internal/winapi"
 )
 
@@ -35,7 +36,8 @@ type AccountRecord struct {
 	UserID      int64  `json:"userId,omitempty"`
 	Group       string `json:"group,omitempty"`
 	Note        string `json:"note,omitempty"`
-	CookieEnc   string `json:"cookieEnc"`
+	CookiePlain string `json:"cookiePlain,omitempty"` // Stored ONLY inside AES-256-GCM encrypted vault.enc.json
+	CookieEnc   string `json:"cookieEnc,omitempty"`   // Legacy v2.4 DPAPI field (migrated on first setup)
 	CookieHash  string `json:"cookieHash"`
 	BaseStatus  string `json:"baseStatus"` // "active", "warning", "dead", "unchecked"
 	LastChecked string `json:"lastChecked,omitempty"`
@@ -104,19 +106,24 @@ type runtimeBinding struct {
 }
 
 type Vault struct {
-	path       string
+	path       string // Legacy v2.4 DPAPI accounts-vault.json
+	encPath    string // v2.5+ AES-256-GCM encrypted vault.enc.json
 	bindPath   string
-	groupsPath string
+	groupsPath string // Legacy v2.4 account-groups.json
 	store      *config.Store
 	engine     *optimizer.Engine
 	holder     *mutex.Holder
 	tele       *telemetry.Manager
 	http       *http.Client
 
-	mu       sync.Mutex
-	records  []AccountRecord
-	groups   []GroupRecord
-	bindings map[string]*runtimeBinding // accountID -> bound PID
+	mu             sync.Mutex
+	cryptoSess     *vaultcrypto.DerivedSession
+	failedAttempts int
+	backoffUntil   time.Time
+	lastActivity   time.Time
+	records        []AccountRecord
+	groups         []GroupRecord
+	bindings       map[string]*runtimeBinding // accountID -> bound PID
 
 	waveMu     sync.Mutex
 	wave       DirectWaveStatus
@@ -133,6 +140,7 @@ type Vault struct {
 func NewVault(appDir string, store *config.Store, engine *optimizer.Engine, holder *mutex.Holder) *Vault {
 	v := &Vault{
 		path:          filepath.Join(appDir, "accounts-vault.json"),
+		encPath:       filepath.Join(appDir, "vault.enc.json"),
 		bindPath:      filepath.Join(appDir, "runtime-bindings.json"),
 		groupsPath:    filepath.Join(appDir, "account-groups.json"),
 		store:         store,
@@ -143,8 +151,7 @@ func NewVault(appDir string, store *config.Store, engine *optimizer.Engine, hold
 		authCheckURL:  "https://users.roblox.com/v1/users/authenticated",
 		authTicketURL: "https://auth.roblox.com/v1/authentication-ticket",
 	}
-	_ = v.load()
-	_ = v.loadGroups()
+	// Vault starts LOCKED until user enters local passcode via SetupPasscode() or Unlock().
 	_ = v.loadBindings()
 	return v
 }
@@ -176,30 +183,8 @@ func (v *Vault) saveBindingsLocked() {
 	}
 }
 
-func (v *Vault) load() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	b, err := os.ReadFile(v.path)
-	if err != nil {
-		return err
-	}
-	var recs []AccountRecord
-	if err := json.Unmarshal(b, &recs); err != nil {
-		return err
-	}
-	v.records = recs
-	return nil
-}
-
 func (v *Vault) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(v.path), 0o755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(v.records, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(v.path, b, 0o600)
+	return v.saveEncryptedLocked()
 }
 
 func newID() string {
@@ -278,16 +263,14 @@ func (v *Vault) ImportCookies(rawText string, defaultNote string, defaultGroup s
 			res.Invalid++
 			continue
 		}
-
-		enc, err := winapi.DPAPIEncrypt([]byte(cookie))
-		if err != nil {
-			res.Invalid++
-			res.Messages = append(res.Messages, "DPAPI error: "+err.Error())
-			continue
-		}
 		cHash := hashCookie(cookie)
 
 		v.mu.Lock()
+		if v.cryptoSess == nil {
+			v.mu.Unlock()
+			res.Messages = append(res.Messages, "brankas terkunci")
+			return res
+		}
 		existingIdx := -1
 		for i, r := range v.records {
 			if r.CookieHash == cHash {
@@ -296,7 +279,8 @@ func (v *Vault) ImportCookies(rawText string, defaultNote string, defaultGroup s
 			}
 		}
 		if existingIdx >= 0 {
-			v.records[existingIdx].CookieEnc = enc
+			v.records[existingIdx].CookiePlain = cookie
+			v.records[existingIdx].CookieEnc = ""
 			if defaultNote != "" {
 				v.records[existingIdx].Note = defaultNote
 			}
@@ -316,14 +300,14 @@ func (v *Vault) ImportCookies(rawText string, defaultNote string, defaultGroup s
 			username = "Account-" + cHash[:6]
 		}
 		rec := AccountRecord{
-			ID:         newID(),
-			Username:   username,
-			Group:      defaultGroup,
-			Note:       defaultNote,
-			CookieEnc:  enc,
-			CookieHash: cHash,
-			BaseStatus: "unchecked",
-			AddedAt:    time.Now().Format("2006-01-02 15:04"),
+			ID:          newID(),
+			Username:    username,
+			Group:       defaultGroup,
+			Note:        defaultNote,
+			CookiePlain: cookie,
+			CookieHash:  cHash,
+			BaseStatus:  "unchecked",
+			AddedAt:     time.Now().Format("2006-01-02 15:04"),
 		}
 		v.records = append(v.records, rec)
 		_ = v.saveLocked()
@@ -396,11 +380,16 @@ func (v *Vault) ExportCookies(ids []string, onlyValid bool) (string, int) {
 		if onlyValid && r.BaseStatus == "dead" {
 			continue
 		}
-		plain, err := winapi.DPAPIDecrypt(r.CookieEnc)
-		if err != nil || len(plain) == 0 {
+		tok := r.CookiePlain
+		if tok == "" && r.CookieEnc != "" {
+			if plain, err := winapi.DPAPIDecrypt(r.CookieEnc); err == nil {
+				tok = string(plain)
+			}
+		}
+		if tok == "" {
 			continue
 		}
-		out = append(out, string(plain))
+		out = append(out, tok)
 	}
 	return strings.Join(out, "\n"), len(out)
 }
@@ -408,13 +397,22 @@ func (v *Vault) ExportCookies(ids []string, onlyValid bool) (string, int) {
 func (v *Vault) getDecryptedCookie(id string) (AccountRecord, string, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.cryptoSess == nil {
+		return AccountRecord{}, "", fmt.Errorf("brankas terkunci")
+	}
 	for _, r := range v.records {
 		if r.ID == id {
-			plain, err := winapi.DPAPIDecrypt(r.CookieEnc)
-			if err != nil {
-				return r, "", fmt.Errorf("gagal dekripsi cookie DPAPI: %v", err)
+			if r.CookiePlain != "" {
+				return r, r.CookiePlain, nil
 			}
-			return r, string(plain), nil
+			if r.CookieEnc != "" {
+				plain, err := winapi.DPAPIDecrypt(r.CookieEnc)
+				if err != nil {
+					return r, "", fmt.Errorf("gagal dekripsi cookie DPAPI: %v", err)
+				}
+				return r, string(plain), nil
+			}
+			return r, "", fmt.Errorf("cookie kosong")
 		}
 	}
 	return AccountRecord{}, "", fmt.Errorf("akun tidak ditemukan")
@@ -614,6 +612,10 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
+
+	if v.cryptoSess == nil {
+		return []AccountView{}, SummaryCounts{}
+	}
 
 	// Track which PIDs are already bound to live accounts
 	usedPIDs := make(map[uint32]bool)

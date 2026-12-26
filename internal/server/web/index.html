@@ -3,16 +3,43 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RoScale64 2.4 — Cookie Multi-Client Manager &amp; Optimizer</title>
+  <title>HLMANAGER (RoScale64 2.5) — Encrypted Multi-Client Manager</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
+  <!-- FULL-SCREEN VAULT LOCK / FIRST-TIME SETUP OVERLAY -->
+  <div id="vaultLockScreen" class="lock-overlay">
+    <div class="lock-card">
+      <div class="lock-logo">R64</div>
+      <h2 id="lockTitle">Brankas Terkunci</h2>
+      <p id="lockSubtitle" class="muted">Masukkan kode enkripsi lokal untuk membuka brankas cookie.</p>
+      <div id="lockMigrateBanner" class="lock-migrate hidden"></div>
+
+      <form id="lockForm" onsubmit="submitVaultLockForm(event)">
+        <div class="field-group">
+          <label class="field-lbl" id="lockPassLabel">Kode Enkripsi Lokal</label>
+          <input type="password" id="lockPassInput" autocomplete="off" placeholder="Masukkan kode enkripsi (min. 4 karakter)..." required />
+        </div>
+        <div id="lockConfirmWrap" class="field-group hidden">
+          <label class="field-lbl">Konfirmasi Kode Enkripsi</label>
+          <input type="password" id="lockPassConfirm" autocomplete="off" placeholder="Ketik ulang kode enkripsi..." />
+        </div>
+        <div id="lockError" class="lock-error hidden"></div>
+        <button type="submit" id="lockSubmitBtn" class="bar-btn launch-btn full-btn mt-12">Buka Brankas</button>
+      </form>
+
+      <div class="lock-meta">
+        <span>🔒 PBKDF2-HMAC-SHA256 (310k) &bull; AES-256-GCM</span>
+      </div>
+    </div>
+  </div>
+
   <div class="shell">
     <!-- TOP HEADER BAR -->
     <header class="topbar">
       <div class="top-left">
-        <div class="brand-emblem">R64</div>
-        <span class="brand-title">RoScale64 <b>2.4</b></span>
+        <div class="brand-emblem">HL</div>
+        <span class="brand-title">HLMANAGER <b>2.5</b></span>
         <span class="divider">|</span>
         <div class="sys-strip">
           <span id="topSysCpu">CPU 0%</span>
@@ -30,12 +57,17 @@
         <span id="badgeAdmin" class="mini-pill warn" onclick="actionRestartAdmin()" title="Klik untuk Restart sebagai Administrator (Kernel RAM & Pagefile)">User Mode</span>
         <div class="search-box">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <input type="text" id="searchInput" placeholder="Cari username / catatan..." oninput="renderAccountsTable()" />
+          <input type="text" id="searchInput" placeholder="Cari username / ID / note..." oninput="renderAccountsTable()" />
+          <button class="search-clear" onclick="clearSingleSearch()" title="Bersihkan pencarian">&times;</button>
         </div>
+        <button class="grp-action-btn primary" onclick="openBulkSearchModal()" title="Cari banyak username sekaligus (Bulk Search)">Bulk Search</button>
+        <button class="icon-btn" onclick="actionLockVault()" title="Kunci Brankas Sekarang (Hapus kunci dari RAM)">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </button>
         <button class="icon-btn" onclick="openModal('modalOptimizer', 'opt-logs')" title="Log Aktivitas">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
         </button>
-        <button class="icon-btn" onclick="openModal('modalOptimizer', 'opt-cpu')" title="Pengaturan Optimizer & Sistem">
+        <button class="icon-btn" onclick="openModal('modalOptimizer', 'opt-cpu')" title="Pengaturan Optimizer, Keamanan & Sistem">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
       </div>
@@ -144,6 +176,7 @@
                 <div class="desc-head">
                   <span>DESCRIPTION</span>
                   <div class="filter-bar">
+                    <span id="bulkFilterPill" class="filter-pill cyan-pill hidden" onclick="clearBulkFilter()"></span>
                     <span id="activeFilterPill" class="filter-pill hidden" onclick="toggleFilter('all')"></span>
                     <span class="total-pill">Total: <b id="cntTotal">0</b> &bull; Terpilih: <b id="cntSelected">0</b></span>
                   </div>
@@ -251,8 +284,9 @@
         <button class="m-tab active" data-mtab="opt-cpu" onclick="switchModalTab('opt-cpu')">CPU &amp; RAM Optimizer</button>
         <button class="m-tab" data-mtab="opt-gfx" onclick="switchModalTab('opt-gfx')">Window, Grafik &amp; GPU</button>
         <button class="m-tab" data-mtab="opt-tele" onclick="switchModalTab('opt-tele')">Deskripsi &amp; Telemetry</button>
-        <button class="m-tab" data-mtab="opt-sys" onclick="switchModalTab('opt-sys')">Wave-Launch, Mutex &amp; Pagefile</button>
-        <button class="m-tab" data-mtab="opt-logs" onclick="switchModalTab('opt-logs')">Log &amp; Proses Aktif</button>
+        <button class="m-tab" data-mtab="opt-sec" onclick="switchModalTab('opt-sec')">🔒 Keamanan &amp; Enkripsi</button>
+        <button class="m-tab" data-mtab="opt-sys" onclick="switchModalTab('opt-sys')">Wave-Launch &amp; Pagefile</button>
+        <button class="m-tab" data-mtab="opt-logs" onclick="switchModalTab('opt-logs')">Log &amp; Proses</button>
       </div>
 
       <div class="modal-body scroll-body">
@@ -439,6 +473,49 @@
           </div>
         </div>
 
+        <!-- SUBTAB KEAMANAN & ENKRIPSI -->
+        <div id="opt-sec" class="m-panel">
+          <div class="grid-2">
+            <div class="subcard">
+              <h4>Ubah Kode Enkripsi Lokal (AES-256-GCM)</h4>
+              <p class="muted">Mengubah passcode akan membuat <i>salt</i> acak baru dan mengenkripsi ulang seluruh brankas <code>vault.enc.json</code>.</p>
+              <div class="field-group mt-10">
+                <label class="field-lbl">Kode Enkripsi Lama</label>
+                <input type="password" id="secOldPass" placeholder="Masukkan kode lama..." />
+              </div>
+              <div class="field-group">
+                <label class="field-lbl">Kode Enkripsi Baru (min. 4 karakter)</label>
+                <input type="password" id="secNewPass" placeholder="Masukkan kode baru..." />
+              </div>
+              <div class="field-group">
+                <label class="field-lbl">Konfirmasi Kode Baru</label>
+                <input type="password" id="secNewPassConfirm" placeholder="Ketik ulang kode baru..." />
+              </div>
+              <div class="row-gap mt-10">
+                <button class="bar-btn launch-btn" onclick="submitChangePasscode()">Simpan Kode Baru</button>
+              </div>
+            </div>
+
+            <div class="subcard">
+              <h4>Status Enkripsi &amp; Auto-Lock</h4>
+              <p class="muted">Algoritma: <b id="lblCipherInfo">PBKDF2-HMAC-SHA256 (310k) + AES-256-GCM</b></p>
+              <p class="muted mt-10">File brankas: <code>%LOCALAPPDATA%\RoScale64\vault.enc.json</code> (Portable Encrypted — bisa di-backup ke PC lain dan hanya bisa dibuka dengan passcode kamu).</p>
+              <div class="field-group mt-10">
+                <label class="field-lbl">Auto-Lock Otomatis Saat Idle</label>
+                <select id="secAutoLockMin" onchange="submitAutoLockSetting()">
+                  <option value="0">Mati (Kunci manual)</option>
+                  <option value="10">10 Menit</option>
+                  <option value="15">15 Menit</option>
+                  <option value="30">30 Menit</option>
+                  <option value="60">60 Menit</option>
+                </select>
+              </div>
+              <hr class="sep" />
+              <button class="bar-btn danger-outline" onclick="actionLockVault()">🔒 Kunci Brankas Sekarang</button>
+            </div>
+          </div>
+        </div>
+
         <!-- SUBTAB C: WAVE-LAUNCH, MUTEX & PAGEFILE -->
         <div id="opt-sys" class="m-panel">
           <div class="grid-2">
@@ -585,6 +662,70 @@
         <button class="bar-btn ghost" onclick="closeModal('modalMoveGroup')">Batal</button>
         <button class="bar-btn launch-btn" onclick="submitMoveGroup()">Pindahkan</button>
       </div>
+    </div>
+  </div>
+
+  <!-- MODAL 6: BULK USERNAME SEARCH -->
+  <div id="modalBulkSearch" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalBulkSearch')">
+    <div class="modal-card md">
+      <div class="modal-head">
+        <h3>Bulk Username Search (Cari Banyak Akun Sekaligus)</h3>
+        <button class="icon-btn" onclick="closeModal('modalBulkSearch')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Tempel daftar username (dipisah <b>baris baru</b>, <b>koma</b>, atau <b>spasi</b>; format <code>username:password</code> juga otomatis dibaca username-nya).</p>
+        <textarea id="bulkSearchInput" rows="6" class="mt-10" placeholder="hardlinegame14837&#10;hardlinegame38990&#10;hardlinegamejdiu"></textarea>
+        <div class="row-gap mt-10" style="justify-content:space-between">
+          <div class="row-gap">
+            <label class="check-row" style="margin-top:0"><input type="radio" name="bulkMode" value="exact" checked /> <span>Exact Match (Persis)</span></label>
+            <label class="check-row" style="margin-top:0"><input type="radio" name="bulkMode" value="contains" /> <span>Contains (Mengandung kata)</span></label>
+          </div>
+          <button class="bar-btn launch-btn" onclick="runBulkSearch()">Cari Sekarang</button>
+        </div>
+
+        <div id="bulkSearchResults" class="bulk-res hidden mt-12">
+          <div class="bulk-summary">
+            <span class="mini-pill ok">Ditemukan: <b id="bulkFoundCnt">0</b></span>
+            <span class="mini-pill warn">Tidak Ditemukan: <b id="bulkMissingCnt">0</b></span>
+            <span class="muted">dari <b id="bulkTotalQ">0</b> query unik</span>
+          </div>
+          <div id="bulkMissingWrap" class="mt-10 hidden">
+            <div class="row-gap" style="justify-content:space-between; margin-bottom:4px">
+              <span class="field-lbl" style="margin:0">Username Tidak Ditemukan di Brankas:</span>
+              <button class="btn-xs" onclick="copyBulkMissing()">Salin Daftar Missing</button>
+            </div>
+            <textarea id="bulkMissingBox" rows="3" readonly></textarea>
+          </div>
+          <div class="row-gap mt-12">
+            <button class="bar-btn launch-btn" onclick="applyBulkSearchFilter()">Filter Tabel (Tampilkan Hasil Saja)</button>
+            <button class="bar-btn" onclick="selectBulkMatched()">Centang Semua Hasil</button>
+            <button class="bar-btn ghost" onclick="clearBulkFilter(); closeModal('modalBulkSearch')">Reset Filter</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 7: EXPORT PASSCODE CONFIRMATION -->
+  <div id="modalExportAuth" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalExportAuth')">
+    <div class="modal-card sm">
+      <div class="modal-head">
+        <h3>Konfirmasi Export Cookie</h3>
+        <button class="icon-btn" onclick="closeModal('modalExportAuth')">&times;</button>
+      </div>
+      <form onsubmit="submitExportWithPasscode(event)">
+        <div class="modal-body">
+          <p class="muted">Demi keamanan, masukkan ulang <b>kode enkripsi lokal</b> untuk membuka dan mengekspor cookie plaintext.</p>
+          <div class="field-group mt-10">
+            <label class="field-lbl">Kode Enkripsi Lokal</label>
+            <input type="password" id="exportPassInput" autocomplete="off" placeholder="Masukkan kode enkripsi..." required />
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="bar-btn ghost" onclick="closeModal('modalExportAuth')">Batal</button>
+          <button type="submit" class="bar-btn launch-btn">Konfirmasi &amp; Export</button>
+        </div>
+      </form>
     </div>
   </div>
 

@@ -73,11 +73,12 @@ func main() {
 		}
 		return pids
 	})
-	engine.Log("info", "RoScale64 v2.4 aktif (Admin=%v, CPU Threads=%d, Hybrid=%v).",
+	engine.Log("info", "HLMANAGER (RoScale64) v2.5 aktif (Admin=%v, CPU Threads=%d, Hybrid=%v).",
 		winapi.IsAdmin(), engine.Snapshot().CpuTopology.TotalLogical, engine.Snapshot().CpuTopology.IsHybrid)
 
 	cleanup := func() {
 		vault.CancelWave()
+		vault.Lock()
 		bridge.CancelWave()
 		tele.Stop()
 		holder.Disable()

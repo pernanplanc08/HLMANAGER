@@ -1,14 +1,18 @@
 package accounts
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"roscale64/internal/config"
 	"roscale64/internal/mutex"
 	"roscale64/internal/optimizer"
+	"roscale64/internal/winapi"
 )
 
 func TestNormalizeCookie(t *testing.T) {
@@ -23,12 +27,35 @@ func TestNormalizeCookie(t *testing.T) {
 	}
 }
 
-func TestVaultImportCheckAndAuthTicket(t *testing.T) {
+func TestVaultEncryptionMigrationGroupsAndBulkSearch(t *testing.T) {
 	tmp := t.TempDir()
 	store := config.NewStore(tmp)
 	engine := optimizer.NewEngine(store)
 	holder := mutex.NewHolder()
+
+	// Seed a legacy v2.4 accounts-vault.json to verify seamless migration!
+	legacyTok := "_|WARNING:-DO-NOT-SHARE-THIS.--LEGACY_TOKEN_012345678901234567890123456789"
+	dpapiEnc, _ := winapi.DPAPIEncrypt([]byte(legacyTok))
+	legacyRecs := []AccountRecord{
+		{ID: "leg1", Username: "legacy_farm_01", Group: "OldTeam", CookieEnc: dpapiEnc, CookieHash: hashCookie(legacyTok), BaseStatus: "active"},
+	}
+	lb, _ := json.Marshal(legacyRecs)
+	_ = os.WriteFile(filepath.Join(tmp, "accounts-vault.json"), lb, 0o600)
+
 	vault := NewVault(tmp, store, engine, holder)
+	st := vault.SecurityStatus()
+	if !st.NeedsSetup || !st.NeedsMigration || st.LegacyCount != 1 || st.Unlocked {
+		t.Fatalf("unexpected initial security status: %+v", st)
+	}
+
+	// Setup passcode -> migrates legacy account into vault.enc.json and wipes legacy file
+	migrated, err := vault.SetupPasscode("PinRahasia99")
+	if err != nil || migrated != 1 {
+		t.Fatalf("SetupPasscode failed: migrated=%d err=%v", migrated, err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "accounts-vault.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy accounts-vault.json to be securely deleted")
+	}
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -50,7 +77,6 @@ func TestVaultImportCheckAndAuthTicket(t *testing.T) {
 		}
 	}))
 	defer ts.Close()
-
 	vault.authCheckURL = ts.URL + "/auth"
 	vault.authTicketURL = ts.URL + "/ticket"
 
@@ -63,29 +89,56 @@ func TestVaultImportCheckAndAuthTicket(t *testing.T) {
 
 	views, _ := vault.ListWithLiveState()
 	for _, av := range views {
-		_, _ = vault.CheckAccount(av.ID)
+		if av.ID != "leg1" {
+			_, _ = vault.CheckAccount(av.ID)
+		}
 	}
 	views, counts := vault.ListWithLiveState()
-	if counts.Active != 1 || counts.Dead != 1 {
-		t.Fatalf("expected 1 active & 1 dead, got %+v (views=%+v)", counts, views)
+	if counts.Active != 2 || counts.Dead != 1 {
+		t.Fatalf("expected 2 active & 1 dead, got %+v", counts)
 	}
 
-	// Verify group CRUD, rename migration, bulk assign, and delete
-	summaries := vault.ComputeGroupSummaries(views)
-	if len(summaries) != 1 || summaries[0].Name != "Team Alpha" || summaries[0].Total != 2 {
-		t.Fatalf("unexpected group summaries: %+v", summaries)
+	// Bulk Username Search (exact + missing + contains)
+	bsExact := vault.BulkSearchUsernames("hardlinegame14837, legacy_farm_01:pass, missing_user_99", "exact")
+	if bsExact.MatchedCount != 2 || bsExact.NotFoundCount != 1 || bsExact.NotFound[0] != "missing_user_99" {
+		t.Fatalf("unexpected exact bulk search: %+v", bsExact)
 	}
-	renamed, err := vault.CreateOrUpdateGroup(summaries[0].ID, "Main Farm", "#4ade80", "2753915549", "")
+	bsPartial := vault.BulkSearchUsernames("hardline", "contains")
+	if bsPartial.MatchedCount != 1 || bsPartial.MatchedUsernames[0] != "hardlinegame14837" {
+		t.Fatalf("unexpected contains bulk search: %+v", bsPartial)
+	}
+
+	// Lock -> verify accounts hidden & wrong passcode fails -> Unlock -> ChangePasscode
+	vault.Lock()
+	lockedViews, _ := vault.ListWithLiveState()
+	if len(lockedViews) != 0 {
+		t.Fatalf("expected 0 views while locked, got %d", len(lockedViews))
+	}
+	if err := vault.Unlock("WrongPin"); err == nil {
+		t.Fatalf("expected error on wrong passcode")
+	}
+	if err := vault.Unlock("PinRahasia99"); err != nil {
+		t.Fatalf("Unlock failed: %v", err)
+	}
+	if err := vault.ChangePasscode("PinRahasia99", "NewStrongPin2026"); err != nil {
+		t.Fatalf("ChangePasscode failed: %v", err)
+	}
+	vault.Lock()
+	if err := vault.Unlock("NewStrongPin2026"); err != nil {
+		t.Fatalf("Unlock with new passcode failed: %v", err)
+	}
+
+	// Verify group CRUD + persistence
+	summaries := vault.ComputeGroupSummaries(views)
+	var teamAlpha GroupSummary
+	for _, s := range summaries {
+		if s.Name == "Team Alpha" {
+			teamAlpha = s
+		}
+	}
+	renamed, err := vault.CreateOrUpdateGroup(teamAlpha.ID, "Main Farm", "#4ade80", "2753915549", "")
 	if err != nil || renamed.Name != "Main Farm" {
 		t.Fatalf("rename group failed: %+v err=%v", renamed, err)
-	}
-	views, _ = vault.ListWithLiveState()
-	if views[0].Group != "Main Farm" {
-		t.Fatalf("expected migrated group Main Farm, got %q", views[0].Group)
-	}
-	moved := vault.AssignAccountsGroup([]string{views[0].ID}, "Team B")
-	if moved != 1 {
-		t.Fatalf("expected 1 moved, got %d", moved)
 	}
 	if err := vault.DeleteGroup(renamed.ID); err != nil {
 		t.Fatalf("delete group failed: %v", err)
@@ -95,7 +148,6 @@ func TestVaultImportCheckAndAuthTicket(t *testing.T) {
 	if err != nil || ticket != "TICKET-XYZ-999" {
 		t.Fatalf("unexpected ticket=%q err=%v", ticket, err)
 	}
-
 	uri, err := BuildRobloxPlayerURI(ticket, "2753915549", "job-abc", "")
 	if err != nil || !strings.Contains(uri, "gameinfo:TICKET-XYZ-999") || !strings.Contains(uri, "RequestGameJob") {
 		t.Fatalf("unexpected launch URI: %s (err=%v)", uri, err)

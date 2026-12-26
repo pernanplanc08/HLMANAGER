@@ -72,19 +72,126 @@ func decodeJSON(r *http.Request, dst any) error {
 	return json.NewDecoder(r.Body).Decode(dst)
 }
 
+func (s *Server) requireUnlocked(w http.ResponseWriter) bool {
+	s.vault.CheckAutoLock()
+	if !s.vault.IsUnlocked() {
+		writeJSON(w, http.StatusLocked, map[string]any{
+			"ok":     false,
+			"locked": true,
+			"error":  "Brankas terkunci. Masukkan kode enkripsi lokal terlebih dahulu.",
+		})
+		return false
+	}
+	s.vault.TouchActivity()
+	return true
+}
+
 func (s *Server) registerRoutes() {
 	// Static Web UI
 	sub, _ := fs.Sub(webFS, "web")
 	fileServer := http.FileServer(http.FS(sub))
 	s.mux.Handle("/", fileServer)
 
+	// Vault Security Routes (always accessible so user can setup/unlock)
+	s.mux.HandleFunc("/api/vault/status", func(w http.ResponseWriter, r *http.Request) {
+		s.vault.CheckAutoLock()
+		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus()})
+	})
+
+	s.mux.HandleFunc("/api/vault/setup", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Passcode string `json:"passcode"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		migrated, err := s.vault.SetupPasscode(body.Passcode)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "migrated": migrated, "security": s.vault.SecurityStatus()})
+	})
+
+	s.mux.HandleFunc("/api/vault/unlock", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Passcode string `json:"passcode"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.vault.Unlock(body.Passcode); err != nil {
+			writeJSON(w, 401, map[string]any{"ok": false, "error": err.Error(), "security": s.vault.SecurityStatus()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus()})
+	})
+
+	s.mux.HandleFunc("/api/vault/lock", func(w http.ResponseWriter, r *http.Request) {
+		s.vault.Lock()
+		s.engine.Log("info", "Brankas dikunci oleh pengguna.")
+		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus()})
+	})
+
+	s.mux.HandleFunc("/api/vault/change-passcode", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			OldPasscode string `json:"oldPasscode"`
+			NewPasscode string `json:"newPasscode"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.vault.ChangePasscode(body.OldPasscode, body.NewPasscode); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus()})
+	})
+
+	s.mux.HandleFunc("/api/vault/autolock", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			Minutes int `json:"minutes"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if body.Minutes < 0 {
+			body.Minutes = 0
+		}
+		_ = s.store.Update(func(c *config.Config) {
+			c.AutoLockMinutes = body.Minutes
+		})
+		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus()})
+	})
+
 	// Status & Telemetry
 	s.mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
-		accViews, accCounts := s.vault.ListWithLiveState()
-		groupSummaries := s.vault.ComputeGroupSummaries(accViews)
+		s.vault.CheckAutoLock()
+		sec := s.vault.SecurityStatus()
+		var accViews []accounts.AccountView
+		var accCounts accounts.SummaryCounts
+		var groupSummaries []accounts.GroupSummary
+		if sec.Unlocked {
+			accViews, accCounts = s.vault.ListWithLiveState()
+			groupSummaries = s.vault.ComputeGroupSummaries(accViews)
+		} else {
+			accViews = []accounts.AccountView{}
+			groupSummaries = []accounts.GroupSummary{}
+		}
 		tFolder, tHits, tLast := s.tele.FolderStatus()
 		writeJSON(w, 200, map[string]any{
 			"ok":            true,
+			"security":      sec,
 			"system":        s.engine.Snapshot(),
 			"config":        s.store.Get(),
 			"mutex":         s.holder.Status(),
@@ -178,8 +285,11 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
-	// Direct Cookie Account Vault Routes
+	// Direct Cookie Account Vault Routes (all guarded by requireUnlocked)
 	s.mux.HandleFunc("/api/accounts/import", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
 		var body struct {
 			Cookies string `json:"cookies"`
 			Note    string `json:"note"`
@@ -194,7 +304,26 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true, "result": res})
 	})
 
+	s.mux.HandleFunc("/api/accounts/bulk-search", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			Usernames string `json:"usernames"`
+			Mode      string `json:"mode"` // "exact" or "contains"
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		res := s.vault.BulkSearchUsernames(body.Usernames, body.Mode)
+		writeJSON(w, 200, map[string]any{"ok": true, "result": res})
+	})
+
 	s.mux.HandleFunc("/api/accounts/assign-group", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
 		var body struct {
 			IDs   []string `json:"ids"`
 			Group string   `json:"group"`
@@ -208,6 +337,9 @@ func (s *Server) registerRoutes() {
 	})
 
 	s.mux.HandleFunc("/api/groups/save", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
 		var body struct {
 			ID             string `json:"id"`
 			Name           string `json:"name"`
@@ -228,6 +360,9 @@ func (s *Server) registerRoutes() {
 	})
 
 	s.mux.HandleFunc("/api/groups/delete", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
 		var body struct {
 			ID string `json:"id"`
 		}
@@ -243,6 +378,9 @@ func (s *Server) registerRoutes() {
 	})
 
 	s.mux.HandleFunc("/api/accounts/remove", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
 		var body struct {
 			IDs []string `json:"ids"`
 		}
@@ -255,6 +393,9 @@ func (s *Server) registerRoutes() {
 	})
 
 	s.mux.HandleFunc("/api/accounts/note", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
 		var body struct {
 			ID   string `json:"id"`
 			Note string `json:"note"`
@@ -271,6 +412,9 @@ func (s *Server) registerRoutes() {
 	})
 
 	s.mux.HandleFunc("/api/accounts/check", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
 		var body struct {
 			IDs []string `json:"ids"`
 		}
@@ -285,16 +429,30 @@ func (s *Server) registerRoutes() {
 	})
 
 	s.mux.HandleFunc("/api/accounts/export", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
 		var body struct {
 			IDs       []string `json:"ids"`
 			OnlyValid bool     `json:"onlyValid"`
+			Passcode  string   `json:"passcode"`
 		}
-		_ = decodeJSON(r, &body)
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.vault.VerifyPasscode(body.Passcode); err != nil {
+			writeErr(w, 403, "Konfirmasi kode enkripsi salah: "+err.Error())
+			return
+		}
 		text, n := s.vault.ExportCookies(body.IDs, body.OnlyValid)
 		writeJSON(w, 200, map[string]any{"ok": true, "count": n, "cookies": text})
 	})
 
 	s.mux.HandleFunc("/api/accounts/launch", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
 		var req accounts.DirectWaveRequest
 		if err := decodeJSON(r, &req); err != nil {
 			writeErr(w, 400, err.Error())

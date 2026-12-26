@@ -1,10 +1,7 @@
 package accounts
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -43,33 +40,8 @@ var defaultGroupColors = []string{
 	"#2dd4bf", // teal
 }
 
-func (v *Vault) loadGroups() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	b, err := os.ReadFile(v.groupsPath)
-	if err != nil {
-		return err
-	}
-	var loaded []GroupRecord
-	if err := json.Unmarshal(b, &loaded); err != nil {
-		return err
-	}
-	v.groups = loaded
-	return nil
-}
-
 func (v *Vault) saveGroupsLocked() error {
-	if v.groupsPath == "" {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(v.groupsPath), 0o755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(v.groups, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(v.groupsPath, b, 0o644)
+	return v.saveEncryptedLocked()
 }
 
 func (v *Vault) ensureGroupExistsLocked(name string) {

@@ -2,9 +2,12 @@ let currentConfig = null;
 let configLoadedOnce = false;
 let latestAccounts = [];
 let latestGroups = [];
+let latestSecurity = { unlocked: false, needsSetup: false, needsMigration: false, legacyCount: 0 };
 let selectedIDs = new Set();
 let statusFilter = "all";
 let activeGroupFilter = "__all__"; // "__all__", "__ungrouped__", or exact group name
+let bulkMatchIDs = null; // null = off, Set<string> = active bulk search filter
+let lastBulkResult = null;
 let groupedView = true;
 let collapsedGroups = new Set();
 let moveTargetIDs = [];
@@ -30,6 +33,9 @@ async function api(url, body = null) {
       : { method: "GET" };
     const r = await fetch(url, opts);
     const data = await r.json();
+    if (r.status === 423 || data.locked) {
+      updateLockOverlay({ unlocked: false, needsSetup: latestSecurity.needsSetup });
+    }
     if (!data.ok && data.error) toast(data.error, true);
     return data;
   } catch (e) {
@@ -177,6 +183,11 @@ function toggleFilter(st) {
   renderAccountsTable();
 }
 
+function clearSingleSearch() {
+  document.getElementById("searchInput").value = "";
+  renderAccountsTable();
+}
+
 function toggleSelectAll(checked) {
   const visible = getFilteredAccounts();
   if (checked) {
@@ -196,6 +207,7 @@ function toggleRowSelect(id, checked) {
 function getFilteredAccounts() {
   const q = (document.getElementById("searchInput").value || "").trim().toLowerCase();
   return latestAccounts.filter((a) => {
+    if (bulkMatchIDs !== null && !bulkMatchIDs.has(a.id)) return false;
     if (activeGroupFilter === "__ungrouped__") {
       if (a.group) return false;
     } else if (activeGroupFilter !== "__all__") {
@@ -203,7 +215,7 @@ function getFilteredAccounts() {
     }
     if (statusFilter !== "all" && a.status !== statusFilter) return false;
     if (q) {
-      const hay = `${a.username} ${a.displayName || ""} ${a.note || ""} ${a.group || ""} ${a.userId || ""}`.toLowerCase();
+      const hay = `${a.username} ${a.displayName || ""} ${a.note || ""} ${a.group || ""} ${a.userId || ""} ${a.pid || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -449,6 +461,10 @@ async function pollStatus() {
   const data = await api("/api/status");
   if (!data.ok) return;
 
+  if (data.security) {
+    updateLockOverlay(data.security);
+  }
+
   const sys = data.system || {};
   const mem = sys.memory || {};
   const mx = data.mutex || {};
@@ -461,6 +477,15 @@ async function pollStatus() {
   if (!configLoadedOnce && data.config) {
     hydrateConfigForm(data.config);
     configLoadedOnce = true;
+  }
+
+  const alSel = document.getElementById("secAutoLockMin");
+  if (alSel && data.security && document.activeElement !== alSel) {
+    alSel.value = String(data.security.autoLockMinutes || 0);
+  }
+  const ciEl = document.getElementById("lblCipherInfo");
+  if (ciEl && data.security && data.security.cipherInfo) {
+    ciEl.textContent = data.security.cipherInfo;
   }
 
   const teleEl = document.getElementById("lblTeleFolderStatus");
@@ -743,14 +768,199 @@ async function actionCheckAllCookies() {
   if (r.ok) toast(`Memeriksa ${r.count} cookie...`);
 }
 
-async function actionExportCookies() {
+function actionExportCookies() {
+  document.getElementById("exportPassInput").value = "";
+  openModal("modalExportAuth");
+  setTimeout(() => document.getElementById("exportPassInput").focus(), 50);
+}
+
+async function submitExportWithPasscode(e) {
+  e.preventDefault();
+  const passcode = document.getElementById("exportPassInput").value;
+  if (!passcode) return;
   const ids = Array.from(selectedIDs);
-  const r = await api("/api/accounts/export", { ids, onlyValid: ids.length === 0 });
+  const r = await api("/api/accounts/export", { ids, onlyValid: ids.length === 0, passcode });
   if (r.ok) {
+    document.getElementById("exportPassInput").value = "";
+    closeModal("modalExportAuth");
     document.getElementById("exportCount").textContent = r.count || 0;
     document.getElementById("exportBox").value = r.cookies || "";
     openModal("modalExport");
   }
+}
+
+// Vault Lock / Setup / Change Passcode / Auto-Lock Handlers
+function updateLockOverlay(sec) {
+  latestSecurity = Object.assign({}, latestSecurity, sec);
+  const screen = document.getElementById("vaultLockScreen");
+  if (!screen) return;
+
+  if (latestSecurity.unlocked) {
+    screen.classList.add("hidden");
+    return;
+  }
+
+  const wasHidden = screen.classList.contains("hidden");
+  screen.classList.remove("hidden");
+
+  const isSetup = !!latestSecurity.needsSetup;
+  document.getElementById("lockTitle").textContent = isSetup ? "Buat Kode Enkripsi Lokal" : "Brankas Terkunci";
+  document.getElementById("lockSubtitle").textContent = isSetup
+    ? "Seluruh cookie akun akan dienkripsi memakai PBKDF2-SHA256 + AES-256-GCM sebelum disimpan ke disk."
+    : "Masukkan kode enkripsi lokal untuk membuka brankas cookie HLMANAGER.";
+  document.getElementById("lockSubmitBtn").textContent = isSetup ? "Buat Kode & Enkripsi Brankas" : "Buka Brankas";
+  document.getElementById("lockConfirmWrap").classList.toggle("hidden", !isSetup);
+
+  const mig = document.getElementById("lockMigrateBanner");
+  if (isSetup && latestSecurity.needsMigration && latestSecurity.legacyCount > 0) {
+    mig.textContent = `Ditemukan ${latestSecurity.legacyCount} akun dari versi sebelumnya — akan otomatis dimigrasi & dienkripsi ke AES-256-GCM tanpa kehilangan data.`;
+    mig.classList.remove("hidden");
+  } else {
+    mig.classList.add("hidden");
+  }
+
+  if (wasHidden) {
+    document.getElementById("lockPassInput").value = "";
+    document.getElementById("lockPassConfirm").value = "";
+    document.getElementById("lockError").classList.add("hidden");
+    setTimeout(() => document.getElementById("lockPassInput").focus(), 60);
+  }
+}
+
+async function submitVaultLockForm(e) {
+  e.preventDefault();
+  const pass = document.getElementById("lockPassInput").value;
+  const errEl = document.getElementById("lockError");
+  errEl.classList.add("hidden");
+
+  if (latestSecurity.needsSetup) {
+    const confirmPass = document.getElementById("lockPassConfirm").value;
+    if (pass.length < 4) {
+      errEl.textContent = "Kode enkripsi minimal 4 karakter.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    if (pass !== confirmPass) {
+      errEl.textContent = "Konfirmasi kode enkripsi tidak cocok.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    const r = await api("/api/vault/setup", { passcode: pass });
+    if (r.ok) {
+      document.getElementById("lockPassInput").value = "";
+      document.getElementById("lockPassConfirm").value = "";
+      toast(r.migrated > 0 ? `Brankas terenkripsi dibuat (${r.migrated} akun dimigrasi aman)!` : "Brankas terenkripsi AES-256-GCM siap digunakan!");
+      pollStatus();
+    } else if (r.error) {
+      errEl.textContent = r.error;
+      errEl.classList.remove("hidden");
+    }
+    return;
+  }
+
+  const r = await api("/api/vault/unlock", { passcode: pass });
+  if (r.ok) {
+    document.getElementById("lockPassInput").value = "";
+    toast("Brankas berhasil dibuka.");
+    pollStatus();
+  } else {
+    errEl.textContent = r.error || "Kode enkripsi salah.";
+    errEl.classList.remove("hidden");
+    document.getElementById("lockPassInput").select();
+  }
+}
+
+async function actionLockVault() {
+  const r = await api("/api/vault/lock", {});
+  if (r.ok) {
+    selectedIDs.clear();
+    clearBulkFilter();
+    closeModal("modalOptimizer");
+    updateLockOverlay(r.security || { unlocked: false, needsSetup: false });
+    toast("Brankas dikunci (kunci AES dihapus dari RAM).");
+  }
+}
+
+async function submitChangePasscode() {
+  const oldPasscode = document.getElementById("secOldPass").value;
+  const newPasscode = document.getElementById("secNewPass").value;
+  const confirmPass = document.getElementById("secNewPassConfirm").value;
+  if (!oldPasscode || !newPasscode) return toast("Isi kode lama dan kode baru.", true);
+  if (newPasscode.length < 4) return toast("Kode baru minimal 4 karakter.", true);
+  if (newPasscode !== confirmPass) return toast("Konfirmasi kode baru tidak cocok.", true);
+
+  const r = await api("/api/vault/change-passcode", { oldPasscode, newPasscode });
+  if (r.ok) {
+    document.getElementById("secOldPass").value = "";
+    document.getElementById("secNewPass").value = "";
+    document.getElementById("secNewPassConfirm").value = "";
+    toast("Kode enkripsi berhasil diubah & brankas dienkripsi ulang!");
+  }
+}
+
+async function submitAutoLockSetting() {
+  const minutes = parseInt(document.getElementById("secAutoLockMin").value, 10) || 0;
+  const r = await api("/api/vault/autolock", { minutes });
+  if (r.ok) toast(minutes > 0 ? `Auto-Lock aktif (${minutes} menit idle).` : "Auto-Lock dimatikan.");
+}
+
+// Bulk Username Search Handlers
+function openBulkSearchModal() {
+  openModal("modalBulkSearch");
+  setTimeout(() => document.getElementById("bulkSearchInput").focus(), 50);
+}
+
+async function runBulkSearch() {
+  const usernames = document.getElementById("bulkSearchInput").value.trim();
+  if (!usernames) return toast("Tempel minimal 1 username untuk dicari.", true);
+  const mode = document.querySelector('input[name="bulkMode"]:checked')?.value || "exact";
+  const r = await api("/api/accounts/bulk-search", { usernames, mode });
+  if (!r.ok) return;
+
+  lastBulkResult = r.result;
+  document.getElementById("bulkFoundCnt").textContent = lastBulkResult.matchedCount || 0;
+  document.getElementById("bulkMissingCnt").textContent = lastBulkResult.notFoundCount || 0;
+  document.getElementById("bulkTotalQ").textContent = lastBulkResult.totalQueries || 0;
+  document.getElementById("bulkSearchResults").classList.remove("hidden");
+
+  const missWrap = document.getElementById("bulkMissingWrap");
+  if ((lastBulkResult.notFound || []).length > 0) {
+    document.getElementById("bulkMissingBox").value = lastBulkResult.notFound.join("\n");
+    missWrap.classList.remove("hidden");
+  } else {
+    missWrap.classList.add("hidden");
+  }
+  toast(`Bulk Search: ${lastBulkResult.matchedCount} ditemukan, ${lastBulkResult.notFoundCount} tidak ditemukan.`);
+}
+
+function applyBulkSearchFilter() {
+  if (!lastBulkResult) return;
+  bulkMatchIDs = new Set(lastBulkResult.matchedIds || []);
+  const pill = document.getElementById("bulkFilterPill");
+  pill.textContent = `Bulk Search (${bulkMatchIDs.size} akun) ×`;
+  pill.classList.remove("hidden");
+  closeModal("modalBulkSearch");
+  renderAccountsTable();
+}
+
+function selectBulkMatched() {
+  if (!lastBulkResult) return;
+  (lastBulkResult.matchedIds || []).forEach((id) => selectedIDs.add(id));
+  toast(`${(lastBulkResult.matchedIds || []).length} akun hasil pencarian dicentang.`);
+  renderAccountsTable();
+}
+
+function clearBulkFilter() {
+  bulkMatchIDs = null;
+  const pill = document.getElementById("bulkFilterPill");
+  if (pill) pill.classList.add("hidden");
+  renderAccountsTable();
+}
+
+function copyBulkMissing() {
+  const el = document.getElementById("bulkMissingBox");
+  el.select();
+  navigator.clipboard.writeText(el.value).then(() => toast("Daftar username yang tidak ditemukan disalin."));
 }
 
 function copyExportBox() {

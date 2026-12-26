@@ -5,6 +5,8 @@ dist/
 
 # Local runtime/config/vault data (NEVER commit cookies or bindings)
 data/
+vault.enc.json
+vault.enc.json.tmp
 accounts-vault.json
 account-groups.json
 runtime-bindings.json

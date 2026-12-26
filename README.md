@@ -1,40 +1,39 @@
-# HLMANAGER (RoScale64 v2.4)
+# HLMANAGER (RoScale64 v2.5)
 
-Aplikasi desktop **Windows x64 native (1 file `.exe`, Pure Go, tanpa DLL eksternal)** untuk mengelola banyak akun Roblox berbasis cookie **`.ROBLOSECURITY`**, pengelompokan **Account Groups / Tim**, **Deskripsi & Telemetry real-time ala Horse Manager**, serta **mesin optimasi CPU, RAM, GPU, Window, dan Pagefile**.
-
-> **Untuk AI Agent / Developer:** Lihat [AGENTS.md](./AGENTS.md) untuk peta arsitektur lengkap, daftar endpoint API, aturan Win32 kritis, serta perintah build & test.
+> **Download Aplikasi Siap Pakai (Windows x64):**
+> Buka halaman **[GitHub Releases (Latest)](https://github.com/pernanplanc08/HLMANAGER/releases/latest)** lalu unduh langsung **`RoScale64.exe`** atau **`HLMANAGER-win64.zip`** di bagian **Assets**.
+>
+> **Untuk AI Agent / Developer:** Baca [AGENTS.md](./AGENTS.md) untuk peta arsitektur lengkap, daftar endpoint API, aturan kritis Win32/Kriptografi, dan perintah build/test.
 
 ---
 
-## Fitur Utama (v2.4)
+## Fitur Utama (v2.5)
 
-- **Brankas Cookie Terenkripsi Windows DPAPI:**
-  - Impor 1 atau banyak cookie sekaligus (`_|WARNING:...`, `.ROBLOSECURITY=...`, atau `user:pass:cookie`).
-  - Verifikasi cookie massal paralel (`users.roblox.com/v1/users/authenticated`).
-  - **Auto-Reattach PID persisten (`runtime-bindings.json` + judul jendela + log Roblox):** tutup/update aplikasi tanpa perlu relaunch Roblox yang sedang berjalan.
-- **Account Groups / Tim:**
-  - Buat, edit nama/warna, dan atur **Default Place ID & Job ID** per grup.
-  - Bar filter grup di atas tabel, tampilan **Collapsible Grouped Table**, tombol **`Move Group`** massal, serta **`▶ Launch Grup`** 1-klik.
-- **Direct Auth-Ticket & Smart Wave-Launch:**
-  - Multi-Instance Mutex otomatis saat startup (`CreateMutexW` pada `ROBLOX_singletonEvent` & `ROBLOX_singletonMutex`).
-  - Peluncuran bergelombang sambil menunggu CPU tenang & Commit RAM aman, dengan *Startup Warmup Grace Period* 25 detik agar Roblox tidak freeze saat booting.
-- **Deskripsi & Telemetry ala Horse Manager:**
-  - Menampilkan `Note • 💰 Currency • 💰 Rate/h (+Gained) • ⭐ Level (%) • ⏳ ETA • ⚡ FPS (avg) • 🎯 Quest • ● In-Game • PID • RAM • Cap % • EcoQoS • Uptime`.
-  - Mendukung **Local HTTP API (`POST http://127.0.0.1:17964/api/telemetry`)**, **Recursive JSON Folder Watcher**, pembaca log resmi `%LOCALAPPDATA%\Roblox\logs`, serta **Roblox Presence API**.
-- **Optimizer Ekstrem Windows x64:**
-  - **CPU:** Job Object Hard-Cap (`SetInformationJobObject`), EcoQoS (`SetProcessInformation`), Priority, E-Core Pinning (`SetProcessDefaultCpuSets`), Mode Dingin (matikan Turbo Boost).
-  - **RAM:** Auto-Trim Working Set, Kernel Page Combining & Standby RAM Sweep (Admin), Pagefile Manager 4–128 GB (Admin), Anti-Freeze & Leak Watchdog.
-  - **Window, Grafik, GPU & Audio:** Ultra-Micro Grid (`240×150`), Ghost / Sleep AFK Mode (`~0–5% GPU`), `GlobalBasicSettings_13.xml` preset, Smooth Plastic (backup/restore tekstur HD), Dual-GPU Switch (`iGPU`/`dGPU`), dan WASAPI per-process mute.
+- **🔒 Enkripsi Brankas Cookie Lokal (Master Passcode + AES-256-GCM):**
+  - Saat dibuka, aplikasi menampilkan **Lock Screen** untuk memasukkan **Kode Enkripsi Lokal** (pertama kali buka akan diminta membuat passcode).
+  - Seluruh brankas akun & grup disimpan terenkripsi dalam `%LOCALAPPDATA%\RoScale64\vault.enc.json` menggunakan **PBKDF2-HMAC-SHA256 (310.000 iterasi + 16-byte random salt)** + **AES-256-GCM (12-byte random nonce + AAD)**.
+  - **Migrasi Otomatis dari v2.4:** Brankas lama (`accounts-vault.json`) otomatis dimigrasi aman ke `vault.enc.json` lalu file lama ditimpa nol & dihapus.
+  - **Proteksi Runtime:** Kunci AES di-zeroing dari RAM saat dikunci (`🔒 Lock`), anti brute-force backoff, **Auto-Lock Idle**, **Ubah Passcode**, dan **konfirmasi passcode sebelum Export Cookie**.
+- **🔎 Pencarian Username Single & Bulk Search:**
+  - **Single Search:** Cari real-time berdasarkan `username`, `displayName`, `userId`, `note`, `group`, maupun `PID`.
+  - **Bulk Search:** Tempel puluhan/ratusan username sekaligus (baris baru, koma, spasi, atau `username:pass`), pilih **Exact Match** atau **Contains**, lihat jumlah **Ditemukan vs Tidak Ditemukan** (bisa salin daftar *missing*), lalu 1-klik **Filter Tabel** atau **Centang Semua Hasil** untuk langsung Launch / Move Group / Check / Export.
+- **📁 Account Groups / Tim:**
+  - Buat, ubah nama/warna, dan setel **Default Place ID & Job ID** per grup.
+  - Bar tab filter grup, tampilan **Collapsible Grouped Table**, pindah grup massal (**`Move Group`**), serta **`▶ Launch Grup`** 1-klik.
+- **⚡ Direct Auth-Ticket Wave-Launch & Auto-Reattach:**
+  - Multi-Instance Mutex otomatis saat startup (`CreateMutexW` pada `ROBLOX_singletonEvent` & `ROBLOX_singletonMutex`), 25s startup warmup guard agar tidak freeze, dan auto-reattach PID tanpa relaunch.
+- **📊 Deskripsi & Telemetry ala Horse Manager + Optimizer Windows x64:**
+  - Mendukung `POST /api/telemetry`, Recursive JSON Folder Watcher, log resmi Roblox, Presence API, serta CPU Hard-Cap, EcoQoS, E-Core Pinning, Working Set Trim, Kernel Page Combining/Standby Sweep (Admin), Pagefile Manager, Ultra-Micro Grid (`240×150`), Ghost AFK Mode, Smooth Plastic, Dual-GPU Switch, dan WASAPI Mute.
 
 ---
 
 ## Build dari Source (Linux / macOS / Windows)
 
-Membutuhkan **Go 1.24+** (tanpa CGo & tanpa dependensi eksternal):
+Membutuhkan **Go 1.24+** (Pure Go, `CGO_ENABLED=0`, tanpa dependensi eksternal):
 
 ```bash
+go vet ./...
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
 go test -v ./...
 ./build.sh
 ```
-
-Hasil build Windows x64 akan muncul di `dist/RoScale64.exe` (GUI) dan `dist/RoScale64-console.exe` (Console).
