@@ -956,9 +956,17 @@ func (s *Server) registerRoutes() {
 		if incoming.RobloxMutexName == "" {
 			incoming.RobloxMutexName = cur.RobloxMutexName
 		}
+		if incoming.ExecutorCompanionMode {
+			incoming.HoldMutexOnStartup = false
+			incoming.AutoRejoinEnabled = false
+		}
 		if err := s.store.Set(incoming); err != nil {
 			writeErr(w, 500, err.Error())
 			return
+		}
+		if incoming.ExecutorCompanionMode && s.holder != nil && s.holder.Status().Active {
+			s.holder.Disable()
+			s.engine.Log("info", "Mode Executor Companion (Volt-Safe) diaktifkan — Mutex dilepas & Auto-Rejoin dimatikan agar bebas bentrok dengan Volt.")
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "config": sanitizedConfig(s.store.Get(), isLocal)})
 	})
@@ -1386,6 +1394,29 @@ func (s *Server) registerRoutes() {
 		}
 		prev := s.store.Get()
 
+		validateHubURL := func(label, raw string) error {
+			u := strings.TrimSpace(raw)
+			if u == "" {
+				return nil
+			}
+			if strings.HasPrefix(u, "hlm_") {
+				return fmt.Errorf("%s berisi Cluster Secret Token (hlm_...) — tempel token ke kotak Cluster Secret Token, bukan kotak URL", label)
+			}
+			lower := strings.ToLower(u)
+			if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+				return fmt.Errorf("%s wajib diawali http:// atau https:// (contoh: https://...run.app)", label)
+			}
+			return nil
+		}
+		if err := validateHubURL("URL Hub Utama", body.HubURL); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := validateHubURL("URL Hub Cadangan", body.FallbackHubURL); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+
 		var finalSecret string
 		_ = s.store.Update(func(c *config.Config) {
 			c.ClusterMode = mode
@@ -1749,29 +1780,20 @@ func (s *Server) registerRoutes() {
 		})
 	})
 
-	s.mux.HandleFunc("/api/system/download-update", func(w http.ResponseWriter, r *http.Request) {
-		if !s.requireUnlocked(w) {
-			return
-		}
-		var body struct {
-			Repo    string `json:"repo"`
-			Token   string `json:"token"`
-			Channel string `json:"channel"`
-		}
-		_ = decodeJSON(r, &body)
+	runGitHubSelfUpdate := func(repoOverride, tokOverride, channelOverride string, onlyIfNewer bool) (bool, string, error) {
 		cfg := s.store.Get()
-		repo := strings.TrimSpace(body.Repo)
+		repo := strings.TrimSpace(repoOverride)
 		if repo == "" {
 			repo = strings.TrimSpace(cfg.UpdateGitHubRepo)
 		}
 		if repo == "" {
 			repo = "pernanplanc08/HLMANAGER"
 		}
-		tok := strings.TrimSpace(body.Token)
+		tok := strings.TrimSpace(tokOverride)
 		if tok == "" {
 			tok = strings.TrimSpace(cfg.UpdateGitHubToken)
 		}
-		channel := strings.ToLower(strings.TrimSpace(body.Channel))
+		channel := strings.ToLower(strings.TrimSpace(channelOverride))
 		if channel != "beta" && channel != "stable" {
 			channel = strings.ToLower(strings.TrimSpace(cfg.UpdateChannel))
 		}
@@ -1780,8 +1802,10 @@ func (s *Server) registerRoutes() {
 		}
 		rel, err := fetchLatestRelease(repo, tok, channel)
 		if err != nil {
-			writeErr(w, 400, err.Error())
-			return
+			return false, "", err
+		}
+		if onlyIfNewer && instance.CompareVersion(rel.TagName, instance.AppVersion) <= 0 {
+			return false, fmt.Sprintf("Sudah versi terbaru (v%s).", instance.AppVersion), nil
 		}
 		var exeAsset, shaAsset *ghReleaseAsset
 		for i := range rel.Assets {
@@ -1796,8 +1820,7 @@ func (s *Server) registerRoutes() {
 			}
 		}
 		if exeAsset == nil {
-			writeErr(w, 400, "Asset HLMANAGER.exe tidak ditemukan pada rilis "+rel.TagName)
-			return
+			return false, "", fmt.Errorf("Asset HLMANAGER.exe tidak ditemukan pada rilis %s", rel.TagName)
 		}
 
 		downloadAsset := func(a *ghReleaseAsset, maxBytes int64) ([]byte, error) {
@@ -1828,12 +1851,10 @@ func (s *Server) registerRoutes() {
 
 		exeBytes, err := downloadAsset(exeAsset, 40*1024*1024)
 		if err != nil {
-			writeErr(w, 400, err.Error())
-			return
+			return false, "", err
 		}
 		if len(exeBytes) < 1024*64 || exeBytes[0] != 'M' || exeBytes[1] != 'Z' {
-			writeErr(w, 400, "file yang diunduh bukan executable Windows (.exe) yang valid")
-			return
+			return false, "", fmt.Errorf("file yang diunduh bukan executable Windows (.exe) yang valid")
 		}
 		shaVerified := false
 		if shaAsset != nil {
@@ -1841,8 +1862,7 @@ func (s *Server) registerRoutes() {
 				expected := instance.ParseSHA256Sums(string(sumBytes), exeAsset.Name)
 				if expected != "" {
 					if verr := instance.VerifySHA256(exeBytes, expected); verr != nil {
-						writeErr(w, 400, verr.Error())
-						return
+						return false, "", verr
 					}
 					shaVerified = true
 				}
@@ -1851,27 +1871,49 @@ func (s *Server) registerRoutes() {
 
 		curExe, err := os.Executable()
 		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
+			return false, "", err
 		}
 		_, _ = s.vault.CreateRollingBackup("before-online-update")
 		newExe := filepath.Join(filepath.Dir(curExe), "HLMANAGER.new.exe")
 		if err := os.WriteFile(newExe, exeBytes, 0o755); err != nil {
-			writeErr(w, 500, "gagal menyimpan binary update: "+err.Error())
-			return
+			return false, "", fmt.Errorf("gagal menyimpan binary update: %w", err)
 		}
 		if err := instance.LaunchSelfUpdateSwap(curExe, newExe); err != nil {
-			writeErr(w, 400, err.Error())
-			return
+			return false, "", err
 		}
 		msg := fmt.Sprintf("Update %s berhasil diunduh (SHA-256=%v)! HLMANAGER restart otomatis dalam 2 dtk tanpa menutup Roblox.", rel.TagName, shaVerified)
-		writeJSON(w, 200, map[string]any{"ok": true, "sha256Verified": shaVerified, "message": msg})
 		go func() {
 			time.Sleep(400 * time.Millisecond)
 			if s.onHandoff != nil {
 				s.onHandoff()
 			}
 		}()
+		return shaVerified, msg, nil
+	}
+
+	if s.cluster != nil {
+		s.cluster.SetSelfUpdateFunc(func() (string, error) {
+			_, msg, err := runGitHubSelfUpdate("", "", "", true)
+			return msg, err
+		})
+	}
+
+	s.mux.HandleFunc("/api/system/download-update", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			Repo    string `json:"repo"`
+			Token   string `json:"token"`
+			Channel string `json:"channel"`
+		}
+		_ = decodeJSON(r, &body)
+		shaVerified, msg, err := runGitHubSelfUpdate(body.Repo, body.Token, body.Channel, false)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "sha256Verified": shaVerified, "message": msg})
 	})
 
 	s.mux.HandleFunc("/api/system/apply-update", func(w http.ResponseWriter, r *http.Request) {

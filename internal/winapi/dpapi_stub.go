@@ -21,3 +21,7 @@ func DPAPIDecrypt(encoded string) ([]byte, error) {
 func OpenProtocolURI(uri string) error {
 	return fmt.Errorf("peluncuran protokol roblox-player hanya tersedia di Windows")
 }
+
+func LaunchExecutable(exePath string, args []string) error {
+	return fmt.Errorf("peluncuran langsung Roblox hanya tersedia di Windows")
+}

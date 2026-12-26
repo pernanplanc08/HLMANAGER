@@ -80,9 +80,11 @@ type Config struct {
 	UpdateGitHubToken string `json:"updateGitHubToken,omitempty"`
 	UpdateChannel     string `json:"updateChannel,omitempty"` // "stable" (default) or "beta"
 
-	// Advanced Roblox Compatibility Overrides
-	RobloxMutexName      string `json:"robloxMutexName,omitempty"`      // Default: ROBLOX_singletonEvent
-	RobloxWindowPrefixes string `json:"robloxWindowPrefixes,omitempty"` // Optional comma-separated extra window prefixes
+	// Advanced Roblox Compatibility & Executor Companion Overrides
+	RobloxMutexName       string `json:"robloxMutexName,omitempty"`       // Default: ROBLOX_singletonEvent
+	RobloxWindowPrefixes  string `json:"robloxWindowPrefixes,omitempty"`  // Optional comma-separated extra window prefixes
+	RobloxExePath         string `json:"robloxExePath,omitempty"`         // Optional custom path to RobloxPlayerBeta.exe / Bloxstrap.exe / Fishstrap.exe
+	ExecutorCompanionMode bool   `json:"executorCompanionMode,omitempty"` // Volt/Executor-safe mode: skip startup mutex & guard direct launch/auto-rejoin
 }
 
 func Default() Config {

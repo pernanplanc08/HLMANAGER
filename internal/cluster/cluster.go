@@ -142,6 +142,7 @@ type Manager struct {
 	tlsActive         bool
 	tlsPort           int
 	tlsFingerprint    string
+	selfUpdateFn      func() (string, error)
 	stopCh            chan struct{}
 }
 
@@ -156,6 +157,13 @@ func NewManager(store *config.Store, engine *optimizer.Engine, vault *accounts.V
 		nodes:       make(map[string]*nodeEntry),
 		stopCh:      make(chan struct{}),
 	}
+}
+
+// SetSelfUpdateFunc registers the verified GitHub self-update trigger used by the remote_update command.
+func (m *Manager) SetSelfUpdateFunc(fn func() (string, error)) {
+	m.mu.Lock()
+	m.selfUpdateFn = fn
+	m.mu.Unlock()
 }
 
 // SetTLSInfo records the active Remote/Cluster HTTPS listener state & certificate SHA-256 fingerprint.
@@ -714,6 +722,46 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 		_ = m.store.Update(func(c *config.Config) { c.AutoRejoinEnabled = true })
 	case "autorejoin_off":
 		_ = m.store.Update(func(c *config.Config) { c.AutoRejoinEnabled = false })
+	case "arrange_windows":
+		mode := m.store.Get().WindowMode
+		if mode == "" || mode == "keep" || mode == "ghost" {
+			mode = "mini"
+		}
+		if n, err := m.engine.ArrangeWindows(mode); err != nil {
+			m.engine.Log("warn", "Remote Tata Jendela gagal: %v", err)
+		} else {
+			m.engine.Log("info", "Remote Tata Jendela selesai (%d jendela disusun, mode=%s).", n, mode)
+		}
+	case "restart_account":
+		if !m.vault.IsUnlocked() {
+			m.engine.Log("warn", "Remote Restart Akun diabaikan: brankas di node ini masih terkunci.")
+			return
+		}
+		if len(cmd.AccountIDs) == 0 {
+			return
+		}
+		go func(c RemoteCommand) {
+			if err := m.vault.RestartAccounts(c.AccountIDs, c.PlaceID, c.JobID, c.PrivateCode); err != nil {
+				m.engine.Log("warn", "Remote Restart Akun gagal: %v", err)
+			}
+		}(cmd)
+	case "remote_update":
+		m.mu.RLock()
+		fn := m.selfUpdateFn
+		m.mu.RUnlock()
+		if fn == nil {
+			m.engine.Log("warn", "Remote Update diabaikan: updater belum terdaftar.")
+			return
+		}
+		go func() {
+			m.engine.Log("info", "Remote Update diterima dari Hub — mengecek & mengunduh rilis terbaru...")
+			msg, err := fn()
+			if err != nil {
+				m.engine.Log("error", "Remote Update gagal: %v", err)
+			} else {
+				m.engine.Log("info", "Remote Update: %s", msg)
+			}
+		}()
 	case "sync_vault":
 		if strings.TrimSpace(cmd.EncryptedVaultJSON) == "" {
 			return

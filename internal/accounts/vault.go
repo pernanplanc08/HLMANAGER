@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1022,6 +1023,79 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 		views = append(views, av)
 	}
 
+	// Auto-detect external RobloxPlayerBeta.exe processes (e.g. launched via Volt Executor Account Manager)
+	// so they appear live in both the local dashboard and Cloud Hub even without vault cookies.
+	for _, c := range clients {
+		if usedPIDs[c.PID] {
+			continue
+		}
+		extName := ""
+		var extUID int64
+		var extTele *telemetry.AccountTelemetry
+		if v.tele != nil {
+			extName, extUID, extTele = v.tele.LookupExternalPID(c.PID)
+		}
+		if extName == "" {
+			title := strings.TrimSpace(c.Title)
+			if title != "" && !strings.EqualFold(title, "Roblox") {
+				if idx := strings.Index(title, " [PID"); idx > 0 {
+					extName = strings.TrimSpace(title[:idx])
+				} else {
+					extName = title
+				}
+			}
+		}
+		if extName == "" {
+			if extUID > 0 {
+				extName = fmt.Sprintf("User-%d", extUID)
+			} else {
+				extName = fmt.Sprintf("Roblox-PID-%d", c.PID)
+			}
+		}
+		av := AccountView{
+			ID:        fmt.Sprintf("ext-pid-%d", c.PID),
+			Username:  extName,
+			UserID:    extUID,
+			Group:     "Volt / External",
+			Note:      "Terdeteksi otomatis dari proses Roblox eksternal",
+			PID:       c.PID,
+			WorkingMB: c.WorkingMB,
+			PrivateMB: c.PrivateMB,
+			Width:     c.Width,
+			Height:    c.Height,
+			CpuCapped: c.CpuCapped,
+			CpuCapPct: c.CpuCapPct,
+			EcoQoS:    c.EcoQoS,
+			Minimized: c.Minimized,
+			Hung:      c.Hung,
+			Telemetry: extTele,
+		}
+		counts.Total++
+		switch {
+		case extTele != nil && extTele.LogError != "":
+			av.Status = "warning"
+			av.StatusLabel = strings.ToUpper(extTele.LogError)
+			counts.Warning++
+		case c.Hung || (cfg.LeakThresholdMB > 0 && c.PrivateMB > float64(cfg.LeakThresholdMB)):
+			av.Status = "warning"
+			if c.Hung {
+				av.StatusLabel = "NOT RESPONDING"
+			} else {
+				av.StatusLabel = "HIGH RAM"
+			}
+			counts.Warning++
+		case c.Minimized:
+			av.Status = "sleep"
+			av.StatusLabel = "GHOST EXT"
+			counts.Sleep++
+		default:
+			av.Status = "running"
+			av.StatusLabel = "VOLT / EXT"
+			counts.Running++
+		}
+		views = append(views, av)
+	}
+
 	sort.SliceStable(views, func(i, j int) bool {
 		// Running / Sleep first, then Offline/OnlineWeb, Warning, Dead
 		order := map[string]int{"running": 0, "sleep": 1, "active": 2, "warning": 3, "dead": 4}
@@ -1092,8 +1166,17 @@ func randomTrackerID() string {
 var reLinkCode = regexp.MustCompile(`(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)`)
 var rePlaceID = regexp.MustCompile(`/games/(\d+)`)
 
-// BuildRobloxPlayerURI constructs the official roblox-player: protocol launch URI.
-func BuildRobloxPlayerURI(ticket, placeInput, jobID, privateCode string) (string, error) {
+// RobloxLaunchParams contains both the protocol URI and decomposed arguments
+// for direct RobloxPlayerBeta.exe fallback launching when Windows URI handlers are missing.
+type RobloxLaunchParams struct {
+	URI              string
+	LauncherURL      string
+	BrowserTrackerID string
+	LaunchTimeMs     int64
+}
+
+// BuildRobloxLaunchParams constructs the official roblox-player: launch URI and direct-launch arguments.
+func BuildRobloxLaunchParams(ticket, placeInput, jobID, privateCode string) (RobloxLaunchParams, error) {
 	placeID := strings.TrimSpace(placeInput)
 	if m := rePlaceID.FindStringSubmatch(placeID); len(m) >= 2 {
 		placeID = m[1]
@@ -1104,7 +1187,7 @@ func BuildRobloxPlayerURI(ticket, placeInput, jobID, privateCode string) (string
 		}
 	}
 	if placeID == "" {
-		return "", fmt.Errorf("Place ID wajib diisi")
+		return RobloxLaunchParams{}, fmt.Errorf("Place ID wajib diisi")
 	}
 
 	btid := randomTrackerID()
@@ -1137,7 +1220,39 @@ func BuildRobloxPlayerURI(ticket, placeInput, jobID, privateCode string) (string
 		"roblox-player:1+launchmode:play+gameinfo:%s+launchtime:%d+placelauncherurl:%s+browsertrackerid:%s+robloxLocale:en_us+gameLocale:en_us+channel:+LaunchExp:InApp",
 		ticket, launchTime, url.QueryEscape(launcherURL), btid,
 	)
-	return uri, nil
+	return RobloxLaunchParams{
+		URI:              uri,
+		LauncherURL:      launcherURL,
+		BrowserTrackerID: btid,
+		LaunchTimeMs:     launchTime,
+	}, nil
+}
+
+// BuildRobloxPlayerURI constructs the official roblox-player: protocol launch URI.
+func BuildRobloxPlayerURI(ticket, placeInput, jobID, privateCode string) (string, error) {
+	p, err := BuildRobloxLaunchParams(ticket, placeInput, jobID, privateCode)
+	if err != nil {
+		return "", err
+	}
+	return p.URI, nil
+}
+
+// BuildDirectRobloxArgs formats command-line arguments for direct execution of RobloxPlayerBeta.exe
+// or a bootstrapper (Bloxstrap.exe / Fishstrap.exe / RobloxPlayerLauncher.exe).
+func BuildDirectRobloxArgs(exeKind, ticket string, params RobloxLaunchParams) []string {
+	if exeKind == "launcher" {
+		return []string{params.URI}
+	}
+	return []string{
+		"--play",
+		"-a", "https://www.roblox.com/Login/Negotiate.ashx",
+		"-t", ticket,
+		"-j", params.LauncherURL,
+		"-b", params.BrowserTrackerID,
+		"--launchtime=" + strconv.FormatInt(params.LaunchTimeMs, 10),
+		"--rloc", "en_us",
+		"--gloc", "en_us",
+	}
 }
 
 type DirectWaveRequest struct {
@@ -1166,6 +1281,12 @@ func (v *Vault) CancelWave() {
 }
 
 func (v *Vault) StartDirectWave(req DirectWaveRequest) error {
+	cfg := v.store.Get()
+	if cfg.ExecutorCompanionMode {
+		msg := "Mode Executor Companion (Volt-Safe) aktif — nonaktifkan dulu di Settings jika ingin meluncurkan Roblox langsung dari HLMANAGER"
+		v.engine.Log("warn", "%s", msg)
+		return fmt.Errorf("%s", msg)
+	}
 	if len(req.AccountIDs) == 0 {
 		return fmt.Errorf("pilih minimal 1 akun untuk diluncurkan")
 	}
@@ -1196,15 +1317,76 @@ func (v *Vault) StartDirectWave(req DirectWaveRequest) error {
 
 	// Ensure Multi-Instance Mutex is active automatically when launching multiple accounts!
 	if !v.holder.Status().Active {
-		if st, err := v.holder.Enable(); err != nil {
+		if st, err := v.holder.EnableWithName(cfg.RobloxMutexName); err != nil {
 			v.engine.Log("error", "Gagal mengaktifkan Multi-Instance Mutex: %v", err)
 		} else {
-			v.engine.Log("info", "Multi-Instance Mutex otomatis aktif (EventOwned=%v, Conflict=%v).", st.EventOwned, st.Conflict)
+			v.engine.Log("info", "Multi-Instance Mutex otomatis aktif (%s, EventOwned=%v, Conflict=%v).", st.EventName, st.EventOwned, st.Conflict)
 		}
 	}
 
 	go v.runDirectWave(ctx, req)
 	return nil
+}
+
+// RestartAccounts closes active Roblox PIDs for the specified accounts and relaunches them cleanly.
+func (v *Vault) RestartAccounts(accountIDs []string, placeID, jobID, privateCode string) error {
+	if len(accountIDs) == 0 {
+		return fmt.Errorf("pilih minimal 1 akun untuk di-restart")
+	}
+	cfg := v.store.Get()
+	resolvedPlace := strings.TrimSpace(placeID)
+	resolvedJob := strings.TrimSpace(jobID)
+	resolvedPriv := strings.TrimSpace(privateCode)
+
+	var pidsToClose []uint32
+	v.mu.Lock()
+	for _, id := range accountIDs {
+		if b, ok := v.bindings[id]; ok && b.PID != 0 {
+			pidsToClose = append(pidsToClose, b.PID)
+			if resolvedPlace == "" && b.PlaceID != "" {
+				resolvedPlace = b.PlaceID
+				if resolvedJob == "" {
+					resolvedJob = b.JobID
+				}
+				if resolvedPriv == "" {
+					resolvedPriv = b.PrivateCode
+				}
+			}
+			delete(v.bindings, id)
+		}
+		if resolvedPlace == "" {
+			if lt, ok := v.lastTargets[id]; ok && lt.PlaceID != "" {
+				resolvedPlace = lt.PlaceID
+				if resolvedJob == "" {
+					resolvedJob = lt.JobID
+				}
+				if resolvedPriv == "" {
+					resolvedPriv = lt.PrivateCode
+				}
+			}
+		}
+	}
+	v.saveBindingsLocked()
+	v.mu.Unlock()
+
+	for _, pid := range pidsToClose {
+		_ = v.engine.ClosePID(pid)
+	}
+	if len(pidsToClose) > 0 {
+		time.Sleep(1500 * time.Millisecond)
+	}
+	if resolvedPlace == "" {
+		resolvedPlace = strings.TrimSpace(cfg.DefaultPlaceID)
+	}
+	if resolvedPlace == "" {
+		return fmt.Errorf("Place ID tidak ditemukan untuk restart akun — isi Place ID terlebih dahulu")
+	}
+	return v.StartDirectWave(DirectWaveRequest{
+		AccountIDs:  accountIDs,
+		PlaceID:     resolvedPlace,
+		JobID:       resolvedJob,
+		PrivateCode: resolvedPriv,
+	})
 }
 
 func (v *Vault) setWavePhase(phase, errMsg string) {
@@ -1293,7 +1475,7 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 			continue
 		}
 
-		uri, err := BuildRobloxPlayerURI(ticket, req.PlaceID, req.JobID, req.PrivateCode)
+		params, err := BuildRobloxLaunchParams(ticket, req.PlaceID, req.JobID, req.PrivateCode)
 		if err != nil {
 			v.waveMu.Lock()
 			v.wave.Failed++
@@ -1309,13 +1491,28 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 		}
 
 		v.setWavePhase(fmt.Sprintf("[%d/%d] Meluncurkan %s...", idx+1, len(req.AccountIDs), rec.Username), "")
-		if err := winapi.OpenProtocolURI(uri); err != nil {
-			v.waveMu.Lock()
-			v.wave.Failed++
-			v.wave.LastError = err.Error()
-			v.waveMu.Unlock()
-			v.engine.Log("error", "Gagal membuka Roblox untuk %s: %v", rec.Username, err)
-			continue
+		if err := winapi.OpenProtocolURI(params.URI); err != nil {
+			// Automatic fallback: launch RobloxPlayerBeta.exe / Bloxstrap / Fishstrap directly (fixes ShellExecute code 31!)
+			exePath, exeKind := optimizer.FindNewestRobloxExecutable(cfg.RobloxExePath)
+			if exePath != "" {
+				v.engine.Log("warn", "Protokol roblox-player tidak tersedia (%v) — otomatis beralih ke peluncuran langsung: %s", err, filepath.Base(exePath))
+				args := BuildDirectRobloxArgs(exeKind, ticket, params)
+				if derr := winapi.LaunchExecutable(exePath, args); derr != nil {
+					v.waveMu.Lock()
+					v.wave.Failed++
+					v.wave.LastError = derr.Error()
+					v.waveMu.Unlock()
+					v.engine.Log("error", "Gagal membuka Roblox (direct fallback) untuk %s: %v", rec.Username, derr)
+					continue
+				}
+			} else {
+				v.waveMu.Lock()
+				v.wave.Failed++
+				v.wave.LastError = err.Error()
+				v.waveMu.Unlock()
+				v.engine.Log("error", "Gagal membuka Roblox untuk %s: %v (RobloxPlayerBeta.exe tidak ditemukan — install Roblox atau isi Path RobloxPlayerBeta.exe di Settings).", rec.Username, err)
+				continue
+			}
 		}
 
 		v.waveMu.Lock()
@@ -1470,7 +1667,7 @@ func (v *Vault) checkAutoRejoinTick() {
 		}
 	}
 
-	if !cfg.AutoRejoinEnabled || v.GetWaveStatus().Running {
+	if !cfg.AutoRejoinEnabled || cfg.ExecutorCompanionMode || v.GetWaveStatus().Running {
 		return
 	}
 

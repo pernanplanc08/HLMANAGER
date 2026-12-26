@@ -98,11 +98,15 @@ func main() {
 	bridge := rambridge.NewBridge(store, engine)
 	clust := cluster.NewManager(store, engine, vault, notifier)
 
-	// Always acquire Multi-Instance Mutex at startup before any Roblox process runs!
-	if st, err := holder.EnableWithName(cfg.RobloxMutexName); err != nil {
-		engine.Log("warn", "Mutex startup gagal: %v", err)
+	// Acquire Multi-Instance Mutex at startup unless Executor Companion Mode (Volt-Safe) or HoldMutexOnStartup=false.
+	if cfg.ExecutorCompanionMode || !cfg.HoldMutexOnStartup {
+		engine.Log("info", "Multi-Instance Mutex dilewati saat startup (ExecutorCompanionMode=%v, HoldMutexOnStartup=%v) — aman berdampingan dengan Volt / executor lain.", cfg.ExecutorCompanionMode, cfg.HoldMutexOnStartup)
 	} else {
-		engine.Log("info", "Multi-Instance Mutex aktif saat startup (%s, EventOwned=%v, Conflict=%v).", st.EventName, st.EventOwned, st.Conflict)
+		if st, err := holder.EnableWithName(cfg.RobloxMutexName); err != nil {
+			engine.Log("warn", "Mutex startup gagal: %v", err)
+		} else {
+			engine.Log("info", "Multi-Instance Mutex aktif saat startup (%s, EventOwned=%v, Conflict=%v).", st.EventName, st.EventOwned, st.Conflict)
+		}
 	}
 	if handedOff {
 		engine.Log("info", "Handoff mulus dari versi sebelumnya berhasil! Semua proses Roblox tetap berjalan & di-reattach otomatis.")

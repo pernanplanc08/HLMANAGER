@@ -679,12 +679,19 @@
               </div>
 
               <div id="clusterWorkerFields" class="field-group mt-10 hidden">
-                <label class="field-lbl">URL Master Hub Utama (HTTPS / Tailscale + Port)</label>
-                <input type="text" id="cfgClusterHubUrl" placeholder="Contoh: https://100.64.0.10:17965" />
-                <label class="field-lbl mt-10">URL Hub Cadangan / Failover (opsional, otomatis pindah jika Hub utama down &gt;3x)</label>
-                <input type="text" id="cfgClusterFallbackUrl" placeholder="Opsional: https://100.64.0.11:17965" />
-                <label class="field-lbl mt-10">Pin SHA-256 Sertifikat Hub (opsional, cegah MITM)</label>
-                <input type="text" id="cfgClusterHubPin" placeholder="Tempel SHA-256 Pin dari Master Hub (opsional)" />
+                <div class="field-group" style="padding:10px;border:1px solid rgba(99,102,241,.4);border-radius:8px;background:rgba(99,102,241,.08);margin-bottom:10px">
+                  <label class="field-lbl" style="margin-top:0">⚡ Tempel Paket Koneksi 1-Klik dari Cloud Hub (Anti Salah Tempel)</label>
+                  <div class="row-gap">
+                    <input type="text" id="cfgQuickConnectPacket" placeholder="Tempel hlm-connect://... di sini lalu klik Isi Otomatis" />
+                    <button type="button" class="bar-btn compact launch-btn" onclick="applyQuickConnectPacket()">Isi Otomatis</button>
+                  </div>
+                </div>
+                <label class="field-lbl">URL Master Hub Utama (HTTPS Cloud Hub / Tailscale)</label>
+                <input type="text" id="cfgClusterHubUrl" placeholder="Contoh: https://hlmanager-cloud-hub-....run.app" />
+                <label class="field-lbl mt-10">URL Hub Cadangan / Failover (opsional, kosongkan jika pakai Cloud Hub)</label>
+                <input type="text" id="cfgClusterFallbackUrl" placeholder="Opsional: https://..." />
+                <label class="field-lbl mt-10">Pin SHA-256 Sertifikat Hub (opsional, kosongkan jika pakai Cloud Hub)</label>
+                <input type="text" id="cfgClusterHubPin" placeholder="Kosongkan untuk Cloud Hub (SSL resmi Google)" />
               </div>
 
               <div class="field-group mt-10">
@@ -725,7 +732,7 @@
 
             <div class="subcard">
               <h4>⬆ Seamless Update (SHA-256 + Auto-Rollback)</h4>
-              <p class="muted">Versi aktif: <b id="lblAppVersion">v2.9.1</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
+              <p class="muted">Versi aktif: <b id="lblAppVersion">v2.9.2</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
               <div class="row-2 mt-10">
                 <div>
                   <label class="field-lbl">Channel Update</label>
@@ -781,10 +788,10 @@
         <div id="opt-sys" class="m-panel">
           <div class="grid-2">
             <div class="subcard">
-              <h4>Pengaturan Smart Wave-Launch</h4>
+              <h4>Pengaturan Smart Wave-Launch &amp; Sinergi Executor</h4>
               <div class="row-3">
                 <div>
-                  <label class="field-lbl">Jeda Aman (dtk)</label>
+                  <label class="field-lbl">Jeda Wave (dtk)</label>
                   <input type="number" id="waveDelay" min="3" max="60" value="8" />
                 </div>
                 <div>
@@ -796,6 +803,24 @@
                   <input type="number" id="waveMaxRam" min="50" max="98" value="90" />
                 </div>
               </div>
+              <div class="row-2 mt-10">
+                <div>
+                  <label class="field-lbl">Grace Startup / Auto-Attach Executor (dtk)</label>
+                  <input type="number" id="cfgStartupGraceSec" min="10" max="120" value="25" />
+                </div>
+                <div>
+                  <label class="field-lbl">Path RobloxPlayerBeta / Bloxstrap (opsional, fix code 31)</label>
+                  <input type="text" id="cfgRobloxExePath" placeholder="Otomatis scan Roblox/Bloxstrap/Fishstrap" />
+                </div>
+              </div>
+              <label class="check-row mt-10">
+                <input type="checkbox" id="cfgExecutorCompanion" />
+                <span><b>Mode Executor Companion (Volt-Safe)</b> — matikan Mutex startup &amp; cegah HLMANAGER membuka Roblox di luar Volt (tetap deteksi akun Volt, Trim RAM &amp; sync ke Cloud Hub)</span>
+              </label>
+              <label class="check-row mt-10">
+                <input type="checkbox" id="cfgHoldMutexOnStartup" checked />
+                <span><b>Aktifkan Multi-Instance Mutex saat Startup</b> (otomatis mati jika Mode Executor Companion aktif)</span>
+              </label>
               <label class="check-row mt-10">
                 <input type="checkbox" id="cfgAutoRejoin" onchange="submitAutoRejoinSetting()" />
                 <span><b>Auto-Rejoin Watchdog</b> — launch ulang otomatis jika akun crash/disconnect &gt;20 dtk (target Place/Job disimpan permanen)</span>

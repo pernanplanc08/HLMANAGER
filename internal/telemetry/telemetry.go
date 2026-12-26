@@ -421,6 +421,47 @@ func (m *Manager) FindRunningPIDForUser(username string, userID int64, activePID
 	return 0
 }
 
+// LookupExternalPID resolves any known UserID, Username, or telemetry for a running Roblox PID
+// launched outside HLMANAGER (for example via Volt Executor Account Manager).
+func (m *Manager) LookupExternalPID(pid uint32) (string, int64, *AccountTelemetry) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	lr := m.logByPID[pid]
+	if lr == nil {
+		return "", 0, nil
+	}
+	var tele *AccountTelemetry
+	var uname string
+	if lr.UserID > 0 {
+		if t := m.byUserID[lr.UserID]; t != nil {
+			cp := *t
+			tele = &cp
+			uname = cp.Username
+		}
+	}
+	if tele == nil && (lr.PlaceID != "" || lr.ServerJobID != "" || lr.LastError != "") {
+		tele = &AccountTelemetry{
+			UserID:      lr.UserID,
+			Source:      "roblox_log",
+			PlaceID:     lr.PlaceID,
+			ServerJobID: lr.ServerJobID,
+			LogError:    lr.LastError,
+			UpdatedAt:   lr.UpdatedAt.Format("15:04:05"),
+		}
+	} else if tele != nil {
+		if lr.PlaceID != "" && tele.PlaceID == "" {
+			tele.PlaceID = lr.PlaceID
+		}
+		if lr.ServerJobID != "" && tele.ServerJobID == "" {
+			tele.ServerJobID = lr.ServerJobID
+		}
+		if lr.LastError != "" {
+			tele.LogError = lr.LastError
+		}
+	}
+	return uname, lr.UserID, tele
+}
+
 func (m *Manager) parseFlexibleJSON(raw []byte, fileStem string) int {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {

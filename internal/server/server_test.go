@@ -439,6 +439,15 @@ func TestAccountsGroupsOptimizerClusterNotifyRoutes(t *testing.T) {
 		{"POST", "/api/ram/wave-cancel", map[string]any{}, 200},
 		{"POST", "/api/accounts/launch-cancel", map[string]any{}, 200},
 		{"POST", "/api/cluster/config", map[string]any{
+			"mode":   "worker",
+			"hubUrl": "hlm_deadbeef1234567890",
+		}, 400},
+		{"POST", "/api/cluster/config", map[string]any{
+			"mode":           "worker",
+			"hubUrl":         "https://hlmanager-cloud-hub.run.app",
+			"fallbackHubUrl": "not-a-url",
+		}, 400},
+		{"POST", "/api/cluster/config", map[string]any{
 			"mode":           "hub",
 			"nodeName":       "Master-1",
 			"bindAddr":       "0.0.0.0",
@@ -447,6 +456,11 @@ func TestAccountsGroupsOptimizerClusterNotifyRoutes(t *testing.T) {
 			"strictHmac":     &strictTrue,
 			"fallbackHubUrl": "https://100.64.0.2:17965",
 			"generateSecret": true,
+		}, 200},
+		{"POST", "/api/config", map[string]any{
+			"executorCompanionMode": true,
+			"holdMutexOnStartup":    true,
+			"autoRejoinEnabled":     true,
 		}, 200},
 		{"POST", "/api/cluster/remove-node", map[string]any{"nodeName": "nonexistent"}, 200},
 		{"POST", "/api/notify/config", map[string]any{
@@ -462,5 +476,9 @@ func TestAccountsGroupsOptimizerClusterNotifyRoutes(t *testing.T) {
 		if rec := doReq(h, ep.method, ep.path, local, ep.body); rec.Code != ep.wantCode {
 			t.Fatalf("%s %s got %d, want %d: %s", ep.method, ep.path, rec.Code, ep.wantCode, rec.Body.String())
 		}
+	}
+
+	if gotCfg := srv.store.Get(); !gotCfg.ExecutorCompanionMode || gotCfg.HoldMutexOnStartup || gotCfg.AutoRejoinEnabled {
+		t.Fatalf("expected ExecutorCompanionMode to force HoldMutexOnStartup=false and AutoRejoinEnabled=false, got %+v", gotCfg)
 	}
 }

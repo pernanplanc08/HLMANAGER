@@ -659,6 +659,14 @@ function hydrateConfigForm(cfg) {
   if (rmux) rmux.value = cfg.robloxMutexName || "ROBLOX_singletonEvent";
   const rwin = document.getElementById("cfgRobloxWindowPrefixes");
   if (rwin) rwin.value = cfg.robloxWindowPrefixes || "";
+  const rexe = document.getElementById("cfgRobloxExePath");
+  if (rexe) rexe.value = cfg.robloxExePath || "";
+  const sgrace = document.getElementById("cfgStartupGraceSec");
+  if (sgrace) sgrace.value = cfg.startupGraceSec || 25;
+  const ecomp = document.getElementById("cfgExecutorCompanion");
+  if (ecomp) ecomp.checked = !!cfg.executorCompanionMode;
+  const hmux = document.getElementById("cfgHoldMutexOnStartup");
+  if (hmux) hmux.checked = cfg.holdMutexOnStartup !== false && !cfg.executorCompanionMode;
 
   const dwUrl = document.getElementById("cfgDiscordWebhook");
   if (dwUrl) dwUrl.value = cfg.discordWebhookUrl || "";
@@ -697,8 +705,16 @@ function collectConfigFromForm() {
   c.waveDelaySec = parseInt(document.getElementById("waveDelay").value, 10) || 8;
   c.waveMaxCpuPct = parseInt(document.getElementById("waveMaxCpu").value, 10) || 80;
   c.waveMaxRamPct = parseInt(document.getElementById("waveMaxRam").value, 10) || 90;
+  const sgrace = document.getElementById("cfgStartupGraceSec");
+  if (sgrace) c.startupGraceSec = Math.max(10, Math.min(120, parseInt(sgrace.value, 10) || 25));
+  const rexe = document.getElementById("cfgRobloxExePath");
+  if (rexe) c.robloxExePath = rexe.value.trim();
+  const ecomp = document.getElementById("cfgExecutorCompanion");
+  if (ecomp) c.executorCompanionMode = !!ecomp.checked;
+  const hmux = document.getElementById("cfgHoldMutexOnStartup");
+  if (hmux) c.holdMutexOnStartup = !c.executorCompanionMode && !!hmux.checked;
   const arCb = document.getElementById("cfgAutoRejoin");
-  if (arCb) c.autoRejoinEnabled = !!arCb.checked;
+  if (arCb) c.autoRejoinEnabled = !c.executorCompanionMode && !!arCb.checked;
   const alCb = document.getElementById("cfgAutoRecycleLeak");
   if (alCb) c.autoRecycleOnLeak = !!alCb.checked;
   const rmux = document.getElementById("cfgRobloxMutexName");
@@ -2176,12 +2192,70 @@ function copyClusterSecret() {
   navigator.clipboard.writeText(val).then(() => toast("Cluster Secret disalin ke clipboard."));
 }
 
-async function saveClusterConfig() {
-  const r = await api("/api/cluster/config", collectClusterPayload(false));
+function applyQuickConnectPacket() {
+  const input = document.getElementById("cfgQuickConnectPacket");
+  const raw = (input?.value || "").trim();
+  if (!raw) return toast("Tempel paket koneksi hlm-connect://... dari Cloud Hub terlebih dahulu.", true);
+  try {
+    let encoded = raw;
+    if (encoded.startsWith("hlm-connect://")) {
+      encoded = encoded.slice("hlm-connect://".length);
+    }
+    encoded = encoded.replace(/-/g, "+").replace(/_/g, "/");
+    while (encoded.length % 4) encoded += "=";
+    const decoded = JSON.parse(atob(encoded));
+    const url = String(decoded.u || decoded.url || "").trim().replace(/\/+$/, "");
+    const secret = String(decoded.s || decoded.secret || "").trim();
+    if (!/^https?:\/\//i.test(url) || !secret) {
+      return toast("Format paket koneksi tidak valid.", true);
+    }
+    const modeSel = document.getElementById("cfgClusterMode");
+    if (modeSel) {
+      modeSel.value = "worker";
+      if (typeof toggleClusterModeFields === "function") toggleClusterModeFields();
+    }
+    const uEl = document.getElementById("cfgClusterHubUrl");
+    if (uEl) uEl.value = url;
+    const fbEl = document.getElementById("cfgClusterFallbackUrl");
+    if (fbEl) fbEl.value = "";
+    const pinEl = document.getElementById("cfgClusterHubPin");
+    if (pinEl) pinEl.value = "";
+    const sEl = document.getElementById("cfgClusterSecret");
+    if (sEl) sEl.value = secret;
+    if (input) input.value = "";
+    toast("Paket koneksi terisi otomatis! Menyimpan & mengetes koneksi ke Cloud Hub...");
+    saveClusterConfig(true);
+  } catch (err) {
+    toast("Gagal membaca paket koneksi hlm-connect:// (pastikan tersalin utuh).", true);
+  }
+}
+
+async function saveClusterConfig(autoTest = false) {
+  const payload = collectClusterPayload(false);
+  const checkUrl = (lbl, val) => {
+    const v = (val || "").trim();
+    if (!v) return null;
+    if (v.startsWith("hlm_")) {
+      return `${lbl} berisi Cluster Secret Token (hlm_...)! Tempel token ke kotak Cluster Secret, bukan kotak URL.`;
+    }
+    if (!/^https?:\/\//i.test(v)) {
+      return `${lbl} harus diawali http:// atau https:// (contoh: https://...run.app).`;
+    }
+    return null;
+  };
+  const err1 = checkUrl("URL Hub Utama", payload.hubUrl);
+  if (err1) return toast(err1, true);
+  const err2 = checkUrl("URL Hub Cadangan", payload.fallbackHubUrl);
+  if (err2) return toast(err2, true);
+
+  const r = await api("/api/cluster/config", payload);
   if (r.ok) {
     if (r.secret) document.getElementById("cfgClusterSecret").value = r.secret;
     toast(r.needsRestart ? "Pengaturan Hub disimpan! Restart HLMANAGER 1x agar membuka listener HTTPS/jaringan Cluster." : "Pengaturan Multi-VPS Cluster disimpan!");
     pollStatus();
+    if (autoTest && payload.mode === "worker") {
+      await actionTestCluster();
+    }
   }
 }
 

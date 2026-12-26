@@ -40,12 +40,15 @@ func localAppData() string {
 	return filepath.Join(h, "AppData", "Local")
 }
 
-// FindRobloxVersionDirs returns version directories containing RobloxPlayerBeta.exe.
+// FindRobloxVersionDirs returns version directories containing RobloxPlayerBeta.exe
+// across official Roblox, Bloxstrap, Fishstrap, and Program Files installations.
 func FindRobloxVersionDirs() []string {
 	var found []string
 	seen := map[string]bool{}
 	roots := []string{
 		filepath.Join(localAppData(), "Roblox", "Versions"),
+		filepath.Join(localAppData(), "Bloxstrap", "Versions"),
+		filepath.Join(localAppData(), "Fishstrap", "Versions"),
 		filepath.Join(os.Getenv("ProgramFiles(x86)"), "Roblox", "Versions"),
 		filepath.Join(os.Getenv("ProgramFiles"), "Roblox", "Versions"),
 	}
@@ -68,6 +71,61 @@ func FindRobloxVersionDirs() []string {
 	}
 	sort.Strings(found)
 	return found
+}
+
+// FindNewestRobloxExecutable locates the best Roblox executable for direct fallback launch
+// when the Windows roblox-player: URI protocol is missing/broken (ShellExecute code 31).
+// Returns (exePath, kind) where kind is "player" (RobloxPlayerBeta.exe) or "launcher" (Bloxstrap/Fishstrap/RobloxPlayerLauncher.exe).
+func FindNewestRobloxExecutable(customPath string) (string, string) {
+	classify := func(p string) string {
+		base := strings.ToLower(filepath.Base(p))
+		if base == "bloxstrap.exe" || base == "fishstrap.exe" || base == "robloxplayerlauncher.exe" {
+			return "launcher"
+		}
+		return "player"
+	}
+
+	if cp := strings.TrimSpace(customPath); cp != "" {
+		if info, err := os.Stat(cp); err == nil {
+			if !info.IsDir() {
+				return cp, classify(cp)
+			}
+			candidate := filepath.Join(cp, "RobloxPlayerBeta.exe")
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate, "player"
+			}
+		}
+	}
+
+	// Prefer the most recently modified RobloxPlayerBeta.exe across all known version folders
+	var newestPath string
+	var newestMod int64
+	for _, dir := range FindRobloxVersionDirs() {
+		exe := filepath.Join(dir, "RobloxPlayerBeta.exe")
+		if info, err := os.Stat(exe); err == nil && !info.IsDir() {
+			mt := info.ModTime().UnixNano()
+			if newestPath == "" || mt > newestMod {
+				newestPath = exe
+				newestMod = mt
+			}
+		}
+	}
+	if newestPath != "" {
+		return newestPath, "player"
+	}
+
+	// Fallback to Bloxstrap / Fishstrap / RobloxPlayerLauncher bootstrappers if present
+	bootstrappers := []string{
+		filepath.Join(localAppData(), "Bloxstrap", "Bloxstrap.exe"),
+		filepath.Join(localAppData(), "Fishstrap", "Fishstrap.exe"),
+		filepath.Join(localAppData(), "Roblox", "Versions", "RobloxPlayerLauncher.exe"),
+	}
+	for _, b := range bootstrappers {
+		if info, err := os.Stat(b); err == nil && !info.IsDir() {
+			return b, "launcher"
+		}
+	}
+	return "", ""
 }
 
 func GlobalBasicSettingsPath() string {

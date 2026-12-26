@@ -5,6 +5,8 @@ package winapi
 import (
 	"encoding/base64"
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	"syscall"
 	"unsafe"
 )
@@ -109,6 +111,17 @@ func OpenProtocolURI(uri string) error {
 	)
 	if r1 <= 32 {
 		return fmt.Errorf("gagal membuka protokol roblox-player (code %d): %v", r1, callErr)
+	}
+	return nil
+}
+
+// LaunchExecutable starts a Windows executable (such as RobloxPlayerBeta.exe, Bloxstrap.exe, or Fishstrap.exe)
+// directly without relying on Windows URI protocol registration (fixes ShellExecute code 31).
+func LaunchExecutable(exePath string, args []string) error {
+	cmd := exec.Command(exePath, args...)
+	cmd.Dir = filepath.Dir(exePath)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("gagal meluncurkan langsung %s: %w", filepath.Base(exePath), err)
 	}
 	return nil
 }
