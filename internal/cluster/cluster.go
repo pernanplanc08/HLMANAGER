@@ -50,6 +50,9 @@ type RemoteCommand struct {
 	PID                uint32   `json:"pid,omitempty"`
 	EncryptedVaultJSON string   `json:"encryptedVaultJson,omitempty"` // Ciphertext-only vault.enc.json for E2E Vault Sync
 	CreatedAt          string   `json:"createdAt"`
+	IssuedAt           int64    `json:"issuedAt,omitempty"`
+	Nonce              string   `json:"nonce,omitempty"`
+	Signature          string   `json:"signature,omitempty"`
 }
 
 type HeartbeatResponse struct {
@@ -65,6 +68,7 @@ type NodeStatus struct {
 	Version          string                 `json:"version"`
 	Online           bool                   `json:"online"`
 	Unlocked         bool                   `json:"unlocked"`
+	LegacyAuth       bool                   `json:"legacyAuth,omitempty"`
 	LastSeen         string                 `json:"lastSeen"`
 	LastSeenSecAgo   int                    `json:"lastSeenSecAgo"`
 	RemoteAddr       string                 `json:"remoteAddr,omitempty"`
@@ -88,7 +92,17 @@ type ClusterSnapshot struct {
 	NodeName          string       `json:"nodeName"`
 	BindAddr          string       `json:"bindAddr"`
 	HubURL            string       `json:"hubUrl"`
+	FallbackHubURL    string       `json:"fallbackHubUrl,omitempty"`
+	ActiveHubURL      string       `json:"activeHubUrl,omitempty"`
+	UsingFallbackHub  bool         `json:"usingFallbackHub,omitempty"`
 	HasSecret         bool         `json:"hasSecret"`
+	StrictHMAC        bool         `json:"strictHmac"`
+	TLSEnabled        bool         `json:"tlsEnabled"`
+	TLSActive         bool         `json:"tlsActive"`
+	RemotePort        int          `json:"remotePort"`
+	TLSFingerprint    string       `json:"tlsFingerprint,omitempty"`
+	HubCertSHA256     string       `json:"hubCertSha256,omitempty"`
+	RemoteURLs        []string     `json:"remoteUrls,omitempty"`
 	WorkerConnected   bool         `json:"workerConnected"`
 	WorkerLastSync    string       `json:"workerLastSync,omitempty"`
 	WorkerLastError   string       `json:"workerLastError,omitempty"`
@@ -103,34 +117,61 @@ type nodeEntry struct {
 	remoteAddr  string
 	lastSeenAt  time.Time
 	wasOffline  bool
+	legacyAuth  bool
 	pendingCmds []RemoteCommand
 }
 
 type Manager struct {
-	store    *config.Store
-	engine   *optimizer.Engine
-	vault    *accounts.Vault
-	notifier *notify.Notifier
-	http     *http.Client
+	store       *config.Store
+	engine      *optimizer.Engine
+	vault       *accounts.Vault
+	notifier    *notify.Notifier
+	http        *http.Client
+	httpPin     string
+	replayCache *ReplayCache
 
-	mu              sync.RWMutex
-	nodes           map[string]*nodeEntry // lowercase nodeName -> entry
-	workerConnected bool
-	workerLastSync  string
-	workerLastErr   string
-	stopCh          chan struct{}
+	mu                sync.RWMutex
+	nodes             map[string]*nodeEntry // lowercase nodeName -> entry
+	workerConnected   bool
+	workerLastSync    string
+	workerLastErr     string
+	primaryFailCount  int
+	usingFallbackHub  bool
+	activeHubURL      string
+	fallbackTickCount int
+	tlsActive         bool
+	tlsPort           int
+	tlsFingerprint    string
+	stopCh            chan struct{}
 }
 
 func NewManager(store *config.Store, engine *optimizer.Engine, vault *accounts.Vault, notifier *notify.Notifier) *Manager {
 	return &Manager{
-		store:    store,
-		engine:   engine,
-		vault:    vault,
-		notifier: notifier,
-		http:     &http.Client{Timeout: 6 * time.Second},
-		nodes:    make(map[string]*nodeEntry),
-		stopCh:   make(chan struct{}),
+		store:       store,
+		engine:      engine,
+		vault:       vault,
+		notifier:    notifier,
+		http:        NewWorkerHTTPClient("", 6*time.Second),
+		replayCache: NewReplayCache(),
+		nodes:       make(map[string]*nodeEntry),
+		stopCh:      make(chan struct{}),
 	}
+}
+
+// SetTLSInfo records the active Remote/Cluster HTTPS listener state & certificate SHA-256 fingerprint.
+func (m *Manager) SetTLSInfo(active bool, port int, fingerprint string) {
+	m.mu.Lock()
+	m.tlsActive = active
+	m.tlsPort = port
+	m.tlsFingerprint = fingerprint
+	m.mu.Unlock()
+}
+
+// TLSFingerprint returns the Hub's active certificate SHA-256 fingerprint.
+func (m *Manager) TLSFingerprint() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.tlsFingerprint
 }
 
 func GenerateSecret() string {
@@ -158,13 +199,47 @@ func (m *Manager) ValidateAuth(authHeader string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(secret)) == 1
 }
 
+// ValidateHeartbeatRequest verifies cluster authentication with HMAC-SHA256 + anti-replay nonce.
+// If ClusterStrictHMAC is false and no HMAC headers are present, falls back to Bearer-only with legacy=true.
+func (m *Manager) ValidateHeartbeatRequest(authHeader, tsHeader, nonce, sigHeader string, body []byte) (legacy bool, err error) {
+	cfg := m.store.Get()
+	secret := strings.TrimSpace(cfg.ClusterSecret)
+	if secret == "" {
+		return false, fmt.Errorf("Cluster Secret belum dikonfigurasi di Hub")
+	}
+	hasHMAC := strings.TrimSpace(tsHeader) != "" || strings.TrimSpace(nonce) != "" || strings.TrimSpace(sigHeader) != ""
+	if hasHMAC {
+		if err := VerifyRequest(secret, tsHeader, nonce, sigHeader, body, m.replayCache, time.Now()); err != nil {
+			return false, err
+		}
+		if strings.TrimSpace(authHeader) != "" && !m.ValidateAuth(authHeader) {
+			return false, fmt.Errorf("Cluster Secret salah / tidak valid")
+		}
+		return false, nil
+	}
+	if cfg.ClusterStrictHMAC {
+		return false, fmt.Errorf("Worker wajib memakai tanda tangan HMAC (v2.9+). Update Worker atau matikan Strict HMAC sementara")
+	}
+	if !m.ValidateAuth(authHeader) {
+		return false, fmt.Errorf("Cluster Secret salah / tidak valid")
+	}
+	return true, nil
+}
+
 // HandleHeartbeat processes a Worker VPS status push and returns any queued remote commands.
 func (m *Manager) HandleHeartbeat(payload HeartbeatPayload, remoteAddr string) HeartbeatResponse {
+	return m.HandleHeartbeatWithMeta(payload, remoteAddr, false)
+}
+
+// HandleHeartbeatWithMeta processes a Worker VPS status push, signs queued commands with HMAC-SHA256,
+// and records whether the Worker used legacy Bearer-only auth.
+func (m *Manager) HandleHeartbeatWithMeta(payload HeartbeatPayload, remoteAddr string, legacyAuth bool) HeartbeatResponse {
 	name := strings.TrimSpace(payload.NodeName)
 	if name == "" {
 		return HeartbeatResponse{OK: false, Error: "nodeName wajib diisi"}
 	}
 	key := strings.ToLower(name)
+	cfg := m.store.Get()
 
 	m.mu.Lock()
 	entry, ok := m.nodes[key]
@@ -179,13 +254,20 @@ func (m *Manager) HandleHeartbeat(payload HeartbeatPayload, remoteAddr string) H
 	entry.payload = payload
 	entry.remoteAddr = remoteAddr
 	entry.lastSeenAt = time.Now()
+	entry.legacyAuth = legacyAuth
 	cmds := entry.pendingCmds
 	entry.pendingCmds = nil
 	m.mu.Unlock()
 
+	if secret := strings.TrimSpace(cfg.ClusterSecret); secret != "" {
+		for i := range cmds {
+			SignCommand(secret, &cmds[i])
+		}
+	}
+
 	return HeartbeatResponse{
 		OK:       true,
-		HubName:  m.store.Get().ClusterNodeName,
+		HubName:  cfg.ClusterNodeName,
 		Commands: cmds,
 	}
 }
@@ -264,6 +346,7 @@ func (m *Manager) Snapshot() ClusterSnapshot {
 			Version:          e.payload.Version,
 			Online:           online,
 			Unlocked:         e.payload.Unlocked,
+			LegacyAuth:       e.legacyAuth,
 			LastSeen:         e.lastSeenAt.Format("15:04:05"),
 			LastSeenSecAgo:   ageSec,
 			RemoteAddr:       e.remoteAddr,
@@ -292,12 +375,39 @@ func (m *Manager) Snapshot() ClusterSnapshot {
 	if mode == "" {
 		mode = "standalone"
 	}
+	rPort := m.tlsPort
+	if rPort <= 0 {
+		rPort = cfg.RemotePort
+	}
+	if rPort <= 0 {
+		rPort = 17965
+	}
+	var remoteURLs []string
+	if m.tlsActive || cfg.RemoteAccessEnabled || mode == "hub" {
+		scheme := "https"
+		if !m.tlsActive && !cfg.ClusterTLSEnabled {
+			scheme = "http"
+		}
+		for _, ip := range DetectLocalIPs() {
+			remoteURLs = append(remoteURLs, fmt.Sprintf("%s://%s:%d", scheme, ip, rPort))
+		}
+	}
 	return ClusterSnapshot{
 		Mode:              mode,
 		NodeName:          cfg.ClusterNodeName,
 		BindAddr:          cfg.ClusterBindAddr,
 		HubURL:            cfg.ClusterHubURL,
+		FallbackHubURL:    cfg.ClusterFallbackHubURL,
+		ActiveHubURL:      m.activeHubURL,
+		UsingFallbackHub:  m.usingFallbackHub,
 		HasSecret:         strings.TrimSpace(cfg.ClusterSecret) != "",
+		StrictHMAC:        cfg.ClusterStrictHMAC,
+		TLSEnabled:        cfg.ClusterTLSEnabled,
+		TLSActive:         m.tlsActive,
+		RemotePort:        rPort,
+		TLSFingerprint:    m.tlsFingerprint,
+		HubCertSHA256:     cfg.ClusterHubCertSHA256,
+		RemoteURLs:        remoteURLs,
 		WorkerConnected:   m.workerConnected,
 		WorkerLastSync:    m.workerLastSync,
 		WorkerLastError:   m.workerLastErr,
@@ -414,10 +524,55 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 	}
 }
 
+func (m *Manager) getWorkerClient(pin string) *http.Client {
+	normPin := NormalizeFingerprint(pin)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.http == nil || m.httpPin != normPin {
+		m.http = NewWorkerHTTPClient(normPin, 6*time.Second)
+		m.httpPin = normPin
+	}
+	return m.http
+}
+
+func (m *Manager) sendHeartbeatToURL(hubURL, secret, pin string, body []byte) (HeartbeatResponse, error) {
+	ts := time.Now().Unix()
+	nonce := GenerateNonce()
+	sig := SignRequest(secret, ts, nonce, body)
+
+	req, err := http.NewRequest(http.MethodPost, hubURL+"/api/cluster/heartbeat", bytes.NewReader(body))
+	if err != nil {
+		return HeartbeatResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set(HeaderTimestamp, fmt.Sprintf("%d", ts))
+	req.Header.Set(HeaderNonce, nonce)
+	req.Header.Set(HeaderSignature, sig)
+
+	resp, err := m.getWorkerClient(pin).Do(req)
+	if err != nil {
+		return HeartbeatResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	var hResp HeartbeatResponse
+	_ = json.NewDecoder(resp.Body).Decode(&hResp)
+	if resp.StatusCode != http.StatusOK || !hResp.OK {
+		errMsg := hResp.Error
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("HTTP %d dari Hub", resp.StatusCode)
+		}
+		return hResp, fmt.Errorf("%s", errMsg)
+	}
+	return hResp, nil
+}
+
 func (m *Manager) pushHeartbeatOnce(cfg config.Config) error {
-	hubURL := strings.TrimRight(strings.TrimSpace(cfg.ClusterHubURL), "/")
+	primaryURL := strings.TrimRight(strings.TrimSpace(cfg.ClusterHubURL), "/")
+	fallbackURL := strings.TrimRight(strings.TrimSpace(cfg.ClusterFallbackHubURL), "/")
 	secret := strings.TrimSpace(cfg.ClusterSecret)
-	if hubURL == "" || secret == "" {
+	if primaryURL == "" || secret == "" {
 		m.mu.Lock()
 		m.workerConnected = false
 		m.workerLastErr = "Hub URL atau Cluster Secret belum diisi"
@@ -430,44 +585,94 @@ func (m *Manager) pushHeartbeatOnce(cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, hubURL+"/api/cluster/heartbeat", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+secret)
 
-	resp, err := m.http.Do(req)
-	if err != nil {
-		m.mu.Lock()
-		m.workerConnected = false
-		m.workerLastErr = err.Error()
-		m.mu.Unlock()
-		return err
-	}
-	defer resp.Body.Close()
-
-	var hResp HeartbeatResponse
-	_ = json.NewDecoder(resp.Body).Decode(&hResp)
-	if resp.StatusCode != http.StatusOK || !hResp.OK {
-		errMsg := hResp.Error
-		if errMsg == "" {
-			errMsg = fmt.Sprintf("HTTP %d dari Hub", resp.StatusCode)
+	m.mu.Lock()
+	useFallback := m.usingFallbackHub && fallbackURL != ""
+	probePrimary := false
+	if useFallback {
+		m.fallbackTickCount++
+		if m.fallbackTickCount%3 == 0 {
+			probePrimary = true
 		}
+	}
+	m.mu.Unlock()
+
+	var (
+		hResp     HeartbeatResponse
+		usedURL   string
+		usedBack  bool
+		sendErr   error
+	)
+
+	if !useFallback || probePrimary {
+		hResp, sendErr = m.sendHeartbeatToURL(primaryURL, secret, cfg.ClusterHubCertSHA256, body)
+		if sendErr == nil {
+			usedURL = primaryURL
+			usedBack = false
+			m.mu.Lock()
+			wasFallback := m.usingFallbackHub
+			m.primaryFailCount = 0
+			m.usingFallbackHub = false
+			m.fallbackTickCount = 0
+			m.mu.Unlock()
+			if wasFallback {
+				m.engine.Log("info", "Multi-VPS Cluster: Hub utama (%s) pulih — kembali dari Hub cadangan.", primaryURL)
+			}
+		} else {
+			m.mu.Lock()
+			m.primaryFailCount++
+			fails := m.primaryFailCount
+			m.mu.Unlock()
+			if fallbackURL != "" && (fails >= 3 || useFallback) {
+				hResp2, err2 := m.sendHeartbeatToURL(fallbackURL, secret, "", body)
+				if err2 == nil {
+					hResp = hResp2
+					sendErr = nil
+					usedURL = fallbackURL
+					usedBack = true
+					m.mu.Lock()
+					if !m.usingFallbackHub {
+						m.engine.Log("warn", "Multi-VPS Cluster: Hub utama gagal %dx — failover otomatis ke Hub cadangan (%s).", fails, fallbackURL)
+					}
+					m.usingFallbackHub = true
+					m.mu.Unlock()
+				} else {
+					sendErr = fmt.Errorf("Primary (%v) & Backup (%v)", sendErr, err2)
+				}
+			}
+		}
+	} else {
+		hResp, sendErr = m.sendHeartbeatToURL(fallbackURL, secret, "", body)
+		if sendErr == nil {
+			usedURL = fallbackURL
+			usedBack = true
+		}
+	}
+
+	if sendErr != nil {
 		m.mu.Lock()
 		m.workerConnected = false
-		m.workerLastErr = errMsg
+		m.workerLastErr = sendErr.Error()
 		m.mu.Unlock()
-		return fmt.Errorf("%s", errMsg)
+		return sendErr
 	}
 
 	m.mu.Lock()
 	m.workerConnected = true
 	m.workerLastSync = time.Now().Format("15:04:05")
 	m.workerLastErr = ""
+	m.activeHubURL = usedURL
+	m.usingFallbackHub = usedBack
 	m.mu.Unlock()
 
+	now := time.Now()
 	for _, cmd := range hResp.Commands {
+		if cmd.Signature != "" || cfg.ClusterStrictHMAC {
+			if verr := VerifyCommand(secret, cmd, m.replayCache, now); verr != nil {
+				m.engine.Log("error", "Keamanan Cluster: Remote Command [%s] ditolak -> %v", cmd.Action, verr)
+				continue
+			}
+		}
 		m.executeLocalCommand(cmd)
 	}
 	return nil

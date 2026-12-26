@@ -7,15 +7,61 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v2.7.0)"
+        description: "Release tag name (e.g. v2.9.0)"
         required: false
         default: ""
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Run Windows vet & unit tests
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Build & headless Windows smoke test
+        shell: pwsh
+        run: |
+          go build -trimpath -ldflags="-s -w" -o HLMANAGER-smoke.exe .
+          $proc = Start-Process -FilePath ".\HLMANAGER-smoke.exe" -ArgumentList "--no-open","--port=18999" -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 20; $i++) {
+              Start-Sleep -Milliseconds 300
+              try {
+                $ping = Invoke-RestMethod -Uri "http://127.0.0.1:18999/api/system/ping" -TimeoutSec 2
+                if ($ping.ok -eq $true -and $ping.app -eq "HLMANAGER") {
+                  Write-Host "Windows smoke ping OK: $($ping | ConvertTo-Json -Compress)"
+                  $ok = $true
+                  break
+                }
+              } catch {}
+            }
+            if (-not $ok) { throw "Windows smoke test ping failed" }
+            $diag = Invoke-RestMethod -Uri "http://127.0.0.1:18999/api/system/diagnostics" -TimeoutSec 2
+            Write-Host "Windows diagnostics OK: isWindows=$($diag.isWindows) mutex=$($diag.mutex.active)"
+            Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18999/api/shutdown" -TimeoutSec 2 | Out-Null
+            Start-Sleep -Seconds 1
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+
   release-win64:
+    needs: verify-windows
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -26,17 +72,52 @@ jobs:
         with:
           go-version: "1.24"
 
-      - name: Run vet & unit tests
+      - name: Run Linux vet, JS syntax check & race unit tests
         run: |
+          node --check internal/server/web/app.js
           go vet ./...
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
-          go test -v ./...
+          go test -race -count=1 ./...
 
       - name: Cross-compile Windows x64 binaries & portable package
         run: |
           chmod +x build.sh
           ./build.sh
           ls -lh dist/ dist/HLMANAGER/
+
+      - name: Optional Authenticode signing (when WINDOWS_CERT_PFX_BASE64 secret is configured)
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$WINDOWS_CERT_PFX_BASE64" ]; then
+            echo "Code signing skipped (WINDOWS_CERT_PFX_BASE64 secret not set)."
+            exit 0
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq osslsigncode
+          echo "$WINDOWS_CERT_PFX_BASE64" | base64 -d > /tmp/codesign.pfx
+          for bin in dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe; do
+            osslsigncode sign -pkcs12 /tmp/codesign.pfx -pass "$WINDOWS_CERT_PASSWORD" \
+              -n "HLMANAGER" -t http://timestamp.digicert.com -h sha256 \
+              -in "$bin" -out "${bin}.signed"
+            mv "${bin}.signed" "$bin"
+          done
+          rm -f /tmp/codesign.pfx
+          cp dist/HLMANAGER.exe dist/HLMANAGER/HLMANAGER.exe
+          cp dist/HLMANAGER-console.exe dist/HLMANAGER/HLMANAGER-console.exe
+          rm -f dist/HLMANAGER-win64.zip
+          (cd dist && zip -rq HLMANAGER-win64.zip HLMANAGER)
+          (cd dist && sha256sum HLMANAGER.exe RoScale64.exe HLMANAGER-console.exe HLMANAGER-win64.zip > SHA256SUMS.txt)
+
+      - name: Generate build provenance attestation (best-effort)
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/HLMANAGER.exe
+            dist/RoScale64.exe
+            dist/HLMANAGER-console.exe
+            dist/HLMANAGER-win64.zip
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -62,6 +143,6 @@ jobs:
             gh release upload "$TAG" dist/HLMANAGER-win64.zip dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe dist/SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" dist/HLMANAGER-win64.zip dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe dist/SHA256SUMS.txt \
-              --title "HLMANAGER $TAG (Bulletproof Portable + Multi-VPS Edition)" \
-              --notes "Download **\`HLMANAGER-win64.zip\`** untuk paket folder utuh portable (\`HLMANAGER/\` dengan \`portable.mode\`, \`data/\`, \`backups/\`, \`BACA-DULU.txt\`), atau gunakan **1-Click Update Otomatis (SHA-256)** langsung dari dalam HLMANAGER."
+              --title "HLMANAGER $TAG (Secure Core & Remote Ready Edition)" \
+              --notes "Download **\`HLMANAGER-win64.zip\`** untuk paket folder utuh portable (\`HLMANAGER/\` dengan \`portable.mode\`, \`data/\`, \`backups/\`, \`BACA-DULU.txt\`), atau gunakan **1-Click Update Otomatis (SHA-256 + Auto-Rollback)** langsung dari dalam HLMANAGER."
           fi

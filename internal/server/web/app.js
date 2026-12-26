@@ -6,6 +6,8 @@ let latestCluster = { mode: "standalone", nodeName: "Lokal", nodes: [] };
 let latestBackups = [];
 let activeNodeFilter = "__local__"; // "__local__", "__all_nodes__", or remote nodeName
 let latestSecurity = { unlocked: false, needsSetup: false, needsMigration: false, legacyCount: 0 };
+let latestRemoteAuth = { isLocal: true, remoteAccessEnabled: false, hasPassword: false, authenticated: true, activeSessions: 0 };
+let remoteLoginRequired = false;
 let selectedIDs = new Set();
 let selectedRemoteIDs = new Set();
 let statusFilter = "all";
@@ -34,6 +36,21 @@ function toast(msg, isErr = false) {
   toastTimer = setTimeout(() => el.classList.add("hidden"), 4000);
 }
 
+function showRemoteLoginOverlay(show, errMsg = "") {
+  remoteLoginRequired = !!show;
+  const scr = document.getElementById("remoteLoginScreen");
+  if (scr) scr.classList.toggle("hidden", !show);
+  const errEl = document.getElementById("remoteLoginError");
+  if (errEl) {
+    if (errMsg) {
+      errEl.textContent = errMsg;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+  }
+}
+
 async function api(url, body = null) {
   try {
     const opts = body !== null
@@ -41,13 +58,19 @@ async function api(url, body = null) {
       : { method: "GET" };
     const r = await fetch(url, opts);
     const data = await r.json();
+    if (r.status === 401 && data.remoteAuthRequired) {
+      showRemoteLoginOverlay(true);
+      return data;
+    }
     if (r.status === 423 || data.locked) {
       updateLockOverlay({ unlocked: false, needsSetup: latestSecurity.needsSetup });
     }
     if (!data.ok && data.error) toast(data.error, true);
     return data;
   } catch (e) {
-    toast("Koneksi ke server lokal terputus: " + e.message, true);
+    if (!remoteLoginRequired) {
+      toast("Koneksi ke server lokal terputus: " + e.message, true);
+    }
     return { ok: false, error: e.message };
   }
 }
@@ -604,7 +627,7 @@ function hydrateConfigForm(cfg) {
   const tf = document.getElementById("cfgTelemetryFolder");
   if (tf) tf.value = cfg.telemetryFolder || "";
 
-  // Cluster & Webhook fields
+  // Cluster, Remote Access, Channel, Compatibility & Webhook fields
   const cm = document.getElementById("cfgClusterMode");
   if (cm) {
     cm.value = cfg.clusterMode || "standalone";
@@ -614,10 +637,28 @@ function hydrateConfigForm(cfg) {
   if (cn) cn.value = cfg.clusterNodeName || "";
   const cb = document.getElementById("cfgClusterBindAddr");
   if (cb) cb.value = cfg.clusterBindAddr || "127.0.0.1";
+  const rp = document.getElementById("cfgRemotePort");
+  if (rp) rp.value = cfg.remotePort || 17965;
+  const ctls = document.getElementById("cfgClusterTls");
+  if (ctls) ctls.checked = cfg.clusterTlsEnabled !== false;
+  const chmac = document.getElementById("cfgClusterStrictHmac");
+  if (chmac) chmac.checked = cfg.clusterStrictHmac !== false;
   const cu = document.getElementById("cfgClusterHubUrl");
   if (cu) cu.value = cfg.clusterHubUrl || "";
+  const cfu = document.getElementById("cfgClusterFallbackUrl");
+  if (cfu) cfu.value = cfg.clusterFallbackHubUrl || "";
+  const cpin = document.getElementById("cfgClusterHubPin");
+  if (cpin) cpin.value = cfg.clusterHubCertSha256 || "";
   const cs = document.getElementById("cfgClusterSecret");
   if (cs && cfg.clusterSecret) cs.value = cfg.clusterSecret;
+  const remEn = document.getElementById("cfgRemoteEnabled");
+  if (remEn) remEn.checked = !!cfg.remoteAccessEnabled;
+  const uCh = document.getElementById("cfgUpdateChannel");
+  if (uCh) uCh.value = cfg.updateChannel === "beta" ? "beta" : "stable";
+  const rmux = document.getElementById("cfgRobloxMutexName");
+  if (rmux) rmux.value = cfg.robloxMutexName || "ROBLOX_singletonEvent";
+  const rwin = document.getElementById("cfgRobloxWindowPrefixes");
+  if (rwin) rwin.value = cfg.robloxWindowPrefixes || "";
 
   const dwUrl = document.getElementById("cfgDiscordWebhook");
   if (dwUrl) dwUrl.value = cfg.discordWebhookUrl || "";
@@ -660,6 +701,10 @@ function collectConfigFromForm() {
   if (arCb) c.autoRejoinEnabled = !!arCb.checked;
   const alCb = document.getElementById("cfgAutoRecycleLeak");
   if (alCb) c.autoRecycleOnLeak = !!alCb.checked;
+  const rmux = document.getElementById("cfgRobloxMutexName");
+  if (rmux) c.robloxMutexName = rmux.value.trim() || "ROBLOX_singletonEvent";
+  const rwin = document.getElementById("cfgRobloxWindowPrefixes");
+  if (rwin) c.robloxWindowPrefixes = rwin.value.trim();
   c.defaultPlaceId = document.getElementById("placeIdInput").value.trim();
   c.defaultJobId = document.getElementById("jobIdInput").value.trim();
   const tf = document.getElementById("cfgTelemetryFolder");
@@ -670,6 +715,12 @@ function collectConfigFromForm() {
 async function pollStatus() {
   const data = await api("/api/status");
   if (!data.ok) return;
+
+  showRemoteLoginOverlay(false);
+  if (data.remoteAuth) {
+    latestRemoteAuth = data.remoteAuth;
+    renderRemoteAuthStatus();
+  }
 
   if (data.security) {
     updateLockOverlay(data.security);
@@ -682,6 +733,18 @@ async function pollStatus() {
   const dw = data.directWave || {};
   const ck = data.cookieCheck || {};
   const tele = data.telemetry || {};
+
+  // Rate limit pill
+  const rlBadge = document.getElementById("badgeRateLimit");
+  if (rlBadge) {
+    const rl = tele.rateLimit || {};
+    if (rl.limited) {
+      rlBadge.textContent = `⏳ Roblox Cooldown (${rl.remainingSec || 0}d)`;
+      rlBadge.classList.remove("hidden");
+    } else {
+      rlBadge.classList.add("hidden");
+    }
+  }
 
   if (data.appVersion) {
     const vEl = document.getElementById("lblAppVersion");
@@ -1837,14 +1900,18 @@ function renderClusterIndicators() {
   const c = latestCluster || { mode: "standalone", nodes: [] };
   const badge = document.getElementById("badgeCluster");
   const stEl = document.getElementById("lblClusterStatus");
+  const fpWrap = document.getElementById("tlsFingerprintWrap");
+  const fpEl = document.getElementById("lblTlsFingerprint");
   const nodes = c.nodes || [];
 
   if (badge) {
     if (c.mode === "hub") {
-      badge.textContent = `🌐 Hub (${c.onlineNodeCount || 0}/${nodes.length} VPS)`;
+      const tlsTag = c.tlsActive ? " 🔒" : "";
+      badge.textContent = `🌐 Hub${tlsTag} (${c.onlineNodeCount || 0}/${nodes.length} VPS)`;
       badge.className = (c.onlineNodeCount || 0) > 0 ? "mini-pill ok" : "mini-pill warn";
     } else if (c.mode === "worker") {
-      badge.textContent = c.workerConnected ? `🌐 Worker: Connected` : `🌐 Worker: Offline`;
+      const fbTag = c.usingFallbackHub ? " [Backup]" : "";
+      badge.textContent = c.workerConnected ? `🌐 Worker${fbTag}: Connected` : `🌐 Worker: Offline`;
       badge.className = c.workerConnected ? "mini-pill ok" : "mini-pill warn";
     } else {
       badge.textContent = "🌐 Lokal";
@@ -1852,17 +1919,138 @@ function renderClusterIndicators() {
     }
   }
 
+  if (fpWrap && fpEl) {
+    if (c.tlsFingerprint) {
+      fpEl.textContent = c.tlsFingerprint;
+      fpWrap.classList.remove("hidden");
+    } else {
+      fpWrap.classList.add("hidden");
+    }
+  }
+
   if (stEl) {
     if (c.mode === "hub") {
-      stEl.textContent = `Master Hub aktif (${c.nodeName}) • Bind ${c.bindAddr || "127.0.0.1"} • ${c.onlineNodeCount || 0} dari ${nodes.length} VPS online.`;
+      const tlsTxt = c.tlsActive ? `HTTPS :${c.remotePort}` : `HTTP (TLS mati)`;
+      const hmacTxt = c.strictHmac ? "Strict HMAC ON" : "Legacy v2.8 diizinkan";
+      stEl.textContent = `Master Hub aktif (${c.nodeName}) • ${tlsTxt} • ${hmacTxt} • ${c.onlineNodeCount || 0} dari ${nodes.length} VPS online.`;
     } else if (c.mode === "worker") {
+      const target = c.activeHubUrl || c.hubUrl;
+      const fb = c.usingFallbackHub ? " [FAILOVER BACKUP HUB]" : "";
       stEl.textContent = c.workerConnected
-        ? `Terhubung ke Hub (${c.hubUrl}) • Sync terakhir: ${c.workerLastSync || "-"}`
+        ? `Terhubung ke Hub (${target})${fb} • Sync terakhir: ${c.workerLastSync || "-"}`
         : `Belum terhubung ke Hub: ${c.workerLastError || "menunggu sync..."}`;
     } else {
       stEl.textContent = "Status: Standalone (Lokal) — pilih Master Hub atau Worker Node untuk menghubungkan banyak VPS/PC.";
     }
   }
+}
+
+function renderRemoteAuthStatus() {
+  const ra = latestRemoteAuth || {};
+  const logoutBtn = document.getElementById("btnRemoteLogout");
+  if (logoutBtn) logoutBtn.classList.toggle("hidden", !!ra.isLocal);
+
+  const stEl = document.getElementById("lblRemoteAuthStatus");
+  const urlsEl = document.getElementById("lblRemoteUrls");
+  if (stEl) {
+    if (ra.remoteAccessEnabled) {
+      const tlsTxt = ra.tlsActive ? `HTTPS aktif di port ${ra.remotePort || 17965}` : "Perlu restart HLMANAGER 1x untuk membuka port HTTPS";
+      stEl.textContent = `Aktif (${tlsTxt}) • ${ra.activeSessions || 0} perangkat remote sedang login.`;
+    } else {
+      stEl.textContent = "Status: Mati (Dashboard hanya lokal 127.0.0.1)";
+    }
+  }
+  if (urlsEl) {
+    const urls = ra.remoteUrls || [];
+    if (ra.remoteAccessEnabled && urls.length > 0) {
+      urlsEl.textContent = "URL HP / Laptop (Tailscale/LAN): " + urls.join("  |  ");
+      urlsEl.classList.remove("hidden");
+    } else {
+      urlsEl.classList.add("hidden");
+    }
+  }
+}
+
+async function submitRemoteLogin(e) {
+  e.preventDefault();
+  const inp = document.getElementById("remoteLoginPass");
+  const btn = document.getElementById("remoteLoginBtn");
+  const password = inp ? inp.value : "";
+  if (!password) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    });
+    const data = await r.json();
+    if (data.ok) {
+      if (inp) inp.value = "";
+      showRemoteLoginOverlay(false);
+      toast("Berhasil login ke HLMANAGER Remote Dashboard!");
+      pollStatus();
+    } else {
+      showRemoteLoginOverlay(true, data.error || "Password salah.");
+    }
+  } catch (err) {
+    showRemoteLoginOverlay(true, "Gagal menghubungi server: " + err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function actionRemoteLogout() {
+  await api("/api/auth/logout", {});
+  showRemoteLoginOverlay(true);
+  toast("Kamu telah keluar dari sesi remote.");
+}
+
+async function saveRemoteAuthConfig() {
+  const enabled = !!document.getElementById("cfgRemoteEnabled")?.checked;
+  const password = document.getElementById("cfgRemotePassword")?.value || "";
+  const remotePort = parseInt(document.getElementById("cfgRemotePort")?.value, 10) || 17965;
+  const r = await api("/api/auth/config", { enabled, password, remotePort });
+  if (r.ok) {
+    const pInp = document.getElementById("cfgRemotePassword");
+    if (pInp) pInp.value = "";
+    toast(r.needsRestart
+      ? "Akses Remote disimpan! Restart HLMANAGER 1x agar membuka port HTTPS Remote."
+      : "Pengaturan Akses Remote disimpan!");
+    pollStatus();
+  }
+}
+
+async function actionRemoteLogoutAll() {
+  const r = await api("/api/auth/logout-all", {});
+  if (r.ok) {
+    toast(`Semua sesi remote (${r.cleared || 0} perangkat) telah dikeluarkan.`);
+    pollStatus();
+  }
+}
+
+function copyTlsFingerprint() {
+  const val = document.getElementById("lblTlsFingerprint")?.textContent.trim();
+  if (!val || val === "-") return toast("Fingerprint TLS belum tersedia.", true);
+  navigator.clipboard.writeText(val).then(() => toast("SHA-256 Pin Sertifikat TLS disalin ke clipboard."));
+}
+
+async function actionRunDiagnostics() {
+  const box = document.getElementById("lblDiagnostics");
+  const r = await api("/api/system/diagnostics");
+  if (!r.ok || !box) return;
+  const warns = (r.warnings || []).length > 0 ? ("⚠️ Peringatan:\n- " + r.warnings.join("\n- ")) : "✅ Semua pemeriksaan sehat (tidak ada peringatan).";
+  const lines = [
+    `Versi: v${r.appVersion} | Admin: ${r.isAdmin ? "YA" : "TIDAK"} | Channel: ${r.updateChannel || "stable"}`,
+    `Mutex: ${r.mutex?.active ? "AKTIF" : "MATI"} (${r.robloxMutexName || "ROBLOX_singletonEvent"}, Conflict=${!!r.mutex?.conflict})`,
+    `Client Roblox aktif: ${r.robloxClientCount || 0} | Rate-Limit Presence: ${r.rateLimit?.limited ? `COOLDOWN ${r.rateLimit.remainingSec}d` : "Normal"}`,
+    `Remote HTTPS: ${r.tlsActive ? "AKTIF :" + r.remotePort : "NONAKTIF"} | Strict HMAC: ${r.strictHmac ? "ON" : "OFF"} | Remote Web: ${r.remoteAccessEnabled ? "ON" : "OFF"}`,
+    `File Log Rotasi: ${r.logFile || "-"}`,
+    warns,
+  ];
+  box.textContent = lines.join("\n");
+  box.classList.remove("hidden");
+  toast("Diagnostik kompatibilitas & keamanan selesai.");
 }
 
 function renderNodeStrip() {
@@ -1910,9 +2098,10 @@ function renderNodeStrip() {
   nodes.forEach((n) => {
     const run = (n.accountCounts && ((n.accountCounts.running || 0) + (n.accountCounts.sleep || 0))) || 0;
     const isAct = activeNodeFilter === n.nodeName;
+    const legTag = n.legacyAuth ? ` <span title="Worker memakai auth v2.8 lama (tanpa HMAC)">⚠️</span>` : "";
     pills.push(`<button class="node-pill ${isAct ? "active" : ""} ${!n.online ? "offline" : ""}" onclick="selectNodeFilter('${escapeJs(n.nodeName)}')" title="CPU ${(n.cpuPercent || 0).toFixed(0)}% • RAM ${(n.ramUsedGB || 0).toFixed(1)}/${(n.ramTotalGB || 0).toFixed(0)} GB • Terakhir: ${n.lastSeen}">
       <span class="node-dot ${!n.online ? "off" : ""}"></span>
-      <span>${escapeHtml(n.nodeName)}</span>
+      <span>${escapeHtml(n.nodeName)}${legTag}</span>
       <span class="grp-cnt">${(n.accounts || []).length}</span>
       ${n.online ? (run > 0 ? `<span class="grp-run">${run}▶</span>` : `<span class="muted">${(n.cpuPercent || 0).toFixed(0)}%</span>`) : `<span style="color:#f87171">OFFLINE</span>`}
     </button>`);
@@ -1924,7 +2113,7 @@ function renderNodeStrip() {
     if (c.mode === "worker") {
       hint.textContent = c.workerConnected ? `Sync Hub OK (${c.workerLastSync})` : `Worker belum konek Hub`;
     } else if (c.mode === "hub") {
-      hint.textContent = `Master Hub • ${c.onlineNodeCount || 0}/${nodes.length} VPS Online`;
+      hint.textContent = `Master Hub${c.tlsActive ? " HTTPS" : ""} • ${c.onlineNodeCount || 0}/${nodes.length} VPS Online`;
     } else {
       hint.textContent = "";
     }
@@ -1956,12 +2145,24 @@ function selectNodeFilter(nodeKey) {
   renderAccountsTable();
 }
 
+function collectClusterPayload(generateSecret = false) {
+  return {
+    mode: document.getElementById("cfgClusterMode")?.value || "standalone",
+    nodeName: document.getElementById("cfgClusterNodeName")?.value.trim() || "",
+    bindAddr: document.getElementById("cfgClusterBindAddr")?.value || "127.0.0.1",
+    remotePort: parseInt(document.getElementById("cfgRemotePort")?.value, 10) || 17965,
+    tlsEnabled: document.getElementById("cfgClusterTls")?.checked !== false,
+    strictHmac: document.getElementById("cfgClusterStrictHmac")?.checked !== false,
+    hubUrl: document.getElementById("cfgClusterHubUrl")?.value.trim() || "",
+    fallbackHubUrl: document.getElementById("cfgClusterFallbackUrl")?.value.trim() || "",
+    hubCertSha256: document.getElementById("cfgClusterHubPin")?.value.trim() || "",
+    secret: document.getElementById("cfgClusterSecret")?.value.trim() || "",
+    generateSecret,
+  };
+}
+
 async function actionGenerateClusterSecret() {
-  const mode = document.getElementById("cfgClusterMode").value;
-  const nodeName = document.getElementById("cfgClusterNodeName").value.trim();
-  const bindAddr = document.getElementById("cfgClusterBindAddr").value;
-  const hubUrl = document.getElementById("cfgClusterHubUrl").value.trim();
-  const r = await api("/api/cluster/config", { mode, nodeName, bindAddr, hubUrl, generateSecret: true });
+  const r = await api("/api/cluster/config", collectClusterPayload(true));
   if (r.ok && r.secret) {
     document.getElementById("cfgClusterSecret").value = r.secret;
     toast("Cluster Secret baru dibuat! Salin token ini ke semua VPS Worker.");
@@ -1976,15 +2177,10 @@ function copyClusterSecret() {
 }
 
 async function saveClusterConfig() {
-  const mode = document.getElementById("cfgClusterMode").value;
-  const nodeName = document.getElementById("cfgClusterNodeName").value.trim();
-  const bindAddr = document.getElementById("cfgClusterBindAddr").value;
-  const hubUrl = document.getElementById("cfgClusterHubUrl").value.trim();
-  const secret = document.getElementById("cfgClusterSecret").value.trim();
-  const r = await api("/api/cluster/config", { mode, nodeName, bindAddr, hubUrl, secret });
+  const r = await api("/api/cluster/config", collectClusterPayload(false));
   if (r.ok) {
     if (r.secret) document.getElementById("cfgClusterSecret").value = r.secret;
-    toast(r.needsRestart ? "Pengaturan Hub (0.0.0.0) disimpan! Restart HLMANAGER 1x agar membuka listener jaringan Cluster." : "Pengaturan Multi-VPS Cluster disimpan!");
+    toast(r.needsRestart ? "Pengaturan Hub disimpan! Restart HLMANAGER 1x agar membuka listener HTTPS/jaringan Cluster." : "Pengaturan Multi-VPS Cluster disimpan!");
     pollStatus();
   }
 }
@@ -2096,14 +2292,15 @@ async function actionRemoveCurrentRemoteNode() {
   }
 }
 
-// Seamless Updater (1-Click Online SHA-256 + Offline) & Discord + Telegram Notifier
+// Seamless Updater (1-Click Online SHA-256 + Auto-Rollback + Channel) & Discord + Telegram Notifier
 async function actionCheckUpdate() {
   const token = document.getElementById("cfgGhToken")?.value.trim() || "";
+  const channel = document.getElementById("cfgUpdateChannel")?.value || "stable";
   const out = document.getElementById("lblUpdateResult");
   const dlBtn = document.getElementById("btnOnlineAutoUpdate");
   if (dlBtn) dlBtn.classList.add("hidden");
-  if (out) out.textContent = "Memeriksa rilis terbaru di GitHub...";
-  const r = await api("/api/system/check-update", { token });
+  if (out) out.textContent = `Memeriksa rilis terbaru (${channel}) di GitHub...`;
+  const r = await api("/api/system/check-update", { token, channel });
   if (!r.ok) {
     if (out) out.textContent = r.error || "Gagal memeriksa update.";
     return;
@@ -2111,21 +2308,23 @@ async function actionCheckUpdate() {
   if (out) {
     if (r.updateAvailable) {
       const shaNote = r.hasSha256 ? " • SHA-256 verified" : "";
-      out.innerHTML = `🎉 Versi baru tersedia: <b>v${escapeHtml(r.latestVersion)}</b> (sekarang v${escapeHtml(r.currentVersion)}${shaNote}) — <a href="${escapeHtml(r.releaseUrl)}" target="_blank" style="color:#38bdf8">Lihat di GitHub</a>`;
+      const preNote = r.prerelease ? " • Prerelease" : "";
+      out.innerHTML = `🎉 Versi baru tersedia: <b>v${escapeHtml(r.latestVersion)}</b> (sekarang v${escapeHtml(r.currentVersion)}${shaNote}${preNote}) — <a href="${escapeHtml(r.releaseUrl)}" target="_blank" style="color:#38bdf8">Lihat di GitHub</a>`;
       if (dlBtn && r.canAutoDownload) dlBtn.classList.remove("hidden");
     } else {
-      out.innerHTML = `✅ Kamu sudah memakai versi terbaru (<b>v${escapeHtml(r.currentVersion)}</b>).`;
+      out.innerHTML = `✅ Kamu sudah memakai versi terbaru pada channel <b>${escapeHtml(r.channel || channel)}</b> (<b>v${escapeHtml(r.currentVersion)}</b>).`;
     }
   }
 }
 
 async function actionDownloadOnlineUpdate() {
-  if (!confirm("Unduh HLMANAGER.exe versi terbaru dari GitHub, verifikasi SHA-256, backup brankas otomatis, lalu restart mulus tanpa menutup Roblox?")) return;
+  if (!confirm("Unduh HLMANAGER.exe versi terbaru dari GitHub, verifikasi SHA-256, backup brankas otomatis, lalu restart mulus dengan auto-rollback tanpa menutup Roblox?")) return;
   const token = document.getElementById("cfgGhToken")?.value.trim() || "";
+  const channel = document.getElementById("cfgUpdateChannel")?.value || "stable";
   const out = document.getElementById("lblUpdateResult");
   if (out) out.textContent = "⏳ Mengunduh binary & memverifikasi checksum SHA-256...";
   toast("Mengunduh update & memverifikasi SHA-256...");
-  const r = await api("/api/system/download-update", { token });
+  const r = await api("/api/system/download-update", { token, channel });
   if (r.ok) {
     if (out) out.textContent = "✅ " + (r.message || "Update diterapkan, memuat ulang...");
     toast(r.message || "Update diterapkan! Memuat ulang halaman...");

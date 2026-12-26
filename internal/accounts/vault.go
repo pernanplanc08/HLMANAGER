@@ -616,22 +616,37 @@ func (v *Vault) CheckAccount(id string) (AccountRecord, error) {
 	if err != nil {
 		return rec, err
 	}
-	req, err := http.NewRequest(http.MethodGet, v.authCheckURL, nil)
-	if err != nil {
-		return rec, err
-	}
-	req.Header.Set("Cookie", ".ROBLOSECURITY="+cookie)
-	req.Header.Set("User-Agent", robloxUserAgent)
-	req.Header.Set("Accept", "application/json")
+	var resp *http.Response
+	var body []byte
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := http.NewRequest(http.MethodGet, v.authCheckURL, nil)
+		if err != nil {
+			return rec, err
+		}
+		req.Header.Set("Cookie", ".ROBLOSECURITY="+cookie)
+		req.Header.Set("User-Agent", robloxUserAgent)
+		req.Header.Set("Accept", "application/json")
 
-	resp, err := v.http.Do(req)
-	nowStr := time.Now().Format("15:04:05")
-	if err != nil {
-		v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "warning", nowStr, "Jaringan error: "+err.Error())
-		return rec, err
+		resp, err = v.http.Do(req)
+		if err != nil {
+			if attempt < 2 {
+				time.Sleep(time.Duration(250*(attempt+1)) * time.Millisecond)
+				continue
+			}
+			nowStr := time.Now().Format("15:04:05")
+			v.updateCheckResult(id, rec.Username, rec.DisplayName, rec.UserID, "warning", nowStr, "Jaringan error: "+err.Error())
+			return rec, err
+		}
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		resp.Body.Close()
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < 2 {
+			delay := time.Duration(400*(1<<attempt)) * time.Millisecond
+			time.Sleep(delay)
+			continue
+		}
+		break
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	nowStr := time.Now().Format("15:04:05")
 
 	switch resp.StatusCode {
 	case http.StatusOK:
@@ -815,12 +830,28 @@ func (v *Vault) AnyValidCookie() string {
 
 // matchWindowTitleExact prevents false-matches like "farm1" matching "farm10 [PID 1234]".
 func matchWindowTitleExact(title, username string) bool {
+	return matchWindowTitleWithPrefixes(title, username, "")
+}
+
+func matchWindowTitleWithPrefixes(title, username, extraPrefixes string) bool {
 	t := strings.ToLower(strings.TrimSpace(title))
 	u := strings.ToLower(strings.TrimSpace(username))
 	if t == "" || u == "" {
 		return false
 	}
-	return t == u || strings.HasPrefix(t, u+" [pid ") || strings.HasPrefix(t, u+" - ")
+	if t == u || strings.HasPrefix(t, u+" [pid ") || strings.HasPrefix(t, u+" - ") {
+		return true
+	}
+	for _, p := range strings.Split(extraPrefixes, ",") {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(t, p+" "+u) || strings.HasPrefix(t, p+" - "+u) || strings.HasPrefix(t, p+": "+u) {
+			return true
+		}
+	}
+	return false
 }
 
 // ListWithLiveState merges stored vault records with live Roblox process & game telemetry.
@@ -861,7 +892,7 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			if usedPIDs[c.PID] {
 				continue
 			}
-			if matchWindowTitleExact(c.Title, r.Username) {
+			if matchWindowTitleWithPrefixes(c.Title, r.Username, cfg.RobloxWindowPrefixes) {
 				rb := &runtimeBinding{PID: c.PID, LaunchedAt: time.Now().Add(-30 * time.Second)}
 				if tgt, ok := v.lastTargets[r.ID]; ok {
 					rb.PlaceID = tgt.PlaceID

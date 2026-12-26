@@ -29,30 +29,34 @@ touch dist/HLMANAGER/data/.keep dist/HLMANAGER/backups/.keep
 
 cat > dist/HLMANAGER/BACA-DULU.txt << 'EOF'
 ================================================================
-  HLMANAGER (RoScale64) v2.8 — Bulletproof Portable Edition
+  HLMANAGER (RoScale64) v2.9 — Secure Core & Remote Ready
 ================================================================
 
 STRUKTUR FOLDER:
   HLMANAGER.exe          -> Aplikasi utama (klik 2x untuk buka)
   HLMANAGER-console.exe  -> Versi dengan console log (untuk debug)
   portable.mode          -> Penanda agar semua data disimpan rapi di .\data\
-  data\                  -> Lokasi brankas terenkripsi (vault.enc.json) & config
+  data\                  -> Lokasi brankas terenkripsi (vault.enc.json), cert TLS & config
+  data\logs\             -> File log rotasi otomatis (maks. 2 MB x 3, cookie/secret disensor)
   backups\               -> Auto-backup rolling terenkripsi (maks. 10 versi)
 
-FITUR UTAMA v2.8:
-  - System Tray Icon Windows: Tutup jendela dashboard tidak mematikan aplikasi;
-    klik kanan ikon HLMANAGER di System Tray (dekat jam) untuk Buka Dashboard,
-    Trim RAM, Ghost AFK, Kunci Brankas, atau Keluar Total.
-  - 1-Click Update Otomatis (SHA-256) & Anti Bentrok Cross-Mode:
-    Update langsung dari tab [Multi-VPS & Update] atau buka .exe versi baru —
-    otomatis verifikasi checksum SHA-256 & handoff halus tanpa menutup Roblox.
-  - Auto-Rejoin Permanen + Auto-Recycle Anti-Memory-Leak:
-    Target Place/Job disimpan permanen & client RAM bocor bisa di-restart otomatis.
-  - Notifikasi Real-Time Discord & Telegram Bot:
-    Alert Dead Cookie, Disconnect/Kicked, Commit RAM >= 90%, dan VPS Offline.
-  - Multi-VPS Pro:
-    Remote Bulk Launch, Remote Log Viewer, Cross-VPS Bulk Search, dan
-    E2E Encrypted Vault Sync (hanya ciphertext vault.enc.json AES-256-GCM).
+FITUR UTAMA v2.9:
+  - Keamanan Cluster TLS + HMAC-SHA256 Anti-Replay + Failover Hub:
+    Koneksi antar-VPS terenkripsi HTTPS (auto-cert ECDSA P-256 + SHA-256 Pin),
+    semua heartbeat & perintah jarak jauh bertanda tangan HMAC + anti-replay nonce,
+    plus dukungan URL Hub Cadangan (auto-failover jika Hub utama down >3x).
+  - Akses Dashboard Remote dari HP / Laptop (Opt-in via Tailscale/VPN):
+    Buka dashboard dari HP lewat HTTPS (port 17965) + Login sesi anti brute-force
+    & tampilan Mobile-Responsive. Endpoint sensitif (export cookie, ganti passcode,
+    shutdown) tetap terkunci STRICT LOCALHOST-ONLY (127.0.0.1).
+  - Seamless Update SHA-256 + Auto-Rollback & Channel Stable/Beta:
+    Jika versi baru gagal menyala setelah update, skrip swap otomatis mengembalikan
+    versi sebelumnya tanpa menutup Roblox.
+  - Ketahanan Roblox API & Diagnostik Kompatibilitas:
+    Adaptive backoff & circuit-breaker saat Roblox rate-limit (HTTP 429), override
+    nama Mutex/prefix window, dan tombol Diagnostik Kompatibilitas 1-klik.
+  - System Tray Icon Windows, Auto-Rejoin Permanen, Auto-Recycle Memory Leak,
+    Notifikasi Discord + Telegram (4 Event), dan Multi-VPS Pro.
 
 SHORTCUT KEYBOARD:
   Ctrl+F        : Cari username (tempel multi-baris otomatis buka Bulk Search)

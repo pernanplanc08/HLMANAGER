@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const AppVersion = "2.8.0"
+const AppVersion = "2.9.0"
 
 // globalLockDir holds port-scoped cross-mode active locks (e.g. %TEMP%/hlmanager-active-17964.lock)
 // so migrating from AppData RoScale64.exe to Portable HLMANAGER.exe on the same port hands off cleanly
@@ -248,8 +248,39 @@ func CheckExistingOrHandoff(appDir, currentVersion string, targetPort int, force
 	return "", false, false, nil
 }
 
-// LaunchSelfUpdateSwap writes a small Windows batch helper that waits for the current process to exit,
-// swaps newExePath over currentExePath (keeping .old backup), and relaunches with -replace.
+// BuildSelfUpdateSwapScript creates a Windows batch script that swaps newExePath over currentExePath
+// (keeping .old backup), starts the new executable with -replace, waits 5 seconds, and automatically
+// rolls back to .old if the new executable exits/crashes immediately.
+func BuildSelfUpdateSwapScript(currentExePath, newExePath string) string {
+	oldPath := currentExePath + ".old"
+	exeName := filepath.Base(currentExePath)
+	return fmt.Sprintf("@echo off\r\n"+
+		"timeout /t 2 /nobreak >nul\r\n"+
+		"if exist \"%s\" del /f /q \"%s\" >nul 2>&1\r\n"+
+		"move /y \"%s\" \"%s\" >nul 2>&1\r\n"+
+		"move /y \"%s\" \"%s\" >nul 2>&1\r\n"+
+		"start \"\" \"%s\" -replace\r\n"+
+		"timeout /t 5 /nobreak >nul\r\n"+
+		"tasklist /FI \"IMAGENAME eq %s\" 2>nul | find /I \"%s\" >nul\r\n"+
+		"if errorlevel 1 (\r\n"+
+		"  if exist \"%s\" (\r\n"+
+		"    move /y \"%s\" \"%s\" >nul 2>&1\r\n"+
+		"    start \"\" \"%s\" -replace\r\n"+
+		"  )\r\n"+
+		")\r\n"+
+		"del /f /q \"%%~f0\" >nul 2>&1\r\n",
+		oldPath, oldPath,
+		currentExePath, oldPath,
+		newExePath, currentExePath,
+		currentExePath,
+		exeName, exeName,
+		oldPath,
+		oldPath, currentExePath,
+		currentExePath,
+	)
+}
+
+// LaunchSelfUpdateSwap writes the Windows swap+auto-rollback helper and launches it detached.
 func LaunchSelfUpdateSwap(currentExePath, newExePath string) error {
 	if runtime.GOOS != "windows" {
 		return fmt.Errorf("auto-swap .exe hanya berjalan di Windows")
@@ -258,15 +289,7 @@ func LaunchSelfUpdateSwap(currentExePath, newExePath string) error {
 		return fmt.Errorf("file update baru tidak ditemukan: %w", err)
 	}
 	scriptPath := filepath.Join(filepath.Dir(currentExePath), ".hlmanager-update-swap.cmd")
-	oldPath := currentExePath + ".old"
-	script := fmt.Sprintf("@echo off\r\n"+
-		"timeout /t 2 /nobreak >nul\r\n"+
-		"if exist \"%s\" del /f /q \"%s\" >nul 2>&1\r\n"+
-		"move /y \"%s\" \"%s\" >nul 2>&1\r\n"+
-		"move /y \"%s\" \"%s\" >nul 2>&1\r\n"+
-		"start \"\" \"%s\" -replace\r\n"+
-		"del /f /q \"%%~f0\" >nul 2>&1\r\n",
-		oldPath, oldPath, currentExePath, oldPath, newExePath, currentExePath, currentExePath)
+	script := BuildSelfUpdateSwapScript(currentExePath, newExePath)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 		return err
 	}

@@ -96,7 +96,10 @@ type Manager struct {
 	stopCh         chan struct{}
 	presenceNowCh  chan struct{}
 
-	presenceURL string
+	presenceURL       string
+	rateLimitUntil    time.Time
+	rateLimitHits     int
+	lastRateLimitCode int
 }
 
 func NewManager(store *config.Store) *Manager {
@@ -558,7 +561,37 @@ func (m *Manager) PollPresence(userIDs []int64, authCookie string) {
 	}
 }
 
+// RateLimitInfo describes the current Roblox Presence API circuit-breaker state.
+type RateLimitInfo struct {
+	Limited      bool `json:"limited"`
+	RemainingSec int  `json:"remainingSec"`
+	Hits         int  `json:"hits"`
+	LastCode     int  `json:"lastCode,omitempty"`
+}
+
+func (m *Manager) RateLimitStatus() RateLimitInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rem := int(time.Until(m.rateLimitUntil).Seconds())
+	if rem < 0 {
+		rem = 0
+	}
+	return RateLimitInfo{
+		Limited:      rem > 0,
+		RemainingSec: rem,
+		Hits:         m.rateLimitHits,
+		LastCode:     m.lastRateLimitCode,
+	}
+}
+
 func (m *Manager) pollPresenceBatch(batch []int64, authCookie string) {
+	m.mu.RLock()
+	inCooldown := time.Now().Before(m.rateLimitUntil)
+	m.mu.RUnlock()
+	if inCooldown {
+		return
+	}
+
 	body, _ := json.Marshal(map[string]any{"userIds": batch})
 	req, err := http.NewRequest(http.MethodPost, m.presenceURL, bytes.NewReader(body))
 	if err != nil {
@@ -574,6 +607,18 @@ func (m *Manager) pollPresenceBatch(batch []int64, authCookie string) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		m.mu.Lock()
+		m.rateLimitHits++
+		m.lastRateLimitCode = resp.StatusCode
+		backoffSec := 15 << min(m.rateLimitHits-1, 3) // 15s, 30s, 60s, 120s max
+		if backoffSec > 120 {
+			backoffSec = 120
+		}
+		m.rateLimitUntil = time.Now().Add(time.Duration(backoffSec) * time.Second)
+		m.mu.Unlock()
+		return
+	}
 	if resp.StatusCode != http.StatusOK {
 		return
 	}
@@ -594,6 +639,9 @@ func (m *Manager) pollPresenceBatch(batch []int64, authCookie string) {
 	nowStr := time.Now().Format("15:04:05")
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.rateLimitHits = 0
+	m.rateLimitUntil = time.Time{}
+	m.lastRateLimitCode = 0
 	for _, up := range parsed.UserPresences {
 		t := m.getOrCreateLocked("", up.UserID)
 		t.PresenceType = up.UserPresenceType

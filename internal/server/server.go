@@ -43,6 +43,7 @@ type Server struct {
 	bridge       *rambridge.Bridge
 	cluster      *cluster.Manager
 	notifier     *notify.Notifier
+	sessions     *SessionManager
 	mux          *http.ServeMux
 	onClose      func()
 	onHandoff    func()
@@ -61,6 +62,7 @@ func New(appDir, localURL, handoffToken string, store *config.Store, engine *opt
 		bridge:       bridge,
 		cluster:      clust,
 		notifier:     notifier,
+		sessions:     NewSessionManager(),
 		mux:          http.NewServeMux(),
 		onClose:      onClose,
 		onHandoff:    onHandoff,
@@ -78,14 +80,47 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// Handler enforces strict localhost-only isolation for the Dashboard and Vault APIs.
-// When Hub mode binds 0.0.0.0, remote VPS Workers may ONLY reach POST /api/cluster/heartbeat
-// (which requires a constant-time verified Bearer ClusterSecret).
+func sanitizedConfig(c config.Config, isLocal bool) config.Config {
+	// Never expose password hashes or salts over HTTP
+	c.RemotePassHash = ""
+	c.RemotePassSalt = ""
+	if !isLocal {
+		c.ClusterSecret = ""
+		c.UpdateGitHubToken = ""
+		c.TelegramBotToken = ""
+		c.DiscordWebhookURL = ""
+		c.RAMPassword = ""
+	}
+	return c
+}
+
+// Handler enforces strict localhost-only isolation by default.
+// - POST /api/cluster/heartbeat is reachable by remote Workers (protected by HMAC-SHA256 + ClusterSecret).
+// - When opt-in RemoteAccessEnabled is true with a configured password, remote browsers may access the
+//   dashboard and operational APIs after session login, while sensitive endpoints remain STRICTLY localhost-only.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isLoopbackRemote(r.RemoteAddr) {
-			if r.URL.Path != "/api/cluster/heartbeat" {
+			path := r.URL.Path
+			if path == "/api/cluster/heartbeat" {
+				s.mux.ServeHTTP(w, r)
+				return
+			}
+			cfg := s.store.Get()
+			if !cfg.RemoteAccessEnabled || cfg.RemotePassHash == "" {
 				writeErr(w, http.StatusForbidden, "akses ditolak: Dashboard & Vault hanya dapat diakses dari localhost (127.0.0.1)")
+				return
+			}
+			if isStrictLocalOnlyPath(path) {
+				writeErr(w, http.StatusForbidden, "endpoint sensitif ini hanya dapat diakses langsung dari mesin lokal (127.0.0.1)")
+				return
+			}
+			if !isRemotePublicPath(path) && !s.sessions.ValidateRequest(r, time.Now()) {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"ok":                 false,
+					"remoteAuthRequired": true,
+					"error":              "Login remote diperlukan untuk mengakses dashboard ini.",
+				})
 				return
 			}
 		}
@@ -123,11 +158,180 @@ func (s *Server) requireUnlocked(w http.ResponseWriter) bool {
 	return true
 }
 
+func (s *Server) authStatusPayload(r *http.Request) map[string]any {
+	cfg := s.store.Get()
+	isLocal := isLoopbackRemote(r.RemoteAddr)
+	now := time.Now()
+	clSnap := s.cluster.Snapshot()
+	return map[string]any{
+		"isLocal":             isLocal,
+		"remoteAccessEnabled": cfg.RemoteAccessEnabled,
+		"hasPassword":         cfg.RemotePassHash != "",
+		"authenticated":       isLocal || s.sessions.ValidateRequest(r, now),
+		"activeSessions":      s.sessions.ActiveCount(now),
+		"remotePort":          clSnap.RemotePort,
+		"tlsActive":           clSnap.TLSActive,
+		"tlsFingerprint":      clSnap.TLSFingerprint,
+		"remoteUrls":          clSnap.RemoteURLs,
+	}
+}
+
 func (s *Server) registerRoutes() {
 	// Static Web UI
 	sub, _ := fs.Sub(webFS, "web")
 	fileServer := http.FileServer(http.FS(sub))
 	s.mux.Handle("/", fileServer)
+
+	// Remote Dashboard Authentication Routes
+	s.mux.HandleFunc("/api/auth/status", func(w http.ResponseWriter, r *http.Request) {
+		res := s.authStatusPayload(r)
+		res["ok"] = true
+		writeJSON(w, 200, res)
+	})
+
+	s.mux.HandleFunc("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, 405, "POST only")
+			return
+		}
+		cfg := s.store.Get()
+		if !cfg.RemoteAccessEnabled || cfg.RemotePassHash == "" {
+			writeErr(w, 403, "Akses Remote belum diaktifkan di mesin lokal.")
+			return
+		}
+		ip := clientIPFromAddr(r.RemoteAddr)
+		now := time.Now()
+		if blocked, retrySec := s.sessions.CheckRateLimit(ip, now); blocked {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"ok":            false,
+				"error":         fmt.Sprintf("Terlalu banyak percobaan salah. Coba lagi dalam %d detik.", retrySec),
+				"retryAfterSec": retrySec,
+			})
+			return
+		}
+		var body struct {
+			Password string `json:"password"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if !VerifyRemotePassword(body.Password, cfg.RemotePassHash, cfg.RemotePassSalt) {
+			blocked, retrySec := s.sessions.RecordFailure(ip, now)
+			s.engine.Log("warn", "Login Remote gagal dari %s.", ip)
+			if blocked {
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{
+					"ok":            false,
+					"error":         fmt.Sprintf("Password salah (5x). IP diblokir sementara %d detik.", retrySec),
+					"retryAfterSec": retrySec,
+				})
+				return
+			}
+			writeErr(w, http.StatusUnauthorized, "Password login remote salah.")
+			return
+		}
+		s.sessions.ResetFailures(ip)
+		tok, exp := s.sessions.CreateSession(ip, r.UserAgent(), now)
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    tok,
+			Path:     "/",
+			Expires:  exp,
+			MaxAge:   int(sessionTTL.Seconds()),
+			HttpOnly: true,
+			Secure:   r.TLS != nil,
+			SameSite: http.SameSiteStrictMode,
+		})
+		s.engine.Log("info", "Login Remote berhasil dari %s.", ip)
+		res := s.authStatusPayload(r)
+		res["ok"] = true
+		res["authenticated"] = true
+		writeJSON(w, 200, res)
+	})
+
+	s.mux.HandleFunc("/api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		s.sessions.DeleteFromRequest(r)
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   r.TLS != nil,
+			SameSite: http.SameSiteStrictMode,
+		})
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	s.mux.HandleFunc("/api/auth/logout-all", func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r.RemoteAddr) && !s.sessions.ValidateRequest(r, time.Now()) {
+			writeErr(w, 401, "unauthorized")
+			return
+		}
+		n := s.sessions.ClearAll()
+		s.engine.Log("info", "Semua sesi Remote Dashboard (%d perangkat) telah dikeluarkan.", n)
+		writeJSON(w, 200, map[string]any{"ok": true, "cleared": n})
+	})
+
+	s.mux.HandleFunc("/api/auth/config", func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r.RemoteAddr) {
+			writeErr(w, 403, "hanya dapat diubah dari mesin lokal")
+			return
+		}
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			Enabled    bool   `json:"enabled"`
+			Password   string `json:"password"`
+			RemotePort int    `json:"remotePort"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		cur := s.store.Get()
+		newHash := cur.RemotePassHash
+		newSalt := cur.RemotePassSalt
+		if body.Password != "" {
+			h, slt, err := HashRemotePassword(body.Password)
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			newHash, newSalt = h, slt
+			s.sessions.ClearAll()
+		}
+		if body.Enabled && newHash == "" {
+			writeErr(w, 400, "Atur Password Remote (minimal 6 karakter) terlebih dahulu sebelum mengaktifkan Akses Remote.")
+			return
+		}
+		rPort := body.RemotePort
+		if rPort <= 0 {
+			rPort = cur.RemotePort
+		}
+		if rPort <= 0 {
+			rPort = 17965
+		}
+		prevEnabled := cur.RemoteAccessEnabled
+		prevPort := cur.RemotePort
+		_ = s.store.Update(func(c *config.Config) {
+			c.RemoteAccessEnabled = body.Enabled
+			c.RemotePassHash = newHash
+			c.RemotePassSalt = newSalt
+			c.RemotePort = rPort
+		})
+		if !body.Enabled {
+			s.sessions.ClearAll()
+		}
+		clSnap := s.cluster.Snapshot()
+		needsRestart := (body.Enabled && !clSnap.TLSActive) || (body.Enabled != prevEnabled && body.Enabled) || (rPort != prevPort && clSnap.TLSActive)
+		s.engine.Log("info", "Pengaturan Akses Remote diperbarui: Aktif=%v, Port=%d.", body.Enabled, rPort)
+		res := s.authStatusPayload(r)
+		res["ok"] = true
+		res["needsRestart"] = needsRestart
+		writeJSON(w, 200, res)
+	})
 
 	// Vault Security Routes (always accessible so user can setup/unlock)
 	s.mux.HandleFunc("/api/vault/status", func(w http.ResponseWriter, r *http.Request) {
@@ -347,6 +551,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		s.vault.CheckAutoLock()
 		sec := s.vault.SecurityStatus()
+		isLocal := isLoopbackRemote(r.RemoteAddr)
 		var accViews []accounts.AccountView
 		var accCounts accounts.SummaryCounts
 		var groupSummaries []accounts.GroupSummary
@@ -361,9 +566,11 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{
 			"ok":            true,
 			"appVersion":    instance.AppVersion,
+			"isLocal":       isLocal,
+			"remoteAuth":    s.authStatusPayload(r),
 			"security":      sec,
 			"system":        s.engine.Snapshot(),
-			"config":        s.store.Get(),
+			"config":        sanitizedConfig(s.store.Get(), isLocal),
 			"mutex":         s.holder.Status(),
 			"graphics":      s.engine.GetGraphicsStatus(s.appDir),
 			"accounts":      accViews,
@@ -375,9 +582,10 @@ func (s *Server) registerRoutes() {
 			"directWave":    s.vault.GetWaveStatus(),
 			"cookieCheck":   s.vault.GetCheckStatus(),
 			"telemetry": map[string]any{
-				"folder":   tFolder,
-				"hits":     tHits,
-				"lastScan": tLast,
+				"folder":    tFolder,
+				"hits":      tHits,
+				"lastScan":  tLast,
+				"rateLimit": s.tele.RateLimitStatus(),
 			},
 			"wave": s.bridge.GetWaveStatus(),
 			"logs": s.engine.GetLogs(),
@@ -699,8 +907,9 @@ func (s *Server) registerRoutes() {
 
 	// Config
 	s.mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
+		isLocal := isLoopbackRemote(r.RemoteAddr)
 		if r.Method == http.MethodGet {
-			writeJSON(w, 200, map[string]any{"ok": true, "config": s.store.Get()})
+			writeJSON(w, 200, map[string]any{"ok": true, "config": sanitizedConfig(s.store.Get(), isLocal)})
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -716,17 +925,42 @@ func (s *Server) registerRoutes() {
 		if incoming.Port == 0 {
 			incoming.Port = cur.Port
 		}
+		if incoming.RemotePort == 0 {
+			incoming.RemotePort = cur.RemotePort
+		}
 		if incoming.RAMPort == 0 {
 			incoming.RAMPort = 7963
 		}
 		if incoming.RAMHost == "" {
 			incoming.RAMHost = "127.0.0.1"
 		}
+		// Always preserve sensitive/auth fields managed via dedicated endpoints
+		incoming.RemoteAccessEnabled = cur.RemoteAccessEnabled
+		incoming.RemotePassHash = cur.RemotePassHash
+		incoming.RemotePassSalt = cur.RemotePassSalt
+		if incoming.ClusterSecret == "" {
+			incoming.ClusterSecret = cur.ClusterSecret
+		}
+		if incoming.UpdateGitHubToken == "" {
+			incoming.UpdateGitHubToken = cur.UpdateGitHubToken
+		}
+		if incoming.TelegramBotToken == "" {
+			incoming.TelegramBotToken = cur.TelegramBotToken
+		}
+		if incoming.DiscordWebhookURL == "" {
+			incoming.DiscordWebhookURL = cur.DiscordWebhookURL
+		}
+		if incoming.UpdateChannel == "" {
+			incoming.UpdateChannel = cur.UpdateChannel
+		}
+		if incoming.RobloxMutexName == "" {
+			incoming.RobloxMutexName = cur.RobloxMutexName
+		}
 		if err := s.store.Set(incoming); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
-		writeJSON(w, 200, map[string]any{"ok": true, "config": s.store.Get()})
+		writeJSON(w, 200, map[string]any{"ok": true, "config": sanitizedConfig(s.store.Get(), isLocal)})
 	})
 
 	// Optimizer Presets & Actions
@@ -1027,12 +1261,12 @@ func (s *Server) registerRoutes() {
 
 	// Multi-Instance Mutex
 	s.mux.HandleFunc("/api/mutex/enable", func(w http.ResponseWriter, r *http.Request) {
-		st, err := s.holder.Enable()
+		st, err := s.holder.EnableWithName(s.store.Get().RobloxMutexName)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
-		s.engine.Log("info", "Multi-Instance Mutex diaktifkan (EventOwned=%v, Conflict=%v).", st.EventOwned, st.Conflict)
+		s.engine.Log("info", "Multi-Instance Mutex diaktifkan (%s, EventOwned=%v, Conflict=%v).", st.EventName, st.EventOwned, st.Conflict)
 		writeJSON(w, 200, map[string]any{"ok": true, "mutex": st})
 	})
 
@@ -1085,7 +1319,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
-	// Multi-VPS / Multi-PC Cluster Sync (Zero-Cookie Network)
+	// Multi-VPS / Multi-PC Cluster Sync (Zero-Cookie Network + HMAC-SHA256 Anti-Replay)
 	s.mux.HandleFunc("/api/cluster/heartbeat", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeErr(w, 405, "POST only")
@@ -1095,16 +1329,29 @@ func (s *Server) registerRoutes() {
 			writeJSON(w, http.StatusForbidden, cluster.HeartbeatResponse{OK: false, Error: "mesin ini tidak sedang dalam mode Master Hub"})
 			return
 		}
-		if !s.cluster.ValidateAuth(r.Header.Get("Authorization")) {
-			writeJSON(w, http.StatusUnauthorized, cluster.HeartbeatResponse{OK: false, Error: "Cluster Secret salah / tidak valid"})
-			return
-		}
-		var payload cluster.HeartbeatPayload
-		if err := decodeJSON(r, &payload); err != nil {
+		defer r.Body.Close()
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 8*1024*1024))
+		if err != nil {
 			writeJSON(w, 400, cluster.HeartbeatResponse{OK: false, Error: err.Error()})
 			return
 		}
-		res := s.cluster.HandleHeartbeat(payload, r.RemoteAddr)
+		legacy, authErr := s.cluster.ValidateHeartbeatRequest(
+			r.Header.Get("Authorization"),
+			r.Header.Get(cluster.HeaderTimestamp),
+			r.Header.Get(cluster.HeaderNonce),
+			r.Header.Get(cluster.HeaderSignature),
+			rawBody,
+		)
+		if authErr != nil {
+			writeJSON(w, http.StatusUnauthorized, cluster.HeartbeatResponse{OK: false, Error: authErr.Error()})
+			return
+		}
+		var payload cluster.HeartbeatPayload
+		if err := json.Unmarshal(rawBody, &payload); err != nil {
+			writeJSON(w, 400, cluster.HeartbeatResponse{OK: false, Error: err.Error()})
+			return
+		}
+		res := s.cluster.HandleHeartbeatWithMeta(payload, r.RemoteAddr, legacy)
 		writeJSON(w, 200, res)
 	})
 
@@ -1116,7 +1363,12 @@ func (s *Server) registerRoutes() {
 			Mode           string `json:"mode"` // "standalone", "hub", "worker"
 			NodeName       string `json:"nodeName"`
 			HubURL         string `json:"hubUrl"`
+			FallbackHubURL string `json:"fallbackHubUrl"`
+			HubCertSHA256  string `json:"hubCertSha256"`
 			BindAddr       string `json:"bindAddr"` // "127.0.0.1" or "0.0.0.0"
+			RemotePort     int    `json:"remotePort"`
+			TLSEnabled     *bool  `json:"tlsEnabled"`
+			StrictHMAC     *bool  `json:"strictHmac"`
 			Secret         string `json:"secret"`
 			GenerateSecret bool   `json:"generateSecret"`
 		}
@@ -1132,8 +1384,7 @@ func (s *Server) registerRoutes() {
 		if bindAddr != "0.0.0.0" {
 			bindAddr = "127.0.0.1"
 		}
-		prevBind := s.store.Get().ClusterBindAddr
-		prevMode := s.store.Get().ClusterMode
+		prev := s.store.Get()
 
 		var finalSecret string
 		_ = s.store.Update(func(c *config.Config) {
@@ -1142,7 +1393,18 @@ func (s *Server) registerRoutes() {
 				c.ClusterNodeName = strings.TrimSpace(body.NodeName)
 			}
 			c.ClusterHubURL = strings.TrimRight(strings.TrimSpace(body.HubURL), "/")
+			c.ClusterFallbackHubURL = strings.TrimRight(strings.TrimSpace(body.FallbackHubURL), "/")
+			c.ClusterHubCertSHA256 = cluster.NormalizeFingerprint(body.HubCertSHA256)
 			c.ClusterBindAddr = bindAddr
+			if body.RemotePort > 0 {
+				c.RemotePort = body.RemotePort
+			}
+			if body.TLSEnabled != nil {
+				c.ClusterTLSEnabled = *body.TLSEnabled
+			}
+			if body.StrictHMAC != nil {
+				c.ClusterStrictHMAC = *body.StrictHMAC
+			}
 			if body.GenerateSecret {
 				c.ClusterSecret = cluster.GenerateSecret()
 			} else if strings.TrimSpace(body.Secret) != "" {
@@ -1152,8 +1414,9 @@ func (s *Server) registerRoutes() {
 			}
 			finalSecret = c.ClusterSecret
 		})
-		needsRestart := (mode == "hub" && bindAddr == "0.0.0.0" && (prevMode != "hub" || prevBind != "0.0.0.0"))
-		s.engine.Log("info", "Pengaturan Multi-VPS Cluster diperbarui: Mode=%s, Node=%s, Bind=%s.", mode, s.store.Get().ClusterNodeName, bindAddr)
+		cur := s.store.Get()
+		needsRestart := (mode == "hub" && (prev.ClusterMode != "hub" || prev.ClusterBindAddr != cur.ClusterBindAddr || prev.ClusterTLSEnabled != cur.ClusterTLSEnabled || prev.RemotePort != cur.RemotePort))
+		s.engine.Log("info", "Pengaturan Multi-VPS Cluster diperbarui: Mode=%s, Node=%s, Bind=%s, TLS=%v, StrictHMAC=%v.", mode, cur.ClusterNodeName, bindAddr, cur.ClusterTLSEnabled, cur.ClusterStrictHMAC)
 		writeJSON(w, 200, map[string]any{
 			"ok":           true,
 			"cluster":      s.cluster.Snapshot(),
@@ -1285,7 +1548,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
-	// Single-Instance Ping, Seamless Handoff & In-App Updater
+	// Single-Instance Ping, Compatibility Diagnostics, Seamless Handoff & In-App Updater
 	s.mux.HandleFunc("/api/system/ping", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, instance.PingResponse{
 			OK:      true,
@@ -1293,6 +1556,48 @@ func (s *Server) registerRoutes() {
 			Version: instance.AppVersion,
 			PID:     os.Getpid(),
 			URL:     s.localURL,
+		})
+	})
+
+	s.mux.HandleFunc("/api/system/diagnostics", func(w http.ResponseWriter, r *http.Request) {
+		cfg := s.store.Get()
+		sys := s.engine.Snapshot()
+		cl := s.cluster.Snapshot()
+		muxSt := s.holder.Status()
+		rl := s.tele.RateLimitStatus()
+		warnings := make([]string, 0)
+		if !muxSt.Active {
+			warnings = append(warnings, "Multi-Instance Mutex tidak aktif")
+		} else if muxSt.Conflict {
+			warnings = append(warnings, "Konflik Mutex terdeteksi (ada Roblox/launcher lain berjalan sebelum HLMANAGER)")
+		}
+		if rl.Limited {
+			warnings = append(warnings, fmt.Sprintf("API Roblox Presence sedang rate-limited (cooldown %d dtk)", rl.RemainingSec))
+		}
+		if cfg.ClusterMode == "hub" && !cl.TLSActive {
+			warnings = append(warnings, "Mode Hub berjalan tanpa HTTPS aktif (aktifkan TLS atau gunakan Tailscale/VPN)")
+		}
+		if cfg.ClusterMode == "hub" && !cfg.ClusterStrictHMAC {
+			warnings = append(warnings, "Strict HMAC dimatikan (mode transisi Worker v2.8 aktif)")
+		}
+		writeJSON(w, 200, map[string]any{
+			"ok":                  true,
+			"appVersion":          instance.AppVersion,
+			"isWindows":           sys.IsWindows,
+			"isAdmin":             sys.IsAdmin,
+			"mutex":               muxSt,
+			"robloxClientCount":   sys.ClientCount,
+			"robloxMutexName":     cfg.RobloxMutexName,
+			"robloxWindowPrefixes": cfg.RobloxWindowPrefixes,
+			"rateLimit":           rl,
+			"logFile":             s.engine.LogFilePath(),
+			"tlsActive":           cl.TLSActive,
+			"tlsFingerprint":      cl.TLSFingerprint,
+			"remotePort":          cl.RemotePort,
+			"remoteAccessEnabled": cfg.RemoteAccessEnabled,
+			"strictHmac":          cfg.ClusterStrictHMAC,
+			"updateChannel":       cfg.UpdateChannel,
+			"warnings":            warnings,
 		})
 	})
 
@@ -1328,14 +1633,20 @@ func (s *Server) registerRoutes() {
 		BrowserDownloadURL string `json:"browser_download_url"`
 	}
 	type ghReleaseInfo struct {
-		TagName string           `json:"tag_name"`
-		HTMLURL string           `json:"html_url"`
-		Name    string           `json:"name"`
-		Assets  []ghReleaseAsset `json:"assets"`
+		TagName    string           `json:"tag_name"`
+		HTMLURL    string           `json:"html_url"`
+		Name       string           `json:"name"`
+		Draft      bool             `json:"draft"`
+		Prerelease bool             `json:"prerelease"`
+		Assets     []ghReleaseAsset `json:"assets"`
 	}
-	fetchLatestRelease := func(repo, tok string) (ghReleaseInfo, error) {
+	fetchLatestRelease := func(repo, tok, channel string) (ghReleaseInfo, error) {
 		var rel ghReleaseInfo
+		isBeta := strings.EqualFold(strings.TrimSpace(channel), "beta")
 		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+		if isBeta {
+			apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=10", repo)
+		}
 		req, err := http.NewRequest(http.MethodGet, apiURL, nil)
 		if err != nil {
 			return rel, err
@@ -1354,6 +1665,18 @@ func (s *Server) registerRoutes() {
 		if resp.StatusCode == 404 || resp.StatusCode == 401 {
 			return rel, fmt.Errorf("Repo bersifat Private — isi GitHub Token (read-only) atau gunakan Update Offline dengan memilih file HLMANAGER.exe baru.")
 		}
+		if isBeta {
+			var list []ghReleaseInfo
+			if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+				return rel, fmt.Errorf("Respons rilis GitHub tidak valid")
+			}
+			for _, item := range list {
+				if !item.Draft && item.TagName != "" {
+					return item, nil
+				}
+			}
+			return rel, fmt.Errorf("Belum ada rilis tersedia pada channel Beta")
+		}
 		if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil || rel.TagName == "" {
 			return rel, fmt.Errorf("Respons rilis GitHub tidak valid")
 		}
@@ -1362,8 +1685,9 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("/api/system/check-update", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Repo  string `json:"repo"`
-			Token string `json:"token"`
+			Repo    string `json:"repo"`
+			Token   string `json:"token"`
+			Channel string `json:"channel"`
 		}
 		_ = decodeJSON(r, &body)
 		cfg := s.store.Get()
@@ -1378,14 +1702,24 @@ func (s *Server) registerRoutes() {
 		if tok == "" {
 			tok = strings.TrimSpace(cfg.UpdateGitHubToken)
 		}
-		if body.Token != "" {
+		channel := strings.ToLower(strings.TrimSpace(body.Channel))
+		if channel != "beta" && channel != "stable" {
+			channel = strings.ToLower(strings.TrimSpace(cfg.UpdateChannel))
+		}
+		if channel != "beta" {
+			channel = "stable"
+		}
+		if body.Token != "" || body.Channel != "" {
 			_ = s.store.Update(func(c *config.Config) {
 				c.UpdateGitHubRepo = repo
-				c.UpdateGitHubToken = tok
+				if body.Token != "" {
+					c.UpdateGitHubToken = tok
+				}
+				c.UpdateChannel = channel
 			})
 		}
 
-		rel, err := fetchLatestRelease(repo, tok)
+		rel, err := fetchLatestRelease(repo, tok, channel)
 		if err != nil {
 			writeErr(w, 400, err.Error())
 			return
@@ -1403,6 +1737,8 @@ func (s *Server) registerRoutes() {
 		updateAvail := instance.CompareVersion(rel.TagName, instance.AppVersion) > 0
 		writeJSON(w, 200, map[string]any{
 			"ok":              true,
+			"channel":         channel,
+			"prerelease":      rel.Prerelease,
 			"currentVersion":  instance.AppVersion,
 			"latestVersion":   strings.TrimPrefix(rel.TagName, "v"),
 			"updateAvailable": updateAvail,
@@ -1418,8 +1754,9 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		var body struct {
-			Repo  string `json:"repo"`
-			Token string `json:"token"`
+			Repo    string `json:"repo"`
+			Token   string `json:"token"`
+			Channel string `json:"channel"`
 		}
 		_ = decodeJSON(r, &body)
 		cfg := s.store.Get()
@@ -1434,7 +1771,14 @@ func (s *Server) registerRoutes() {
 		if tok == "" {
 			tok = strings.TrimSpace(cfg.UpdateGitHubToken)
 		}
-		rel, err := fetchLatestRelease(repo, tok)
+		channel := strings.ToLower(strings.TrimSpace(body.Channel))
+		if channel != "beta" && channel != "stable" {
+			channel = strings.ToLower(strings.TrimSpace(cfg.UpdateChannel))
+		}
+		if channel != "beta" {
+			channel = "stable"
+		}
+		rel, err := fetchLatestRelease(repo, tok, channel)
 		if err != nil {
 			writeErr(w, 400, err.Error())
 			return

@@ -14,6 +14,7 @@ const (
 
 type Status struct {
 	Active         bool   `json:"active"`
+	EventName      string `json:"eventName,omitempty"`
 	EventHeld      bool   `json:"eventHeld"`
 	EventOwned     bool   `json:"eventOwned"`
 	LegacyHeld     bool   `json:"legacyHeld"`
@@ -24,6 +25,7 @@ type Status struct {
 
 type Holder struct {
 	mu           sync.Mutex
+	eventName    string
 	eventHandle  uintptr
 	eventOwned   bool
 	legacyHandle uintptr
@@ -33,21 +35,30 @@ type Holder struct {
 }
 
 func NewHolder() *Holder {
-	return &Holder{}
+	return &Holder{eventName: EventName}
 }
 
 func (h *Holder) Enable() (Status, error) {
+	return h.EnableWithName(EventName)
+}
+
+func (h *Holder) EnableWithName(customEventName string) (Status, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	name := customEventName
+	if name == "" {
+		name = EventName
+	}
 	if h.eventHandle != 0 || h.legacyHandle != 0 {
 		return h.statusLocked(), nil
 	}
+	h.eventName = name
 
-	evH, evExists, err := winapi.CreateSingletonEvent(EventName)
+	evH, evExists, err := winapi.CreateSingletonEvent(name)
 	if err != nil {
 		h.conflict = true
-		h.conflictMsg = fmt.Sprintf("Objek %s sedang dipakai proses Roblox yang sudah terbuka (%v). Klik 'Close All' dulu lalu klik badge Mutex untuk mengaktifkan ulang.", EventName, err)
+		h.conflictMsg = fmt.Sprintf("Objek %s sedang dipakai proses Roblox yang sudah terbuka (%v). Klik 'Close All' dulu lalu klik badge Mutex untuk mengaktifkan ulang.", name, err)
 		return h.statusLocked(), fmt.Errorf("%s", h.conflictMsg)
 	}
 	h.eventHandle = evH
@@ -93,8 +104,13 @@ func (h *Holder) Status() Status {
 }
 
 func (h *Holder) statusLocked() Status {
+	name := h.eventName
+	if name == "" {
+		name = EventName
+	}
 	return Status{
 		Active:         h.eventHandle != 0 || h.legacyHandle != 0,
+		EventName:      name,
 		EventHeld:      h.eventHandle != 0,
 		EventOwned:     h.eventOwned,
 		LegacyHeld:     h.legacyHandle != 0,

@@ -3,10 +3,30 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HLMANAGER v2.8 — Bulletproof Portable &amp; Multi-VPS Manager</title>
+  <title>HLMANAGER v2.9 — Secure Core &amp; Remote Ready Manager</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
+  <!-- FULL-SCREEN REMOTE LOGIN OVERLAY (ONLY SHOWN FOR NON-LOCALHOST HP/LAPTOP ACCESS) -->
+  <div id="remoteLoginScreen" class="lock-overlay hidden" style="z-index: 1200;">
+    <div class="lock-card">
+      <div class="lock-logo">HL</div>
+      <h2>Login Akses Remote</h2>
+      <p class="muted">Masukkan password akses remote untuk memantau &amp; mengontrol HLMANAGER dari jarak jauh. Endpoint sensitif (export cookie, ganti passcode) tetap terkunci di PC lokal.</p>
+      <form id="remoteLoginForm" onsubmit="submitRemoteLogin(event)">
+        <div class="field-group">
+          <label class="field-lbl">Password Akses Remote</label>
+          <input type="password" id="remoteLoginPass" autocomplete="current-password" placeholder="Masukkan password remote..." required />
+        </div>
+        <div id="remoteLoginError" class="lock-error hidden"></div>
+        <button type="submit" id="remoteLoginBtn" class="bar-btn launch-btn full-btn mt-12">Masuk Dashboard</button>
+      </form>
+      <div class="lock-meta">
+        <span>🛡️ HTTPS Session Auth &bull; Anti Brute-Force &bull; Zero-Cookie &bull; v2.9</span>
+      </div>
+    </div>
+  </div>
+
   <!-- FULL-SCREEN VAULT LOCK / FIRST-TIME SETUP OVERLAY -->
   <div id="vaultLockScreen" class="lock-overlay">
     <div class="lock-card">
@@ -29,7 +49,7 @@
       </form>
 
       <div class="lock-meta">
-        <span>🔒 PBKDF2-HMAC-SHA256 (310k) &bull; AES-256-GCM &bull; v2.8</span>
+        <span>🔒 PBKDF2-HMAC-SHA256 (310k) &bull; AES-256-GCM &bull; v2.9</span>
       </div>
     </div>
   </div>
@@ -39,7 +59,7 @@
     <header class="topbar">
       <div class="top-left">
         <div class="brand-emblem">HL</div>
-        <span class="brand-title">HLMANAGER <b>2.8</b></span>
+        <span class="brand-title">HLMANAGER <b>2.9</b></span>
         <span class="divider">|</span>
         <div class="sys-strip">
           <span id="topSysCpu">CPU 0%</span>
@@ -53,7 +73,8 @@
       </div>
 
       <div class="top-right">
-        <span id="badgeCluster" class="mini-pill muted" onclick="openModal('modalOptimizer', 'opt-cluster')" title="Pengaturan Multi-VPS Sync & Update">🌐 Lokal</span>
+        <span id="badgeRateLimit" class="mini-pill warn hidden" title="Roblox Presence API sedang cooldown rate-limit">⏳ Cooldown</span>
+        <span id="badgeCluster" class="mini-pill muted" onclick="openModal('modalOptimizer', 'opt-cluster')" title="Pengaturan Multi-VPS Sync, Akses Remote & Update">🌐 Lokal</span>
         <span id="badgeMutex" class="mini-pill muted" onclick="toggleMutexQuick()" title="Klik untuk toggle Multi-Instance Mutex">Mutex: Off</span>
         <span id="badgeAdmin" class="mini-pill warn" onclick="actionRestartAdmin()" title="Klik untuk Restart sebagai Administrator (Kernel RAM & Pagefile)">User Mode</span>
         <div class="search-box">
@@ -65,6 +86,7 @@
           <button id="btnTopBulkSearch" class="grp-action-btn primary" onclick="openBulkSearchModal()" title="Cari banyak username sekaligus (Ctrl+Shift+F)">Bulk Search</button>
           <button id="btnTopBulkClear" class="btn-xs danger hidden" onclick="clearBulkFilter()" title="Hapus Filter Bulk Search (Esc)">&times;</button>
         </div>
+        <button id="btnRemoteLogout" class="grp-action-btn hidden" onclick="actionRemoteLogout()" title="Keluar Sesi Remote">Logout</button>
         <button class="icon-btn" onclick="actionLockVault()" title="Kunci Brankas Sekarang (Ctrl+L)">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
         </button>
@@ -343,7 +365,7 @@
   <div id="modalOptimizer" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalOptimizer')">
     <div class="modal-card lg">
       <div class="modal-head">
-        <h3>HLMANAGER v2.8 — Optimizer, Multi-VPS &amp; System Control</h3>
+        <h3>HLMANAGER v2.9 — Optimizer, Secure Cluster, Remote &amp; System Control</h3>
         <button class="icon-btn" onclick="closeModal('modalOptimizer')">&times;</button>
       </div>
 
@@ -608,12 +630,12 @@
           </div>
         </div>
 
-        <!-- SUBTAB MULTI-VPS CLUSTER, UPDATER & WEBHOOK -->
+        <!-- SUBTAB MULTI-VPS CLUSTER, REMOTE ACCESS, UPDATER & WEBHOOK -->
         <div id="opt-cluster" class="m-panel">
           <div class="grid-2">
             <div class="subcard">
-              <h4>🌐 Multi-VPS / Multi-PC Sync (Zero-Cookie)</h4>
-              <p class="muted">Pantau &amp; kendalikan semua VPS/PC dalam 1 dashboard. Cookie <code>.ROBLOSECURITY</code> <b>tidak pernah dikirim lewat jaringan</b> — hanya status real-time &amp; perintah remote terautentikasi.</p>
+              <h4>🌐 Multi-VPS / Multi-PC Sync (TLS + HMAC Anti-Replay)</h4>
+              <p class="muted">Pantau &amp; kendalikan semua VPS/PC dalam 1 dashboard. Cookie <code>.ROBLOSECURITY</code> <b>tidak pernah dikirim lewat jaringan</b> — semua heartbeat &amp; perintah ditandatangani HMAC-SHA256 + anti-replay nonce.</p>
               <div class="row-2 mt-10">
                 <div>
                   <label class="field-lbl">Mode Mesin Ini</label>
@@ -630,16 +652,39 @@
               </div>
 
               <div id="clusterHubFields" class="field-group mt-10 hidden">
-                <label class="field-lbl">Bind Network Hub (Dashboard &amp; Vault tetap terkunci 127.0.0.1!)</label>
-                <select id="cfgClusterBindAddr">
-                  <option value="0.0.0.0">0.0.0.0 — Terima Worker via IP VPS / Tailscale / ZeroTier (Rekomendasi)</option>
-                  <option value="127.0.0.1">127.0.0.1 — Hanya mesin lokal</option>
-                </select>
+                <div class="row-2">
+                  <div>
+                    <label class="field-lbl">Bind Network Hub</label>
+                    <select id="cfgClusterBindAddr">
+                      <option value="0.0.0.0">0.0.0.0 — Terima Worker via Tailscale / VPN / IP VPS</option>
+                      <option value="127.0.0.1">127.0.0.1 — Hanya mesin lokal</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-lbl">Port HTTPS Cluster/Remote</label>
+                    <input type="number" id="cfgRemotePort" min="1024" max="65535" value="17965" />
+                  </div>
+                </div>
+                <div class="row-2 mt-10">
+                  <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgClusterTls" checked /> <span>Enkripsi HTTPS TLS (Auto-Cert)</span></label>
+                  <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgClusterStrictHmac" checked /> <span>Strict HMAC Anti-Replay (v2.9+)</span></label>
+                </div>
+                <div id="tlsFingerprintWrap" class="mt-10 hidden">
+                  <div class="row-gap" style="justify-content:space-between; margin-bottom:4px">
+                    <label class="field-lbl" style="margin:0">SHA-256 Pin Sertifikat TLS Hub (Anti-MITM)</label>
+                    <button type="button" class="btn-xs" onclick="copyTlsFingerprint()">Salin Pin</button>
+                  </div>
+                  <div id="lblTlsFingerprint" class="storage-path-box" style="font-size:10.5px; word-break:break-all">-</div>
+                </div>
               </div>
 
               <div id="clusterWorkerFields" class="field-group mt-10 hidden">
-                <label class="field-lbl">URL Master Hub (IP / Tailscale + Port)</label>
-                <input type="text" id="cfgClusterHubUrl" placeholder="Contoh: http://100.64.0.10:17964" />
+                <label class="field-lbl">URL Master Hub Utama (HTTPS / Tailscale + Port)</label>
+                <input type="text" id="cfgClusterHubUrl" placeholder="Contoh: https://100.64.0.10:17965" />
+                <label class="field-lbl mt-10">URL Hub Cadangan / Failover (opsional, otomatis pindah jika Hub utama down &gt;3x)</label>
+                <input type="text" id="cfgClusterFallbackUrl" placeholder="Opsional: https://100.64.0.11:17965" />
+                <label class="field-lbl mt-10">Pin SHA-256 Sertifikat Hub (opsional, cegah MITM)</label>
+                <input type="text" id="cfgClusterHubPin" placeholder="Tempel SHA-256 Pin dari Master Hub (opsional)" />
               </div>
 
               <div class="field-group mt-10">
@@ -658,14 +703,41 @@
                 <button class="bar-btn launch-btn" onclick="saveClusterConfig(false)">Simpan Cluster</button>
                 <button id="btnTestCluster" class="bar-btn hidden" onclick="actionTestCluster()">Tes Koneksi Hub</button>
               </div>
+
+              <hr class="sep" />
+              <h4>📱 Akses Dashboard Remote (HP / Laptop via Tailscale)</h4>
+              <p class="muted">Buka dashboard dari HP/laptop lewat HTTPS + Login sesi (anti brute-force). Export cookie, ganti passcode &amp; shutdown tetap <b>strict localhost-only</b>.</p>
+              <label class="check-row mt-10">
+                <input type="checkbox" id="cfgRemoteEnabled" />
+                <span><b>Aktifkan Akses Dashboard Remote (HTTPS)</b></span>
+              </label>
+              <div class="field-group mt-10">
+                <label class="field-lbl">Password Login Remote (min. 6 karakter, terpisah dari passcode Brankas)</label>
+                <input type="password" id="cfgRemotePassword" autocomplete="new-password" placeholder="Isi untuk membuat/mengganti password login HP..." />
+              </div>
+              <p id="lblRemoteAuthStatus" class="muted mt-10">Status: Mati (Dashboard hanya lokal 127.0.0.1)</p>
+              <div id="lblRemoteUrls" class="storage-path-box hidden" style="font-size:11px; word-break:break-all; margin-top:6px"></div>
+              <div class="row-gap mt-10" style="flex-wrap:wrap">
+                <button class="bar-btn compact launch-btn" onclick="saveRemoteAuthConfig()">Simpan Akses Remote</button>
+                <button class="bar-btn compact ghost" onclick="actionRemoteLogoutAll()">Logout Semua HP</button>
+              </div>
             </div>
 
             <div class="subcard">
-              <h4>⬆ Seamless Update (Anti Bentrok / Tanpa Tutup Roblox)</h4>
-              <p class="muted">Versi aktif: <b id="lblAppVersion">v2.8.0</b>. Jika kamu membuka versi baru (termasuk migrasi dari AppData ke Portable), HLMANAGER otomatis melakukan <i>handoff</i> halus tanpa mematikan Roblox yang sedang jalan.</p>
-              <div class="field-group mt-10">
-                <label class="field-lbl">GitHub Token Read-Only (opsional untuk cek &amp; 1-Click Update repo Private)</label>
-                <input type="password" id="cfgGhToken" placeholder="ghp_... (opsional — atau gunakan Update Offline di bawah)" />
+              <h4>⬆ Seamless Update (SHA-256 + Auto-Rollback)</h4>
+              <p class="muted">Versi aktif: <b id="lblAppVersion">v2.9.0</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
+              <div class="row-2 mt-10">
+                <div>
+                  <label class="field-lbl">Channel Update</label>
+                  <select id="cfgUpdateChannel">
+                    <option value="stable">Stable (Rekomendasi)</option>
+                    <option value="beta">Beta / Prerelease</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-lbl">GitHub Token Read-Only (repo Private)</label>
+                  <input type="password" id="cfgGhToken" placeholder="ghp_... (opsional)" />
+                </div>
               </div>
               <div class="row-gap mt-10" style="flex-wrap:wrap">
                 <button class="bar-btn compact" onclick="actionCheckUpdate()">🔍 Cek Update GitHub</button>
@@ -705,7 +777,7 @@
           </div>
         </div>
 
-        <!-- SUBTAB C: WAVE-LAUNCH, MUTEX & PAGEFILE -->
+        <!-- SUBTAB C: WAVE-LAUNCH, MUTEX, COMPATIBILITY & PAGEFILE -->
         <div id="opt-sys" class="m-panel">
           <div class="grid-2">
             <div class="subcard">
@@ -732,16 +804,28 @@
                 <input type="checkbox" id="cfgAutoRecycleLeak" />
                 <span><b>Auto-Recycle Anti-Memory-Leak</b> — restart client otomatis jika RAM melewati Leak Limit MB (butuh Auto-Rejoin ON &amp; Leak Limit &gt; 0)</span>
               </label>
+              <div class="row-2 mt-10">
+                <div>
+                  <label class="field-lbl">Override Nama Mutex Roblox</label>
+                  <input type="text" id="cfgRobloxMutexName" placeholder="ROBLOX_singletonEvent" />
+                </div>
+                <div>
+                  <label class="field-lbl">Extra Prefix Window (koma)</label>
+                  <input type="text" id="cfgRobloxWindowPrefixes" placeholder="Opsional: Roblox, Client" />
+                </div>
+              </div>
               <div class="row-gap mt-10">
-                <button class="bar-btn launch-btn" onclick="saveConfig(false)">Simpan Pengaturan Wave</button>
+                <button class="bar-btn launch-btn" onclick="saveConfig(false)">Simpan Pengaturan Wave &amp; Compat</button>
               </div>
               <hr class="sep" />
-              <h4>Multi-Instance Singleton Mutex</h4>
+              <h4>Multi-Instance Singleton Mutex &amp; Diagnostik</h4>
               <p class="muted" id="mutexDetail">Otomatis aktif saat Launch banyak akun.</p>
-              <div class="row-gap mt-10">
+              <div class="row-gap mt-10" style="flex-wrap:wrap">
                 <button class="bar-btn" onclick="actionMutex(true)">Aktifkan Mutex</button>
                 <button class="bar-btn ghost" onclick="actionMutex(false)">Matikan Mutex</button>
+                <button class="bar-btn compact" onclick="actionRunDiagnostics()">🩺 Diagnostik Kompatibilitas</button>
               </div>
+              <div id="lblDiagnostics" class="storage-path-box hidden" style="font-size:11px; margin-top:8px; white-space:pre-line"></div>
             </div>
 
             <div class="subcard">

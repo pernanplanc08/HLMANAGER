@@ -2,13 +2,36 @@ package optimizer
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"roscale64/internal/config"
 	"roscale64/internal/winapi"
 )
+
+var (
+	reRedactCookie = regexp.MustCompile(`(?i)(\.ROBLOSECURITY\s*=\s*|_\|WARNING:-DO-NOT-SHARE-THIS[^\s"'` + "`" + `]+)[^\s"'` + "`" + `;]*`)
+	reRedactBearer = regexp.MustCompile(`(?i)(Bearer\s+|hlm_)[A-Za-z0-9._\-]{8,}`)
+	reRedactSecret = regexp.MustCompile(`(?i)(passcode|password|token|secret)\s*[:=]\s*[^\s,;"]+`)
+)
+
+const (
+	maxLogFileBytes = 2 * 1024 * 1024 // 2 MB per log file
+	maxLogRotations = 2               // hlmanager.log + .1 + .2 = max 6 MB
+)
+
+// SanitizeLogMessage strips cookies, tokens, Bearer headers, and secrets before persisting logs.
+func SanitizeLogMessage(msg string) string {
+	s := reRedactCookie.ReplaceAllString(msg, "[REDACTED_COOKIE]")
+	s = reRedactBearer.ReplaceAllString(s, "[REDACTED_TOKEN]")
+	s = reRedactSecret.ReplaceAllString(s, "$1=[REDACTED]")
+	return s
+}
 
 var RobloxProcessNames = []string{"RobloxPlayerBeta.exe"}
 
@@ -79,33 +102,86 @@ type Engine struct {
 	lastAutoTrim    time.Time
 	leakRecycles    int
 	logs            []LogEntry
+	logFilePath     string
+	maxLogBytes     int64
 	stopCh          chan struct{}
 }
 
 func NewEngine(store *config.Store) *Engine {
 	e := &Engine{
-		store:     store,
-		pidStates: make(map[uint32]*pidState),
-		topo:      winapi.DetectCpuTopology(),
-		stopCh:    make(chan struct{}),
+		store:       store,
+		pidStates:   make(map[uint32]*pidState),
+		topo:        winapi.DetectCpuTopology(),
+		maxLogBytes: maxLogFileBytes,
+		stopCh:      make(chan struct{}),
 	}
 	// Prime CPU sample
 	_ = winapi.GetSystemCPUPercent()
 	return e
 }
 
+// SetLogDir enables rotating structured file logging under <appDir>/logs/hlmanager.log.
+func (e *Engine) SetLogDir(appDir string) {
+	if strings.TrimSpace(appDir) == "" {
+		return
+	}
+	logDir := filepath.Join(appDir, "logs")
+	_ = os.MkdirAll(logDir, 0o755)
+	e.mu.Lock()
+	e.logFilePath = filepath.Join(logDir, "hlmanager.log")
+	e.mu.Unlock()
+}
+
+// LogFilePath returns the active rotating log file path (or empty string if disabled).
+func (e *Engine) LogFilePath() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.logFilePath
+}
+
+func (e *Engine) appendLogFileLocked(ts, level, msg string) {
+	if e.logFilePath == "" {
+		return
+	}
+	limit := e.maxLogBytes
+	if limit <= 0 {
+		limit = maxLogFileBytes
+	}
+	if st, err := os.Stat(e.logFilePath); err == nil && st.Size() >= limit {
+		for i := maxLogRotations; i >= 1; i-- {
+			dst := fmt.Sprintf("%s.%d", e.logFilePath, i)
+			var src string
+			if i == 1 {
+				src = e.logFilePath
+			} else {
+				src = fmt.Sprintf("%s.%d", e.logFilePath, i-1)
+			}
+			_ = os.Remove(dst)
+			_ = os.Rename(src, dst)
+		}
+	}
+	f, err := os.OpenFile(e.logFilePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = fmt.Fprintf(f, "%s [%s] %s\n", ts, strings.ToUpper(level), msg)
+}
+
 func (e *Engine) Log(level, format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
+	msg := SanitizeLogMessage(fmt.Sprintf(format, args...))
+	now := time.Now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.logs = append(e.logs, LogEntry{
-		Time:    time.Now().Format("15:04:05"),
+		Time:    now.Format("15:04:05"),
 		Level:   level,
 		Message: msg,
 	})
 	if len(e.logs) > 200 {
 		e.logs = e.logs[len(e.logs)-200:]
 	}
+	e.appendLogFileLocked(now.Format(time.RFC3339), level, msg)
 }
 
 func (e *Engine) GetLogs() []LogEntry {

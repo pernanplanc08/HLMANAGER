@@ -153,3 +153,28 @@ func TestPollPresenceChunkedAuthenticatedAndOfflineReset(t *testing.T) {
 		t.Fatalf("expected stale in-game metadata cleared on offline, got %+v", t1Off)
 	}
 }
+
+func TestPresenceRateLimitCircuitBreaker(t *testing.T) {
+	tmp := t.TempDir()
+	store := config.NewStore(tmp)
+	mgr := NewManager(store)
+
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer ts.Close()
+	mgr.presenceURL = ts.URL
+
+	mgr.PollPresence([]int64{101}, "")
+	rl := mgr.RateLimitStatus()
+	if !rl.Limited || rl.Hits != 1 || rl.LastCode != 429 || rl.RemainingSec <= 0 {
+		t.Fatalf("expected active rate-limit cooldown after 429, got %+v", rl)
+	}
+	// Subsequent call during cooldown must be skipped without hitting server
+	mgr.PollPresence([]int64{101}, "")
+	if hits.Load() != 1 {
+		t.Fatalf("expected circuit breaker to skip second call during cooldown, got %d hits", hits.Load())
+	}
+}

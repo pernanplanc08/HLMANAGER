@@ -49,11 +49,21 @@ type Config struct {
 	AutoRejoinEnabled bool   `json:"autoRejoinEnabled"` // Opt-in auto-relaunch on unexpected crash/disconnect
 
 	// Multi-VPS / Multi-PC Cluster Sync (Zero-Cookie Network)
-	ClusterMode     string `json:"clusterMode"`     // "standalone", "hub", "worker"
-	ClusterNodeName string `json:"clusterNodeName"` // Friendly machine name (e.g. PC-Utama, VPS-SG-01)
-	ClusterHubURL   string `json:"clusterHubUrl"`   // Worker -> Hub URL (e.g. http://100.x.y.z:17964)
-	ClusterBindAddr string `json:"clusterBindAddr"` // Hub bind: "127.0.0.1" or "0.0.0.0" (non-cluster routes stay localhost-only!)
-	ClusterSecret   string `json:"clusterSecret"`   // Shared Bearer token for Hub <-> Worker auth
+	ClusterMode           string `json:"clusterMode"`                     // "standalone", "hub", "worker"
+	ClusterNodeName       string `json:"clusterNodeName"`                 // Friendly machine name (e.g. PC-Utama, VPS-SG-01)
+	ClusterHubURL         string `json:"clusterHubUrl"`                   // Worker -> Hub URL (e.g. https://100.x.y.z:17965)
+	ClusterFallbackHubURL string `json:"clusterFallbackHubUrl,omitempty"` // Optional Backup Hub URL for Worker auto-failover
+	ClusterBindAddr       string `json:"clusterBindAddr"`                 // Hub bind: "127.0.0.1" or "0.0.0.0"
+	ClusterSecret         string `json:"clusterSecret"`                   // Shared secret for Hub <-> Worker HMAC + Bearer auth
+	RemotePort            int    `json:"remotePort"`                      // Dedicated HTTPS port for Cluster & Remote Dashboard (default 17965)
+	ClusterTLSEnabled     bool   `json:"clusterTlsEnabled"`               // Auto-generate self-signed ECDSA P-256 TLS cert on RemotePort
+	ClusterHubCertSHA256  string `json:"clusterHubCertSha256,omitempty"`  // Optional SHA-256 cert fingerprint pin on Worker
+	ClusterStrictHMAC     bool   `json:"clusterStrictHmac"`               // Require HMAC-SHA256 + timestamp + nonce on cluster traffic
+
+	// Opt-in Remote Dashboard Access (HP / Laptop via Tailscale/VPN over HTTPS)
+	RemoteAccessEnabled bool   `json:"remoteAccessEnabled"`
+	RemotePassHash      string `json:"remotePassHash,omitempty"`
+	RemotePassSalt      string `json:"remotePassSalt,omitempty"`
 
 	// Optional Webhook Notifications (Discord + Telegram)
 	DiscordWebhookURL   string `json:"discordWebhookUrl"`
@@ -68,6 +78,11 @@ type Config struct {
 	// Optional GitHub Releases Update Checker
 	UpdateGitHubRepo  string `json:"updateGitHubRepo"`
 	UpdateGitHubToken string `json:"updateGitHubToken,omitempty"`
+	UpdateChannel     string `json:"updateChannel,omitempty"` // "stable" (default) or "beta"
+
+	// Advanced Roblox Compatibility Overrides
+	RobloxMutexName      string `json:"robloxMutexName,omitempty"`      // Default: ROBLOX_singletonEvent
+	RobloxWindowPrefixes string `json:"robloxWindowPrefixes,omitempty"` // Optional comma-separated extra window prefixes
 }
 
 func Default() Config {
@@ -98,20 +113,26 @@ func Default() Config {
 		GraphicsAPI:        "d3d11",
 		HoldMutexOnStartup: true,
 
-		RAMFolder:         "",
-		RAMHost:           "127.0.0.1",
-		RAMPort:           7963,
-		RAMPassword:       "",
-		WaveDelaySec:      8,
-		WaveMaxCpuPct:     85,
-		WaveMaxRamPct:     92,
-		WaveBatchSize:     1,
-		DefaultPlaceID:    "",
-		DefaultJobID:      "",
-		ClusterMode:       "standalone",
-		ClusterNodeName:   host,
-		ClusterBindAddr:   "127.0.0.1",
-		UpdateGitHubRepo:  "pernanplanc08/HLMANAGER",
+		RAMFolder:           "",
+		RAMHost:             "127.0.0.1",
+		RAMPort:             7963,
+		RAMPassword:         "",
+		WaveDelaySec:        8,
+		WaveMaxCpuPct:       85,
+		WaveMaxRamPct:       92,
+		WaveBatchSize:       1,
+		DefaultPlaceID:      "",
+		DefaultJobID:        "",
+		ClusterMode:         "standalone",
+		ClusterNodeName:     host,
+		ClusterBindAddr:     "127.0.0.1",
+		RemotePort:          17965,
+		ClusterTLSEnabled:   true,
+		ClusterStrictHMAC:   true,
+		RemoteAccessEnabled: false,
+		UpdateGitHubRepo:    "pernanplanc08/HLMANAGER",
+		UpdateChannel:       "stable",
+		RobloxMutexName:     "ROBLOX_singletonEvent",
 		NotifyOnDeadCookie:  true,
 		NotifyOnNodeOffline: true,
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
@@ -50,6 +51,7 @@ func resolveAppDir() (string, bool) {
 
 func main() {
 	portFlag := flag.Int("port", 0, "Port lokal untuk Web UI (default dari config: 17964)")
+	remotePortFlag := flag.Int("remote-port", 0, "Port HTTPS untuk Cluster & Akses Remote (default dari config: 17965)")
 	noOpen := flag.Bool("no-open", false, "Jangan buka jendela aplikasi secara otomatis")
 	replaceFlag := flag.Bool("replace", false, "Gantikan instance HLMANAGER yang sedang berjalan secara halus (tanpa menutup Roblox)")
 	flag.Parse()
@@ -66,6 +68,13 @@ func main() {
 	if port <= 0 {
 		port = 17964
 	}
+	remotePort := cfg.RemotePort
+	if *remotePortFlag > 0 {
+		remotePort = *remotePortFlag
+	}
+	if remotePort <= 0 {
+		remotePort = port + 1
+	}
 
 	// Single-Instance Guard & Seamless Version Handoff (port-scoped cross-mode lock)
 	existingURL, shouldExit, handedOff, _ := instance.CheckExistingOrHandoff(appDir, instance.AppVersion, port, *replaceFlag)
@@ -78,6 +87,7 @@ func main() {
 	}
 
 	engine := optimizer.NewEngine(store)
+	engine.SetLogDir(appDir)
 	holder := mutex.NewHolder()
 	notifier := notify.New(store)
 	tele := telemetry.NewManager(store)
@@ -89,10 +99,10 @@ func main() {
 	clust := cluster.NewManager(store, engine, vault, notifier)
 
 	// Always acquire Multi-Instance Mutex at startup before any Roblox process runs!
-	if st, err := holder.Enable(); err != nil {
+	if st, err := holder.EnableWithName(cfg.RobloxMutexName); err != nil {
 		engine.Log("warn", "Mutex startup gagal: %v", err)
 	} else {
-		engine.Log("info", "Multi-Instance Mutex aktif saat startup (EventOwned=%v, Conflict=%v).", st.EventOwned, st.Conflict)
+		engine.Log("info", "Multi-Instance Mutex aktif saat startup (%s, EventOwned=%v, Conflict=%v).", st.EventName, st.EventOwned, st.Conflict)
 	}
 	if handedOff {
 		engine.Log("info", "Handoff mulus dari versi sebelumnya berhasil! Semua proses Roblox tetap berjalan & di-reattach otomatis.")
@@ -117,10 +127,10 @@ func main() {
 	engine.Log("info", "HLMANAGER v%s aktif (Mode=%s, Cluster=%s, Dir=%s, Admin=%v, CPU=%dT).",
 		instance.AppVersion, modeLabel, cfg.ClusterMode, appDir, winapi.IsAdmin(), engine.Snapshot().CpuTopology.TotalLogical)
 
-	// Bind address: 127.0.0.1 by default; 0.0.0.0 allowed ONLY in Hub mode (server middleware enforces
-	// that all UI/Vault/Admin endpoints remain strictly 127.0.0.1 localhost-only!).
+	// Local HTTP listener: strictly 127.0.0.1 by default so Desktop App opens without cert warnings.
+	// Legacy HTTP 0.0.0.0 bind is only used if Hub explicitly disables TLS.
 	bindHost := "127.0.0.1"
-	if cfg.ClusterMode == "hub" && strings.TrimSpace(cfg.ClusterBindAddr) == "0.0.0.0" {
+	if cfg.ClusterMode == "hub" && strings.TrimSpace(cfg.ClusterBindAddr) == "0.0.0.0" && !cfg.ClusterTLSEnabled {
 		bindHost = "0.0.0.0"
 	}
 	addr := fmt.Sprintf("%s:%d", bindHost, port)
@@ -148,6 +158,18 @@ func main() {
 	})
 
 	var httpSrv *http.Server
+	var remoteSrv *http.Server
+	shutdownAll := func(timeout time.Duration) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if remoteSrv != nil {
+			_ = remoteSrv.Shutdown(ctx)
+		}
+		if httpSrv != nil {
+			_ = httpSrv.Shutdown(ctx)
+		}
+	}
+
 	cleanup := func() {
 		winapi.StopTray()
 		instance.RemoveLock(appDir, actualPort, handoffToken)
@@ -163,19 +185,55 @@ func main() {
 
 	onHandoff := func() {
 		engine.Log("info", "Menerima permintaan handoff versi baru — menyerahkan port secara halus (Roblox tetap hidup).")
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if httpSrv != nil {
-			_ = httpSrv.Shutdown(ctx)
-		}
+		shutdownAll(2 * time.Second)
 		cleanup()
 		os.Exit(0)
 	}
 
 	srv := server.New(appDir, actualURL, handoffToken, store, engine, holder, vault, tele, bridge, clust, notifier, cleanup, onHandoff)
+	handler := srv.Handler()
 	httpSrv = &http.Server{
-		Handler:           srv.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Dedicated Remote / Cluster HTTPS listener (ECDSA P-256 self-signed cert + SHA-256 fingerprint pinning)
+	needRemoteTLS := cfg.RemoteAccessEnabled || (cfg.ClusterMode == "hub" && cfg.ClusterTLSEnabled)
+	if needRemoteTLS {
+		_, _, fp, tlsCert, cerr := cluster.EnsureSelfSignedCert(appDir)
+		if cerr != nil {
+			engine.Log("error", "Gagal menyiapkan sertifikat TLS Remote/Cluster: %v", cerr)
+		} else {
+			rBind := "0.0.0.0"
+			if !cfg.RemoteAccessEnabled && strings.TrimSpace(cfg.ClusterBindAddr) != "0.0.0.0" {
+				rBind = "127.0.0.1"
+			}
+			rLn, rErr := net.Listen("tcp", fmt.Sprintf("%s:%d", rBind, remotePort))
+			if rErr != nil {
+				rLn, rErr = net.Listen("tcp", fmt.Sprintf("%s:0", rBind))
+			}
+			if rErr != nil {
+				engine.Log("error", "Gagal membuka port HTTPS Remote/Cluster (%d): %v", remotePort, rErr)
+			} else {
+				actualRemotePort := rLn.Addr().(*net.TCPAddr).Port
+				tlsCfg := &tls.Config{
+					MinVersion:   tls.VersionTLS12,
+					Certificates: []tls.Certificate{tlsCert},
+				}
+				tlsLn := tls.NewListener(rLn, tlsCfg)
+				remoteSrv = &http.Server{
+					Handler:           handler,
+					ReadHeaderTimeout: 10 * time.Second,
+				}
+				clust.SetTLSInfo(true, actualRemotePort, fp)
+				engine.Log("info", "Remote/Cluster HTTPS aktif di https://%s:%d (SHA-256 Pin: %s...)", rBind, actualRemotePort, fp[:16])
+				go func() {
+					if err := remoteSrv.Serve(tlsLn); err != nil && err != http.ErrServerClosed {
+						engine.Log("error", "HTTPS listener berhenti: %v", err)
+					}
+				}()
+			}
+		}
 	}
 
 	// Start native Windows System Tray icon so closing the UI window keeps HLMANAGER alive & reachable!
@@ -194,9 +252,7 @@ func main() {
 				engine.Log("info", "Brankas dikunci melalui System Tray.")
 			},
 			OnQuit: func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_ = httpSrv.Shutdown(ctx)
+				shutdownAll(2 * time.Second)
 				cleanup()
 				os.Exit(0)
 			},
@@ -215,9 +271,7 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(ctx)
+		shutdownAll(3 * time.Second)
 		cleanup()
 		os.Exit(0)
 	}()
