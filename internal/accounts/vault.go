@@ -1038,6 +1038,10 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 				av.StatusLabel = "HIGH RAM"
 			}
 			counts.Warning++
+		case live != nil && av.UptimeSec >= 75 && av.Telemetry != nil && av.Telemetry.PresenceUpdatedAt != "" && av.Telemetry.PresenceType != 2:
+			av.Status = "warning"
+			av.StatusLabel = "NOT IN-GAME"
+			counts.Warning++
 		case live != nil && live.Minimized:
 			av.Status = "sleep"
 			av.StatusLabel = "GHOST AFK"

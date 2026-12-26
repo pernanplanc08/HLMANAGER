@@ -377,17 +377,24 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 		}
 	}
 
-	// Resolve real Game Name from PlaceID cache when LastLocation is empty or generic ("Playing")
-	if out.PlaceID != "" {
-		if cachedName := m.placeNameCache[out.PlaceID]; cachedName != "" {
-			if isGenericLocation(out.LastLocation) {
-				out.LastLocation = cachedName
+	// Resolve real Game Name from PlaceID cache when LastLocation is empty or generic ("Playing"),
+	// unless Roblox Presence API explicitly confirmed the account is offline (PresenceType == 0) with no error.
+	confirmedOfflineNoErr := out.PresenceUpdatedAt != "" && out.PresenceType == 0 && out.LogError == ""
+	if confirmedOfflineNoErr {
+		out.LastLocation = ""
+		out.GameName = ""
+	} else {
+		if out.PlaceID != "" {
+			if cachedName := m.placeNameCache[out.PlaceID]; cachedName != "" {
+				if isGenericLocation(out.LastLocation) {
+					out.LastLocation = cachedName
+				}
+				out.GameName = cachedName
 			}
-			out.GameName = cachedName
 		}
-	}
-	if out.GameName == "" && !isGenericLocation(out.LastLocation) {
-		out.GameName = out.LastLocation
+		if out.GameName == "" && !isGenericLocation(out.LastLocation) {
+			out.GameName = out.LastLocation
+		}
 	}
 
 	return &out
@@ -913,10 +920,13 @@ func (m *Manager) fetchPlaceName(placeID, uniTpl, gamesTpl string) string {
 var (
 	reLogJoin        = regexp.MustCompile(`Joining game '([0-9a-fA-F\-]{36})'\s+place\s+(\d{4,20})`)
 	reLogPlaceOnly   = regexp.MustCompile(`(?i)(?:"placeId"\s*:\s*|placeid\s*[=:]\s*)(\d{5,20})`)
-	reLogUserID      = regexp.MustCompile(`(?i)(?:"userId"\s*:\s*|userid\s*[=:]\s*|user_id\s*[=:]\s*)(\d{5,15})`)
+	reLogUserID      = regexp.MustCompile(`(?i)(?:authenticatedUserId|user_?id)["']?\s*(?:[:=]|%3D)\s*["']?(\d{5,15})`)
 	reLogUsername    = regexp.MustCompile(`(?i)"(?:userName|username)"\s*:\s*"([A-Za-z0-9_]{3,24})"`)
 	reLogErrorCode   = regexp.MustCompile(`(?i)(?:Error\s*Code\s*[:=]|ErrorPrompt[^\r\n]*?\bcode\s*[:=]|GuiService[^\r\n]*?errorCode\s*[:=]|\[FLog::Error\][^\r\n]*?ErrorCode\s*[:=]|รหัสข้อผิดพลาด\s*[:=])\s*(600|601|602|266|267|268|272|273|274|277|278|279|291|292|524|529|773)\b`)
-	reLogBanPhrase   = regexp.MustCompile(`(?i)(You were banned from this experience|banned from this experience|avoid an enforcement action|Account Deleted|คุณถูกแบนโดยประสบการณ์นี้)`)
+	reLogFLogDisc    = regexp.MustCompile(`(?i)\[FLog::Network\]\s*(?:Client has been disconnected with reason|Lost connection with reason)\s*:\s*([^\r\n]+)`)
+	reLogFsmErr      = regexp.MustCompile(`(?i)Session Transition FSM:\s*Error Occurred`)
+	reLogBanPhrase   = regexp.MustCompile(`(?i)(You were banned (?:by|from) this experience|banned (?:by|from) this experience|avoid an enforcement action|Account Deleted|คุณถูกแบนโดยประสบการณ์นี้)`)
+	reLogModMsg      = regexp.MustCompile(`(?i)Moderation message\s*:\s*([^\r\n(]{2,100})`)
 	reLogKickPhrase  = regexp.MustCompile(`(?i)(You were kicked from this (?:game|experience)|Same account launched (?:game|experience))`)
 	reLogDiscPhrase  = regexp.MustCompile(`(?i)(Lost connection to the game server|Please check your internet connection and try again|Disconnected from game|Failed to connect to the Game)`)
 	reLogErrorDetail = regexp.MustCompile(`(?i)(?:KickMessage|ErrorMessage|message|reason)\s*[:=]\s*"?([^"\r\n]{4,100})`)
@@ -953,6 +963,33 @@ func classifyErrorCode(code string) (kind string, label string, defaultReason st
 	}
 }
 
+func classifyDisconnectReasonText(reason string) (code, kind, label, cleanReason string) {
+	cleanReason = strings.TrimSpace(reason)
+	if len(cleanReason) > 120 {
+		cleanReason = cleanReason[:120]
+	}
+	low := strings.ToLower(cleanReason)
+	switch {
+	case strings.Contains(low, "banned") || strings.Contains(low, "enforcement action") || strings.Contains(low, "moderation message") || strings.Contains(low, "600") || strings.Contains(low, "คุณถูกแบน"):
+		if mm := reLogModMsg.FindStringSubmatch(cleanReason); len(mm) >= 2 {
+			cleanReason = strings.TrimSpace(mm[1])
+		} else if strings.Contains(low, "enforcement action") {
+			cleanReason = "Enforcement Ban (Alt / Hindari Ban)"
+		}
+		return "600", "banned", "BANNED (600)", cleanReason
+	case strings.Contains(low, "same account"):
+		return "273", "kicked", "DUPLICATE (273)", cleanReason
+	case strings.Contains(low, "kicked") || strings.Contains(low, "267"):
+		return "267", "kicked", "KICKED (267)", cleanReason
+	case strings.Contains(low, "idle") || strings.Contains(low, "278"):
+		return "278", "reconnect", "IDLE DC (278)", cleanReason
+	case strings.Contains(low, "279") || strings.Contains(low, "failed to connect"):
+		return "279", "reconnect", "FAILED JOIN (279)", cleanReason
+	default:
+		return "277", "reconnect", "DISCONNECTED", cleanReason
+	}
+}
+
 // parseRobloxLogContent extracts UserID, Username, latest PlaceID/JobID, and chronologically
 // latest Ban (600) / Kick / Reconnect error from combined head+tail Roblox log content.
 func parseRobloxLogContent(content string) *LogScanResult {
@@ -980,20 +1017,30 @@ func parseRobloxLogContent(content string) *LogScanResult {
 		res.PlaceID = matches[len(matches)-1][1]
 	}
 
-	// Track chronologically latest error across code & phrase patterns
+	// Track chronologically latest error across exact Roblox FLog lines, error codes & phrases
 	lastErrIdx := -1
 	var errCode, errKind, errLabel, errReason string
 
-	if idxs := reLogErrorCode.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
+	if idxs := reLogFLogDisc.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
 		last := idxs[len(idxs)-1]
 		lastErrIdx = last[0]
-		errCode = content[last[2]:last[3]]
-		errKind, errLabel, errReason = classifyErrorCode(errCode)
+		rawReason := content[last[2]:last[3]]
+		errCode, errKind, errLabel, errReason = classifyDisconnectReasonText(rawReason)
 	}
-	if idxs := reLogBanPhrase.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
+	if idxs := reLogErrorCode.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
 		last := idxs[len(idxs)-1]
 		if last[0] >= lastErrIdx {
 			lastErrIdx = last[0]
+			errCode = content[last[2]:last[3]]
+			errKind, errLabel, errReason = classifyErrorCode(errCode)
+		}
+	}
+	if idxs := reLogBanPhrase.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
+		last := idxs[len(idxs)-1]
+		if last[0] >= lastErrIdx || errKind != "banned" {
+			if last[0] > lastErrIdx {
+				lastErrIdx = last[0]
+			}
 			errCode = "600"
 			errKind, errLabel, errReason = classifyErrorCode("600")
 			matched := strings.ToLower(content[last[2]:last[3]])
@@ -1023,25 +1070,41 @@ func parseRobloxLogContent(content string) *LogScanResult {
 			errKind, errLabel, errReason = classifyErrorCode("277")
 		}
 	}
+	if idxs := reLogFsmErr.FindAllStringIndex(content, -1); len(idxs) > 0 {
+		last := idxs[len(idxs)-1]
+		// Only use generic FSM error if no more specific ban/kick/network reason was logged nearby
+		if lastErrIdx < 0 || last[0] > lastErrIdx+512 {
+			lastErrIdx = last[0]
+			errCode = "277"
+			errKind = "reconnect"
+			errLabel = "DISCONNECTED"
+			errReason = "Sesi game terputus / Join Error"
+		}
+	}
 
 	// Only report error if it happened AFTER the most recent "Joining game" event!
 	if lastErrIdx >= 0 && lastErrIdx > lastJoinIdx {
-		// Try extracting a short detail near the error line
 		winStart := lastErrIdx - 160
 		if winStart < 0 {
 			winStart = 0
 		}
-		winEnd := lastErrIdx + 240
+		winEnd := lastErrIdx + 280
 		if winEnd > len(content) {
 			winEnd = len(content)
 		}
 		snippet := content[winStart:winEnd]
-		if strings.Contains(strings.ToLower(snippet), "enforcement action") {
+		if mm := reLogModMsg.FindStringSubmatch(snippet); len(mm) >= 2 {
+			if det := strings.TrimSpace(mm[1]); det != "" {
+				errReason = det
+			}
+		} else if strings.Contains(strings.ToLower(snippet), "enforcement action") {
 			errReason = "Enforcement Ban (Alt / Hindari Ban)"
-		} else if dm := reLogErrorDetail.FindStringSubmatch(snippet); len(dm) >= 2 {
-			detail := strings.TrimSpace(dm[1])
-			if detail != "" && !strings.Contains(strings.ToLower(detail), "roblosecurity") {
-				errReason = detail
+		} else if errReason == "" || errKind == "kicked" {
+			if dm := reLogErrorDetail.FindStringSubmatch(snippet); len(dm) >= 2 {
+				detail := strings.TrimSpace(dm[1])
+				if detail != "" && !strings.Contains(strings.ToLower(detail), "roblosecurity") {
+					errReason = detail
+				}
 			}
 		}
 		res.LastError = errLabel

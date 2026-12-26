@@ -170,3 +170,36 @@ func TestNoFalsePositiveReconnectOnNormalLogsOrActiveInGame(t *testing.T) {
 		t.Fatalf("expected RECONNECT (277) once PresenceType drops to 0, got %+v", offline)
 	}
 }
+
+func TestParseRobloxLog_2026FLogBanByExperienceAndOfflineClear(t *testing.T) {
+	log2026 := `
+2026-12-26T10:00:01Z,0.100,1a2b,6 [FLog::Output] authenticatedUserId=12274389360
+2026-12-26T10:00:05Z,4.100,1a2b,6 [FLog::Output] ! Joining game '11111111-2222-3333-4444-555555555555' place 16732694052 at 10.1.2.3
+2026-12-26T11:30:10Z,5400.0,1a2b,7 [FLog::Network] Client has been disconnected with reason: You were banned by this experience or its moderators. Moderation message: CHEATING (Error Code: 600)
+2026-12-26T11:30:10Z,5400.1,1a2b,6 [FLog::Output] Session Transition FSM: Error Occurred.
+`
+	res := parseRobloxLogContent(log2026)
+	if res.UserID != 12274389360 {
+		t.Fatalf("expected UserID 12274389360, got %d", res.UserID)
+	}
+	if res.ErrorKind != "banned" || res.ErrorCode != "600" || res.LastError != "BANNED (600)" {
+		t.Fatalf("expected BANNED (600), got %+v", res)
+	}
+	if !strings.Contains(res.ErrorReason, "CHEATING") {
+		t.Fatalf("expected moderation reason CHEATING, got %q", res.ErrorReason)
+	}
+
+	// Verify offline account with NO error clears stale GameName from old log
+	store := config.NewStore(t.TempDir())
+	mgr := NewManager(store)
+	mgr.mu.Lock()
+	mgr.placeNameCache["16732694052"] = "Raycity RB"
+	mgr.byUserID[99] = &AccountTelemetry{UserID: 99, PresenceType: 0, PresenceUpdatedAt: "19:00:00"}
+	mgr.logByUserID[99] = &LogScanResult{UserID: 99, PlaceID: "16732694052", UpdatedAt: time.Now()}
+	mgr.mu.Unlock()
+
+	got := mgr.Get("", 99, 0)
+	if got == nil || got.GameName != "" || got.LastLocation != "" {
+		t.Fatalf("expected empty GameName when Presence confirms offline with no error, got %+v", got)
+	}
+}
