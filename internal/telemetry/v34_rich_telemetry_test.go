@@ -24,7 +24,8 @@ func TestGenerateAutoExecLuaAndRichIngest(t *testing.T) {
 		`isReallyVisible`,
 		`parsePureNumber`,
 		`findNearbyLabels`,
-		`TELE_VER = "3.4.1"`,
+		`TELE_VER = "3.4.2"`,
+		`scriptVer = TELE_VER`,
 	} {
 		if !strings.Contains(lua, want) {
 			t.Fatalf("expected generated Lua to contain %q", want)
@@ -67,11 +68,30 @@ func TestGenerateAutoExecLuaAndRichIngest(t *testing.T) {
 		CapsulePoints: "Needs player level 25",
 		SessionSec:    &sec,
 		FPS:           &fps,
+		ScriptVer:     "3.4.2",
 	}, "api")
 
 	if got.Currency != 179789 || got.CurrencyLabel != "Rain" || got.ExpPerHour != 364231 ||
 		got.Activity != "Talking to Shark" || got.QuestsDone != 1 || got.BoostTickets != "4/16" ||
-		got.CapsulePoints != "Needs player level 25" || got.SessionSec != 274 {
+		got.CapsulePoints != "Needs player level 25" || got.SessionSec != 274 || got.ScriptVer != "3.4.2" {
 		t.Fatalf("rich telemetry ingest mismatch: %+v", got)
+	}
+
+	// Simulate an old unversioned v3.4.0 zombie coroutine sending bad hidden-settings numbers
+	badCurr := 2.0
+	badRate := 3.0
+	badLvl := 30
+	afterZombie := mgr.Ingest(IngestPayload{
+		Username:      "FERGRESTA",
+		Currency:      &badCurr,
+		CurrencyLabel: "Rain",
+		RatePerHour:   &badRate,
+		Level:         &badLvl,
+		ETA:           "in",
+		BoostTickets:  "6",
+		Quest:         "1",
+	}, "api")
+	if afterZombie.Currency != 179789 || afterZombie.Level != 19 || afterZombie.ETA != "10m" {
+		t.Fatalf("legacy zombie v3.4.0 packet overwrote valid v3.4.2 telemetry: %+v", afterZombie)
 	}
 }

@@ -61,8 +61,8 @@ func GenerateAutoExecLua(port int, profile, customCurrencyKey string) string {
 	escKey := strings.ReplaceAll(strings.TrimSpace(customCurrencyKey), `\`, `\\`)
 	escKey = strings.ReplaceAll(escKey, `"`, `\"`)
 
-	const tpl = `-- HLMANAGER v3.4.1 Dynamic Telemetry Script (Profile: __PROFILE__ | 100% Lokal, Read-Only, Zero-Cookie)
-local TELE_VER = "3.4.1"
+	const tpl = `-- HLMANAGER v3.4.2 Dynamic Telemetry Script (Profile: __PROFILE__ | 100% Lokal, Read-Only, Zero-Cookie)
+local TELE_VER = "3.4.2"
 if getgenv then
     if getgenv()._HLM_TELE_VER == TELE_VER then return end
     getgenv()._HLM_TELE_VER = TELE_VER
@@ -449,6 +449,7 @@ task.spawn(function()
             username = plr.Name,
             userId = plr.UserId,
             fps = fps,
+            scriptVer = TELE_VER,
         }
 
         if useRaycity then

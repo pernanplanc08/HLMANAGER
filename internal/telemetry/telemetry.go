@@ -46,6 +46,7 @@ type AccountTelemetry struct {
 	BoostTickets  string  `json:"boostTickets,omitempty"`
 	CapsulePoints string  `json:"capsulePoints,omitempty"`
 	SessionSec    int64   `json:"sessionSec,omitempty"`
+	ScriptVer     string  `json:"scriptVer,omitempty"`
 
 	// Official Roblox Presence & Log telemetry
 	PresenceType      int    `json:"presenceType,omitempty"` // 0=Offline, 1=Website, 2=InGame, 3=Studio
@@ -88,6 +89,7 @@ type IngestPayload struct {
 	BoostTickets  string   `json:"boostTickets,omitempty"`
 	CapsulePoints string   `json:"capsulePoints,omitempty"`
 	SessionSec    *int64   `json:"sessionSec,omitempty"`
+	ScriptVer     string   `json:"scriptVer,omitempty"`
 }
 
 type LogScanResult struct {
@@ -327,12 +329,50 @@ func (m *Manager) getOrCreateLocked(username string, userID int64) *AccountTelem
 	return t
 }
 
+func isLegacyZombieNoise(p IngestPayload) bool {
+	if strings.TrimSpace(p.ScriptVer) != "" {
+		return false
+	}
+	eta := strings.ToLower(strings.TrimSpace(p.ETA))
+	boost := strings.TrimSpace(p.BoostTickets)
+	quest := strings.TrimSpace(p.Quest)
+	// Exact fingerprint of v3.4.0 hidden Way2DXY settings panel bug
+	if eta == "in" {
+		return true
+	}
+	if boost == "6" && quest == "1" {
+		return true
+	}
+	return false
+}
+
 // Ingest merges a telemetry update and auto-computes Gained, RatePerHour, and AvgFPS when omitted.
 func (m *Manager) Ingest(p IngestPayload, source string) AccountTelemetry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	t := m.getOrCreateLocked(p.Username, p.UserID)
+
+	inVer := strings.TrimSpace(p.ScriptVer)
+	if source == "api" {
+		if isLegacyZombieNoise(p) {
+			return *t
+		}
+		// Once an account reports from a versioned script (e.g. 3.4.2), ignore older/unversioned zombie loops.
+		if t.ScriptVer != "" && (inVer == "" || inVer < t.ScriptVer) {
+			return *t
+		}
+		if inVer != "" && inVer != t.ScriptVer {
+			t.ScriptVer = inVer
+			// Clear stale optional overlay fields left over from older script versions
+			t.BoostTickets = ""
+			t.CapsulePoints = ""
+			t.Quest = ""
+			t.ETA = ""
+			t.LevelPct = 0
+		}
+	}
+
 	t.Source = source
 	t.UpdatedAt = time.Now().Format("15:04:05")
 
