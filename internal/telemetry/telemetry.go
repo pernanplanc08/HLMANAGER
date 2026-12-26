@@ -44,9 +44,13 @@ type AccountTelemetry struct {
 	PresenceType      int    `json:"presenceType,omitempty"` // 0=Offline, 1=Website, 2=InGame, 3=Studio
 	PresenceUpdatedAt string `json:"presenceUpdatedAt,omitempty"`
 	LastLocation      string `json:"lastLocation,omitempty"`
+	GameName          string `json:"gameName,omitempty"`
 	ServerJobID       string `json:"serverJobId,omitempty"`
 	PlaceID           string `json:"placeId,omitempty"`
 	LogError          string `json:"logError,omitempty"`
+	LogErrorCode      string `json:"logErrorCode,omitempty"`
+	LogErrorKind      string `json:"logErrorKind,omitempty"`   // "banned", "kicked", "reconnect"
+	LogErrorReason    string `json:"logErrorReason,omitempty"` // Short extracted reason
 
 	// Internal rolling calculation state (not serialized)
 	startCurrency float64
@@ -76,9 +80,13 @@ type IngestPayload struct {
 type LogScanResult struct {
 	PID         uint32
 	UserID      int64
+	Username    string
 	PlaceID     string
 	ServerJobID string
 	LastError   string
+	ErrorCode   string
+	ErrorKind   string // "banned", "kicked", "reconnect"
+	ErrorReason string
 	UpdatedAt   time.Time
 }
 
@@ -91,12 +99,19 @@ type Manager struct {
 	byUserID       map[int64]*AccountTelemetry
 	logByPID       map[uint32]*LogScanResult
 	logByUserID    map[int64]*LogScanResult
+	logByUsername  map[string]*LogScanResult
+	placeNameCache map[string]string
+	placeFetchAt   map[string]time.Time
+	selfPollAt     map[int64]time.Time
+	cookieLookup   func(int64) string
 	lastFolderScan time.Time
 	folderFilesHit int
 	stopCh         chan struct{}
 	presenceNowCh  chan struct{}
 
 	presenceURL       string
+	universeAPIURL    string
+	gamesAPIURL       string
 	rateLimitUntil    time.Time
 	rateLimitHits     int
 	lastRateLimitCode int
@@ -104,16 +119,30 @@ type Manager struct {
 
 func NewManager(store *config.Store) *Manager {
 	return &Manager{
-		store:         store,
-		http:          &http.Client{Timeout: 8 * time.Second},
-		byUser:        make(map[string]*AccountTelemetry),
-		byUserID:      make(map[int64]*AccountTelemetry),
-		logByPID:      make(map[uint32]*LogScanResult),
-		logByUserID:   make(map[int64]*LogScanResult),
-		stopCh:        make(chan struct{}),
-		presenceNowCh: make(chan struct{}, 1),
-		presenceURL:   "https://presence.roblox.com/v1/presence/users",
+		store:          store,
+		http:           &http.Client{Timeout: 8 * time.Second},
+		byUser:         make(map[string]*AccountTelemetry),
+		byUserID:       make(map[int64]*AccountTelemetry),
+		logByPID:       make(map[uint32]*LogScanResult),
+		logByUserID:    make(map[int64]*LogScanResult),
+		logByUsername:  make(map[string]*LogScanResult),
+		placeNameCache: make(map[string]string),
+		placeFetchAt:   make(map[string]time.Time),
+		selfPollAt:     make(map[int64]time.Time),
+		stopCh:         make(chan struct{}),
+		presenceNowCh:  make(chan struct{}, 1),
+		presenceURL:    "https://presence.roblox.com/v1/presence/users",
+		universeAPIURL: "https://apis.roblox.com/universes/v1/places/%s/universe",
+		gamesAPIURL:    "https://games.roblox.com/v1/games?universeIds=%d",
 	}
+}
+
+// SetCookieLookup registers an optional per-account cookie lookup used for self-presence
+// fallback so Roblox returns full game titles (lastLocation + placeId) even for non-friend / Volt accounts.
+func (m *Manager) SetCookieLookup(fn func(int64) string) {
+	m.mu.Lock()
+	m.cookieLookup = fn
+	m.mu.Unlock()
 }
 
 // TriggerPresenceNow requests an immediate non-blocking Presence refresh (e.g. right after Vault Unlock).
@@ -139,6 +168,7 @@ func (m *Manager) Start(getUserIDs func() []int64, getAuthCookie func() string, 
 				cookie = getAuthCookie()
 			}
 			m.PollPresence(ids, cookie)
+			m.pollSelfPresenceForMissingLocations(ids)
 		}
 
 		// Immediate initial scan on startup (1s delay)
@@ -147,9 +177,7 @@ func (m *Manager) Start(getUserIDs func() []int64, getAuthCookie func() string, 
 			m.ScanFolder(cfg.TelemetryFolder)
 		}
 		if getRobloxPIDs != nil {
-			if pids := getRobloxPIDs(); len(pids) > 0 {
-				m.ScanRobloxLogs(pids)
-			}
+			m.ScanRobloxLogs(getRobloxPIDs())
 		}
 		runPresence()
 
@@ -169,10 +197,7 @@ func (m *Manager) Start(getUserIDs func() []int64, getAuthCookie func() string, 
 					m.ScanFolder(cfg.TelemetryFolder)
 				}
 				if getRobloxPIDs != nil {
-					pids := getRobloxPIDs()
-					if len(pids) > 0 {
-						m.ScanRobloxLogs(pids)
-					}
+					m.ScanRobloxLogs(getRobloxPIDs())
 				}
 			case <-presenceTick.C:
 				runPresence()
@@ -295,18 +320,39 @@ func (m *Manager) Ingest(p IngestPayload, source string) AccountTelemetry {
 	return *t
 }
 
+func isGenericLocation(loc string) bool {
+	s := strings.ToLower(strings.TrimSpace(loc))
+	return s == "" || s == "playing" || s == "in game" || s == "in-game" || s == "website" || s == "game" || s == "roblox"
+}
+
 func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemetry {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	key := strings.ToLower(strings.TrimSpace(username))
 	var base *AccountTelemetry
-	if key := strings.ToLower(strings.TrimSpace(username)); key != "" {
+	if key != "" {
 		base = m.byUser[key]
 	}
 	if base == nil && userID > 0 {
 		base = m.byUserID[userID]
 	}
-	logRes := m.logByPID[pid]
+
+	var logRes *LogScanResult
+	if pid > 0 {
+		logRes = m.logByPID[pid]
+	}
+	if logRes == nil && userID > 0 {
+		if lr := m.logByUserID[userID]; lr != nil && time.Since(lr.UpdatedAt) <= 30*time.Minute {
+			logRes = lr
+		}
+	}
+	if logRes == nil && key != "" {
+		if lr := m.logByUsername[key]; lr != nil && time.Since(lr.UpdatedAt) <= 30*time.Minute {
+			logRes = lr
+		}
+	}
+
 	if base == nil && logRes == nil {
 		return nil
 	}
@@ -316,16 +362,34 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 		out = *base
 	}
 	if logRes != nil {
-		if logRes.PlaceID != "" {
+		if logRes.PlaceID != "" && (out.PlaceID == "" || pid > 0) {
 			out.PlaceID = logRes.PlaceID
 		}
-		if logRes.ServerJobID != "" {
+		if logRes.ServerJobID != "" && (out.ServerJobID == "" || pid > 0) {
 			out.ServerJobID = logRes.ServerJobID
 		}
-		if logRes.LastError != "" {
+		// Attach log error if PID is alive, OR if it's a recent ban/kick/reconnect while not currently confirmed back in-game
+		if logRes.LastError != "" && (pid > 0 || (out.PresenceType != 2 && time.Since(logRes.UpdatedAt) <= 25*time.Minute)) {
 			out.LogError = logRes.LastError
+			out.LogErrorCode = logRes.ErrorCode
+			out.LogErrorKind = logRes.ErrorKind
+			out.LogErrorReason = logRes.ErrorReason
 		}
 	}
+
+	// Resolve real Game Name from PlaceID cache when LastLocation is empty or generic ("Playing")
+	if out.PlaceID != "" {
+		if cachedName := m.placeNameCache[out.PlaceID]; cachedName != "" {
+			if isGenericLocation(out.LastLocation) {
+				out.LastLocation = cachedName
+			}
+			out.GameName = cachedName
+		}
+	}
+	if out.GameName == "" && !isGenericLocation(out.LastLocation) {
+		out.GameName = out.LastLocation
+	}
+
 	return &out
 }
 
@@ -413,6 +477,13 @@ func (m *Manager) FindRunningPIDForUser(username string, userID int64, activePID
 	defer m.mu.RUnlock()
 	if userID > 0 {
 		if lr := m.logByUserID[userID]; lr != nil && lr.PID != 0 && !usedPIDs[lr.PID] {
+			if _, alive := activePIDs[lr.PID]; alive {
+				return lr.PID
+			}
+		}
+	}
+	if key := strings.ToLower(strings.TrimSpace(username)); key != "" {
+		if lr := m.logByUsername[key]; lr != nil && lr.PID != 0 && !usedPIDs[lr.PID] {
 			if _, alive := activePIDs[lr.PID]; alive {
 				return lr.PID
 			}
@@ -678,8 +749,8 @@ func (m *Manager) pollPresenceBatch(batch []int64, authCookie string) {
 	}
 
 	nowStr := time.Now().Format("15:04:05")
+	var placesToResolve []string
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.rateLimitHits = 0
 	m.rateLimitUntil = time.Time{}
 	m.lastRateLimitCode = 0
@@ -690,29 +761,300 @@ func (m *Manager) pollPresenceBatch(batch []int64, authCookie string) {
 		if up.UserPresenceType == 0 {
 			// Explicitly offline: clear stale in-game location so UI reflects OFFLINE accurately!
 			t.LastLocation = ""
+			t.GameName = ""
 			t.PlaceID = ""
 			t.ServerJobID = ""
 		} else {
 			if up.LastLocation != "" {
-				t.LastLocation = up.LastLocation
+				if !isGenericLocation(up.LastLocation) || isGenericLocation(t.LastLocation) {
+					t.LastLocation = up.LastLocation
+				}
+				if !isGenericLocation(up.LastLocation) {
+					t.GameName = up.LastLocation
+				}
 			}
 			if up.PlaceID != nil && *up.PlaceID > 0 {
-				t.PlaceID = strconv.FormatInt(*up.PlaceID, 10)
+				pidStr := strconv.FormatInt(*up.PlaceID, 10)
+				t.PlaceID = pidStr
+				if !isGenericLocation(up.LastLocation) {
+					m.placeNameCache[pidStr] = up.LastLocation
+				} else if m.placeNameCache[pidStr] == "" {
+					placesToResolve = append(placesToResolve, pidStr)
+				}
 			}
 			if up.GameID != "" {
 				t.ServerJobID = up.GameID
 			}
 		}
 	}
+	m.mu.Unlock()
+
+	for _, pidStr := range placesToResolve {
+		m.resolvePlaceNameAsync(pidStr)
+	}
+}
+
+// pollSelfPresenceForMissingLocations queries Roblox Presence API using an account's own cookie
+// when batch presence returned InGame without a visible game title (common for Volt / non-friend accounts).
+func (m *Manager) pollSelfPresenceForMissingLocations(userIDs []int64) {
+	m.mu.RLock()
+	lookup := m.cookieLookup
+	inCooldown := time.Now().Before(m.rateLimitUntil)
+	if lookup == nil || inCooldown {
+		m.mu.RUnlock()
+		return
+	}
+	now := time.Now()
+	var targets []int64
+	for _, uid := range userIDs {
+		if uid <= 0 {
+			continue
+		}
+		t := m.byUserID[uid]
+		if t == nil || t.PresenceType != 2 {
+			continue
+		}
+		if !isGenericLocation(t.LastLocation) || (t.PlaceID != "" && m.placeNameCache[t.PlaceID] != "") {
+			continue
+		}
+		if last, ok := m.selfPollAt[uid]; ok && now.Sub(last) < 90*time.Second {
+			continue
+		}
+		targets = append(targets, uid)
+		if len(targets) >= 6 {
+			break
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, uid := range targets {
+		m.mu.Lock()
+		m.selfPollAt[uid] = time.Now()
+		m.mu.Unlock()
+
+		cookie := lookup(uid)
+		if cookie == "" {
+			continue
+		}
+		m.pollPresenceBatch([]int64{uid}, cookie)
+	}
+}
+
+// resolvePlaceNameAsync fetches and caches the human-readable Roblox Experience title for a PlaceID.
+func (m *Manager) resolvePlaceNameAsync(placeID string) {
+	placeID = strings.TrimSpace(placeID)
+	if placeID == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.placeNameCache[placeID] != "" {
+		m.mu.Unlock()
+		return
+	}
+	if last, ok := m.placeFetchAt[placeID]; ok && time.Since(last) < 5*time.Minute {
+		m.mu.Unlock()
+		return
+	}
+	m.placeFetchAt[placeID] = time.Now()
+	uniTpl := m.universeAPIURL
+	gamesTpl := m.gamesAPIURL
+	m.mu.Unlock()
+
+	go func() {
+		name := m.fetchPlaceName(placeID, uniTpl, gamesTpl)
+		if name == "" {
+			return
+		}
+		m.mu.Lock()
+		m.placeNameCache[placeID] = name
+		m.mu.Unlock()
+	}()
+}
+
+func (m *Manager) fetchPlaceName(placeID, uniTpl, gamesTpl string) string {
+	uniURL := fmt.Sprintf(uniTpl, placeID)
+	resp, err := m.http.Get(uniURL)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	var uniResp struct {
+		UniverseID int64 `json:"universeId"`
+	}
+	if json.Unmarshal(raw, &uniResp) != nil || uniResp.UniverseID <= 0 {
+		return ""
+	}
+
+	gameURL := fmt.Sprintf(gamesTpl, uniResp.UniverseID)
+	resp2, err := m.http.Get(gameURL)
+	if err != nil {
+		return ""
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		return ""
+	}
+	raw2, _ := io.ReadAll(io.LimitReader(resp2.Body, 64*1024))
+	var gameResp struct {
+		Data []struct {
+			Name string `json:"name"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw2, &gameResp) != nil || len(gameResp.Data) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(gameResp.Data[0].Name)
 }
 
 var (
-	reLogJoin   = regexp.MustCompile(`Joining game '([0-9a-fA-F\-]{36})'\s+place\s+(\d{4,20})`)
-	reLogError  = regexp.MustCompile(`(?i)(Error\s*(?:Code)?\s*[:=]?\s*(267|273|277|278|279|266|268|272)|Connection lost|You were kicked|Disconnected from game)`)
-	reLogUserID = regexp.MustCompile(`(?i)(?:"userId"\s*:\s*|userid\s*[=:]\s*|userId\s*[=:]\s*)(\d{5,15})`)
+	reLogJoin        = regexp.MustCompile(`Joining game '([0-9a-fA-F\-]{36})'\s+place\s+(\d{4,20})`)
+	reLogPlaceOnly   = regexp.MustCompile(`(?i)(?:"placeId"\s*:\s*|placeid\s*[=:]\s*)(\d{5,20})`)
+	reLogUserID      = regexp.MustCompile(`(?i)(?:"userId"\s*:\s*|userid\s*[=:]\s*|user_id\s*[=:]\s*)(\d{5,15})`)
+	reLogUsername    = regexp.MustCompile(`(?i)"(?:userName|username)"\s*:\s*"([A-Za-z0-9_]{3,24})"`)
+	reLogErrorCode   = regexp.MustCompile(`(?i)(?:Error\s*(?:Code)?|errorCode|rCode|returnCode|statusCode|รหัสข้อผิดพลาด)\s*[:=\s]?\s*(600|601|602|266|267|268|272|273|274|277|278|279|291|292|524|529|773)\b`)
+	reLogBanPhrase   = regexp.MustCompile(`(?i)(You were banned from this experience|banned from this experience|avoid an enforcement action|Account Deleted|คุณถูกแบนโดยประสบการณ์นี้)`)
+	reLogKickPhrase  = regexp.MustCompile(`(?i)(You were kicked(?:\s+from this (?:game|experience))?|Same account launched)`)
+	reLogDiscPhrase  = regexp.MustCompile(`(?i)(Connection lost|Lost connection to the game server|Disconnected from game|Client:Disconnect|Failed to connect to the Game)`)
+	reLogErrorDetail = regexp.MustCompile(`(?i)(?:KickMessage|ErrorMessage|message|reason)\s*[:=]\s*"?([^"\r\n]{4,100})`)
 )
 
-// ScanRobloxLogs reads recent %LOCALAPPDATA%\Roblox\logs files to detect UserID, Place/JobId, and disconnect errors.
+func classifyErrorCode(code string) (kind string, label string, defaultReason string) {
+	switch code {
+	case "600", "601", "602":
+		return "banned", fmt.Sprintf("BANNED (%s)", code), "Banned oleh Experience / Moderator"
+	case "267":
+		return "kicked", "KICKED (267)", "Di-kick oleh game / moderator"
+	case "268":
+		return "kicked", "KICKED (268)", "Unexpected client behavior"
+	case "273":
+		return "kicked", "DUPLICATE (273)", "Akun dibuka di perangkat lain"
+	case "291":
+		return "kicked", "KICKED (291)", "Player dihapus dari server"
+	case "524":
+		return "kicked", "NO ACCESS (524)", "Tidak diizinkan masuk server"
+	case "277":
+		return "reconnect", "RECONNECT (277)", "Koneksi ke server terputus"
+	case "278":
+		return "reconnect", "IDLE DC (278)", "Disconnect AFK 20 menit"
+	case "279":
+		return "reconnect", "FAILED JOIN (279)", "Gagal terhubung ke server"
+	case "266", "272", "274", "292":
+		return "reconnect", fmt.Sprintf("RECONNECT (%s)", code), "Disconnect dari server"
+	case "529":
+		return "reconnect", "ROBLOX DOWN (529)", "Server Roblox gangguan (529)"
+	case "773":
+		return "reconnect", "TELEPORT ERR (773)", "Gagal teleport ke place"
+	default:
+		return "reconnect", fmt.Sprintf("ERROR %s", code), "Disconnect / error klien"
+	}
+}
+
+// parseRobloxLogContent extracts UserID, Username, latest PlaceID/JobID, and chronologically
+// latest Ban (600) / Kick / Reconnect error from combined head+tail Roblox log content.
+func parseRobloxLogContent(content string) *LogScanResult {
+	res := &LogScanResult{}
+	if content == "" {
+		return res
+	}
+
+	if matches := reLogUserID.FindAllStringSubmatch(content, -1); len(matches) > 0 {
+		if uid, err := strconv.ParseInt(matches[len(matches)-1][1], 10, 64); err == nil && uid > 0 {
+			res.UserID = uid
+		}
+	}
+	if matches := reLogUsername.FindAllStringSubmatch(content, -1); len(matches) > 0 {
+		res.Username = matches[len(matches)-1][1]
+	}
+
+	lastJoinIdx := -1
+	if idxs := reLogJoin.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
+		last := idxs[len(idxs)-1]
+		lastJoinIdx = last[0]
+		res.ServerJobID = content[last[2]:last[3]]
+		res.PlaceID = content[last[4]:last[5]]
+	} else if matches := reLogPlaceOnly.FindAllStringSubmatch(content, -1); len(matches) > 0 {
+		res.PlaceID = matches[len(matches)-1][1]
+	}
+
+	// Track chronologically latest error across code & phrase patterns
+	lastErrIdx := -1
+	var errCode, errKind, errLabel, errReason string
+
+	if idxs := reLogErrorCode.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
+		last := idxs[len(idxs)-1]
+		lastErrIdx = last[0]
+		errCode = content[last[2]:last[3]]
+		errKind, errLabel, errReason = classifyErrorCode(errCode)
+	}
+	if idxs := reLogBanPhrase.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
+		last := idxs[len(idxs)-1]
+		if last[0] >= lastErrIdx {
+			lastErrIdx = last[0]
+			errCode = "600"
+			errKind, errLabel, errReason = classifyErrorCode("600")
+			matched := strings.ToLower(content[last[2]:last[3]])
+			if strings.Contains(matched, "enforcement") {
+				errReason = "Enforcement Ban (Alt / Hindari Ban)"
+			}
+		}
+	}
+	if idxs := reLogKickPhrase.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
+		last := idxs[len(idxs)-1]
+		if last[0] > lastErrIdx {
+			lastErrIdx = last[0]
+			matched := strings.ToLower(content[last[2]:last[3]])
+			if strings.Contains(matched, "same account") {
+				errCode = "273"
+			} else {
+				errCode = "267"
+			}
+			errKind, errLabel, errReason = classifyErrorCode(errCode)
+		}
+	}
+	if idxs := reLogDiscPhrase.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
+		last := idxs[len(idxs)-1]
+		if last[0] > lastErrIdx {
+			lastErrIdx = last[0]
+			errCode = "277"
+			errKind, errLabel, errReason = classifyErrorCode("277")
+		}
+	}
+
+	// Only report error if it happened AFTER the most recent "Joining game" event!
+	if lastErrIdx >= 0 && lastErrIdx > lastJoinIdx {
+		// Try extracting a short detail near the error line
+		winStart := lastErrIdx - 160
+		if winStart < 0 {
+			winStart = 0
+		}
+		winEnd := lastErrIdx + 240
+		if winEnd > len(content) {
+			winEnd = len(content)
+		}
+		snippet := content[winStart:winEnd]
+		if strings.Contains(strings.ToLower(snippet), "enforcement action") {
+			errReason = "Enforcement Ban (Alt / Hindari Ban)"
+		} else if dm := reLogErrorDetail.FindStringSubmatch(snippet); len(dm) >= 2 {
+			detail := strings.TrimSpace(dm[1])
+			if detail != "" && !strings.Contains(strings.ToLower(detail), "roblosecurity") {
+				errReason = detail
+			}
+		}
+		res.LastError = errLabel
+		res.ErrorCode = errCode
+		res.ErrorKind = errKind
+		res.ErrorReason = errReason
+	}
+
+	return res
+}
+
+// ScanRobloxLogs reads recent %LOCALAPPDATA%\Roblox\logs files (Head 64KB + Tail 64KB)
+// to detect UserID, Username, Place/JobId, and Ban 600 / Kick / Reconnect errors.
 func (m *Manager) ScanRobloxLogs(activePIDs []uint32) {
 	base := os.Getenv("LOCALAPPDATA")
 	if base == "" {
@@ -755,35 +1097,23 @@ func (m *Manager) ScanRobloxLogs(activePIDs []uint32) {
 		recent = append(recent, logFile{path: filepath.Join(logDir, ent.Name()), mod: info.ModTime(), pid: matchedPID})
 	}
 	sort.Slice(recent, func(i, j int) bool { return recent[i].mod.After(recent[j].mod) })
-	if len(recent) > 35 {
-		recent = recent[:35]
+	if len(recent) > 45 {
+		recent = recent[:45]
 	}
 
+	var placesToResolve []string
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for _, lf := range recent {
-		tail := readTail(lf.path, 24*1024)
-		if tail == "" {
+		content := readHeadAndTail(lf.path, 64*1024, 64*1024)
+		if content == "" {
 			continue
 		}
-		res := &LogScanResult{PID: lf.pid, UpdatedAt: lf.mod}
-		if matches := reLogJoin.FindAllStringSubmatch(tail, -1); len(matches) > 0 {
-			last := matches[len(matches)-1]
-			res.ServerJobID = last[1]
-			res.PlaceID = last[2]
-		}
-		if matches := reLogError.FindAllStringSubmatch(tail, -1); len(matches) > 0 {
-			last := matches[len(matches)-1]
-			if len(last) >= 3 && last[2] != "" {
-				res.LastError = fmt.Sprintf("Error %s", last[2])
-			} else {
-				res.LastError = last[1]
-			}
-		}
-		if matches := reLogUserID.FindAllStringSubmatch(tail, -1); len(matches) > 0 {
-			if uid, err := strconv.ParseInt(matches[len(matches)-1][1], 10, 64); err == nil && uid > 0 {
-				res.UserID = uid
-			}
+		res := parseRobloxLogContent(content)
+		res.PID = lf.pid
+		res.UpdatedAt = lf.mod
+
+		if res.PlaceID != "" && m.placeNameCache[res.PlaceID] == "" {
+			placesToResolve = append(placesToResolve, res.PlaceID)
 		}
 		if lf.pid != 0 {
 			m.logByPID[lf.pid] = res
@@ -793,10 +1123,23 @@ func (m *Manager) ScanRobloxLogs(activePIDs []uint32) {
 				m.logByUserID[res.UserID] = res
 			}
 		}
+		if res.Username != "" {
+			uKey := strings.ToLower(res.Username)
+			if prev := m.logByUsername[uKey]; prev == nil || res.UpdatedAt.After(prev.UpdatedAt) {
+				m.logByUsername[uKey] = res
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	for _, pidStr := range placesToResolve {
+		m.resolvePlaceNameAsync(pidStr)
 	}
 }
 
-func readTail(path string, maxBytes int64) string {
+// readHeadAndTail reads up to headBytes from the start (for startup UserID & initial PlaceID)
+// plus tailBytes from the end (for latest server hop & disconnect/ban errors) of a log file.
+func readHeadAndTail(path string, headBytes, tailBytes int64) string {
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
@@ -806,11 +1149,14 @@ func readTail(path string, maxBytes int64) string {
 	if err != nil || st.Size() == 0 {
 		return ""
 	}
-	offset := int64(0)
-	if st.Size() > maxBytes {
-		offset = st.Size() - maxBytes
+	if st.Size() <= headBytes+tailBytes {
+		buf := make([]byte, st.Size())
+		n, _ := f.ReadAt(buf, 0)
+		return string(buf[:n])
 	}
-	buf := make([]byte, st.Size()-offset)
-	n, _ := f.ReadAt(buf, offset)
-	return string(buf[:n])
+	headBuf := make([]byte, headBytes)
+	hn, _ := f.ReadAt(headBuf, 0)
+	tailBuf := make([]byte, tailBytes)
+	tn, _ := f.ReadAt(tailBuf, st.Size()-tailBytes)
+	return string(headBuf[:hn]) + "\n" + string(tailBuf[:tn])
 }

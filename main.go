@@ -115,6 +115,7 @@ func main() {
 	engine.StartBackgroundLoop()
 	vault.StartAutoRejoinLoop()
 	clust.Start()
+	tele.SetCookieLookup(vault.CookieForUserID)
 	tele.Start(vault.AllUserIDs, vault.AnyValidCookie, func() []uint32 {
 		clients := engine.ListClients()
 		pids := make([]uint32, 0, len(clients))

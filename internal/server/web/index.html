@@ -132,11 +132,21 @@
       </div>
 
       <div class="kpi-card c-amber" id="kpi-warning" onclick="toggleFilter('warning')">
-        <div class="kpi-sub">Hung / High RAM / Warn</div>
+        <div class="kpi-sub">Reconnect / Kick / Warn</div>
         <div class="kpi-bottom">
           <div class="kpi-val">WARNING <span id="cntWarning">0</span></div>
           <div class="kpi-ico">
             <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-card c-red" id="kpi-banned" onclick="toggleFilter('banned')">
+        <div class="kpi-sub">Banned Game (Kode 600)</div>
+        <div class="kpi-bottom">
+          <div class="kpi-val">BANNED <span id="cntBanned">0</span></div>
+          <div class="kpi-ico">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
           </div>
         </div>
       </div>
@@ -741,7 +751,7 @@
 
             <div class="subcard">
               <h4>⬆ Seamless Update (SHA-256 + Auto-Rollback)</h4>
-              <p class="muted">Versi aktif: <b id="lblAppVersion">v3.0.0</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
+              <p class="muted">Versi aktif: <b id="lblAppVersion">v3.1.0</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
               <div class="row-2 mt-10">
                 <div>
                   <label class="field-lbl">Channel Update</label>

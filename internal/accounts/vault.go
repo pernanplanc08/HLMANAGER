@@ -80,6 +80,7 @@ type SummaryCounts struct {
 	Running int `json:"running"`
 	Sleep   int `json:"sleep"`
 	Warning int `json:"warning"`
+	Banned  int `json:"banned"`
 	Dead    int `json:"dead"`
 }
 
@@ -848,6 +849,25 @@ func (v *Vault) AnyValidCookie() string {
 	return ""
 }
 
+// CookieForUserID returns the decrypted .ROBLOSECURITY cookie for a specific UserID (unlocked vault only)
+// so Roblox Presence API can return exact game titles for self-queries on non-friend / Volt accounts.
+func (v *Vault) CookieForUserID(userID int64) string {
+	if userID <= 0 {
+		return ""
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.cryptoSess == nil {
+		return ""
+	}
+	for _, r := range v.records {
+		if r.UserID == userID && r.BaseStatus != "dead" && r.CookiePlain != "" {
+			return r.CookiePlain
+		}
+	}
+	return ""
+}
+
 // matchWindowTitleExact prevents false-matches like "farm1" matching "farm10 [PID 1234]".
 func matchWindowTitleExact(title, username string) bool {
 	return matchWindowTitleWithPrefixes(title, username, "")
@@ -995,11 +1015,18 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 
 		// Determine accurate real-time status (OFFLINE means genuinely off, never misleading "ACTIVE")
 		switch {
+		case av.Telemetry != nil && av.Telemetry.LogErrorKind == "banned":
+			av.Status = "banned"
+			av.StatusLabel = strings.ToUpper(av.Telemetry.LogError)
+			if av.StatusLabel == "" {
+				av.StatusLabel = "BANNED (600)"
+			}
+			counts.Banned++
 		case live != nil && av.UptimeSec < 25:
 			av.Status = "running"
 			av.StatusLabel = "BOOTING"
 			counts.Running++
-		case live != nil && av.Telemetry != nil && av.Telemetry.LogError != "":
+		case av.Telemetry != nil && av.Telemetry.LogError != "" && (live != nil || av.Telemetry.PresenceType != 2):
 			av.Status = "warning"
 			av.StatusLabel = strings.ToUpper(av.Telemetry.LogError)
 			counts.Warning++
@@ -1613,12 +1640,42 @@ func (v *Vault) checkAutoRejoinTick() {
 	viewByID := make(map[string]AccountView, len(views))
 	for _, av := range views {
 		viewByID[av.ID] = av
-		// 2) Disconnect / Kicked alert for any running client with Roblox log error
-		if cfg.NotifyOnDisconnect && v.notifier != nil && av.PID != 0 && av.Telemetry != nil && av.Telemetry.LogError != "" {
+		if v.notifier == nil || av.Telemetry == nil || av.Telemetry.LogError == "" {
+			continue
+		}
+		gameInfo := av.Telemetry.GameName
+		if gameInfo == "" {
+			gameInfo = av.Telemetry.LastLocation
+		}
+		if gameInfo == "" && av.Telemetry.PlaceID != "" {
+			gameInfo = "Place " + av.Telemetry.PlaceID
+		}
+		gameLine := ""
+		if gameInfo != "" {
+			gameLine = fmt.Sprintf("\nGame: **%s**", gameInfo)
+		}
+		reasonLine := ""
+		if av.Telemetry.LogErrorReason != "" {
+			reasonLine = fmt.Sprintf("\nAlasan: `%s`", av.Telemetry.LogErrorReason)
+		}
+
+		// 2a) High-priority Banned (Error 600/601/602) alert
+		if av.Status == "banned" {
+			v.notifier.SendEvent(
+				"banned_"+av.ID,
+				"Akun Terkena Banned (Kode "+av.Telemetry.LogErrorCode+")",
+				fmt.Sprintf("Akun **%s** terkena **%s**! Auto-Rejoin otomatis dihentikan untuk akun ini.%s%s", av.Username, av.Telemetry.LogError, gameLine, reasonLine),
+				0xf43f5e,
+			)
+			continue
+		}
+
+		// 2b) Disconnect / Reconnect / Kicked alert (supports both HLM & Volt)
+		if cfg.NotifyOnDisconnect {
 			v.notifier.SendEvent(
 				"disconnect_"+av.ID,
-				"Akun Disconnect / Kicked",
-				fmt.Sprintf("Akun **%s** (PID %d) mengalami error: **%s**.", av.Username, av.PID, av.Telemetry.LogError),
+				"Akun Disconnect / Reconnect",
+				fmt.Sprintf("Akun **%s** mengalami **%s**.%s%s", av.Username, av.Telemetry.LogError, gameLine, reasonLine),
 				0xfbbf24,
 			)
 		}
@@ -1660,7 +1717,10 @@ func (v *Vault) checkAutoRejoinTick() {
 	v.mu.Lock()
 	for accID, req := range v.lastTargets {
 		av, ok := viewByID[accID]
-		if !ok || av.Status == "dead" {
+		if !ok || av.Status == "dead" || av.Status == "banned" {
+			if ok && av.Status == "banned" {
+				v.engine.Log("warn", "Auto-Rejoin dihentikan untuk %s: terdeteksi %s (mencegah spam rejoin ke game yang mem-ban).", av.Username, av.StatusLabel)
+			}
 			delete(v.lastTargets, accID)
 			delete(v.disconnectedAt, accID)
 			delete(v.stuckSince, accID)

@@ -200,7 +200,7 @@ function renderGroupBar() {
 // Filters & Sorting
 function toggleFilter(st) {
   statusFilter = (statusFilter === st) ? "all" : st;
-  ["active", "running", "sleep", "warning", "dead"].forEach((k) => {
+  ["active", "running", "sleep", "warning", "banned", "dead"].forEach((k) => {
     const el = document.getElementById("kpi-" + k);
     if (el) el.classList.toggle("selected", statusFilter === k);
   });
@@ -208,7 +208,7 @@ function toggleFilter(st) {
   if (statusFilter === "all") {
     pill.classList.add("hidden");
   } else {
-    const labelMap = { active: "OFFLINE", running: "ONLINE", sleep: "SLEEP", warning: "WARNING", dead: "DEAD" };
+    const labelMap = { active: "OFFLINE", running: "ONLINE", sleep: "SLEEP", warning: "WARNING", banned: "BANNED (600)", dead: "DEAD" };
     pill.textContent = `Filter: ${labelMap[statusFilter] || statusFilter.toUpperCase()} ×`;
     pill.classList.remove("hidden");
   }
@@ -242,7 +242,7 @@ function cycleSort(col) {
 function sortAccountsList(list) {
   if (!tableSortMode || tableSortMode === "default") return list;
   const copy = list.slice();
-  const statusRank = { running: 0, sleep: 1, warning: 2, active: 3, dead: 4 };
+  const statusRank = { banned: 0, warning: 1, running: 2, sleep: 3, active: 4, dead: 5 };
   copy.sort((a, b) => {
     switch (tableSortMode) {
       case "username_asc":
@@ -275,12 +275,13 @@ function clearSingleSearch() {
 
 function updateDynamicKPIs() {
   const src = getSourceAccountsForActiveNode();
-  let active = 0, running = 0, sleep = 0, warning = 0, dead = 0;
+  let active = 0, running = 0, sleep = 0, warning = 0, banned = 0, dead = 0;
   src.forEach((a) => {
     switch (a.status) {
       case "running": running++; break;
       case "sleep": sleep++; break;
       case "warning": warning++; break;
+      case "banned": banned++; break;
       case "dead": dead++; break;
       default: active++; break;
     }
@@ -289,6 +290,8 @@ function updateDynamicKPIs() {
   document.getElementById("cntRunning").textContent = running;
   document.getElementById("cntSleep").textContent = sleep;
   document.getElementById("cntWarning").textContent = warning;
+  const elBan = document.getElementById("cntBanned");
+  if (elBan) elBan.textContent = banned;
   document.getElementById("cntDead").textContent = dead;
   document.getElementById("cntTotal").textContent = src.length;
 }
@@ -388,7 +391,8 @@ function getFilteredAccounts() {
     }
     if (statusFilter !== "all" && a.status !== statusFilter) return false;
     if (q) {
-      const hay = `${a.username} ${a.displayName || ""} ${a.note || ""} ${a.group || ""} ${a.userId || ""} ${a.pid || ""} ${a._nodeLabel || ""}`.toLowerCase();
+      const tq = a.telemetry || {};
+      const hay = `${a.username} ${a.displayName || ""} ${a.note || ""} ${a.group || ""} ${a.userId || ""} ${a.pid || ""} ${a._nodeLabel || ""} ${tq.gameName || ""} ${tq.lastLocation || ""} ${tq.logError || ""} ${tq.logErrorCode || ""} ${tq.logErrorReason || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -406,14 +410,27 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
   let stClass = "st-" + (a.status || "active");
   if (a.statusLabel === "OFFLINE") stClass = "st-offline";
   else if (a.statusLabel === "ONLINE WEB") stClass = "st-web";
-  const stIcon = a.status === "warning" ? "⚠ " : (a.statusLabel === "OFFLINE" ? "○ " : (a.status === "running" ? "● " : ""));
+  const stIcon = a.status === "banned"
+    ? "🚫 "
+    : (a.status === "warning" ? "⚠ " : (a.statusLabel === "OFFLINE" ? "○ " : (a.status === "running" ? "● " : "")));
   const t = a.telemetry || null;
 
   const parts = [];
-  const noteLabel = a.note ? escapeHtml(a.note) : "Not set • Main account";
-  parts.push(`<span class="d-item d-muted">✉ ${noteLabel}</span>`);
-
   if (t) {
+    const gameTitle = t.gameName || (t.lastLocation && t.lastLocation.toLowerCase() !== "playing" && t.lastLocation.toLowerCase() !== "website" ? t.lastLocation : "");
+    if (gameTitle) {
+      parts.push(`<span class="d-item d-game">🎮 ${escapeHtml(gameTitle)}</span>`);
+    } else if (t.placeId && (a.pid || t.presenceType === 2 || t.logError)) {
+      parts.push(`<span class="d-item d-game">🎮 Place ${escapeHtml(t.placeId)}</span>`);
+    }
+    if (t.logError) {
+      const reasonTxt = t.logErrorReason ? ` — ${escapeHtml(t.logErrorReason)}` : "";
+      if (t.logErrorKind === "banned") {
+        parts.push(`<span class="d-item d-ban">🚫 ${escapeHtml(t.logError)}${reasonTxt}</span>`);
+      } else {
+        parts.push(`<span class="d-item d-err">⚠ ${escapeHtml(t.logError)}${reasonTxt}</span>`);
+      }
+    }
     if (t.description) {
       parts.push(`<span class="d-item d-white">${escapeHtml(t.description)}</span>`);
     }
@@ -442,15 +459,9 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
     if (t.quest) {
       parts.push(`<span class="d-item d-purple">🎯 ${escapeHtml(t.quest)}</span>`);
     }
-    if (t.presenceType === 2 && t.lastLocation) {
-      parts.push(`<span class="d-item d-green">● ${escapeHtml(t.lastLocation)}</span>`);
-    } else if (t.placeId && !a.pid) {
-      parts.push(`<span class="d-item d-muted">Place ${escapeHtml(t.placeId)}</span>`);
-    }
-    if (t.logError) {
-      parts.push(`<span class="d-item d-err">⚠ ${escapeHtml(t.logError)}</span>`);
-    }
   }
+  const noteLabel = a.note ? escapeHtml(a.note) : "Not set • Main account";
+  parts.push(`<span class="d-item d-muted">✉ ${noteLabel}</span>`);
 
   if (a.pid) {
     parts.push(`<span class="d-sep">|</span>`);
