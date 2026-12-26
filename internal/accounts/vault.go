@@ -342,6 +342,7 @@ func (v *Vault) RemoveIDs(ids []string) int {
 	if len(ids) == 0 {
 		return 0
 	}
+	_, _ = v.CreateRollingBackup("before-remove")
 	drop := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		drop[id] = true
@@ -353,6 +354,7 @@ func (v *Vault) RemoveIDs(ids []string) int {
 	for _, r := range v.records {
 		if drop[r.ID] {
 			delete(v.bindings, r.ID)
+			delete(v.lastTargets, r.ID)
 			removed++
 			continue
 		}
@@ -361,9 +363,25 @@ func (v *Vault) RemoveIDs(ids []string) int {
 	v.records = kept
 	_ = v.saveLocked()
 	if removed > 0 {
-		v.engine.Log("warn", "%d akun dihapus dari brankas.", removed)
+		v.engine.Log("warn", "%d akun dihapus dari brankas (backup otomatis tersimpan).", removed)
 	}
 	return removed
+}
+
+// RemoveDeadCookies backs up the vault and removes all accounts marked BaseStatus == "dead".
+func (v *Vault) RemoveDeadCookies() int {
+	v.mu.Lock()
+	var deadIDs []string
+	for _, r := range v.records {
+		if r.BaseStatus == "dead" {
+			deadIDs = append(deadIDs, r.ID)
+		}
+	}
+	v.mu.Unlock()
+	if len(deadIDs) == 0 {
+		return 0
+	}
+	return v.RemoveIDs(deadIDs)
 }
 
 func (v *Vault) UpdateNote(id, note string) error {
@@ -376,6 +394,73 @@ func (v *Vault) UpdateNote(id, note string) error {
 		}
 	}
 	return fmt.Errorf("akun tidak ditemukan")
+}
+
+// UpdateNotesBulk updates the note/label for multiple selected accounts at once.
+func (v *Vault) UpdateNotesBulk(ids []string, note string) int {
+	if len(ids) == 0 {
+		return 0
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	trimmed := strings.TrimSpace(note)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	updated := 0
+	for i := range v.records {
+		if want[v.records[i].ID] {
+			v.records[i].Note = trimmed
+			updated++
+		}
+	}
+	if updated > 0 {
+		_ = v.saveLocked()
+	}
+	return updated
+}
+
+// ReplaceCookie updates a single account's .ROBLOSECURITY cookie while preserving its Group, Note, and ID.
+func (v *Vault) ReplaceCookie(id, rawCookie string, verify bool) error {
+	cookie, _ := NormalizeCookie(rawCookie)
+	if len(cookie) < 40 {
+		return fmt.Errorf("format cookie .ROBLOSECURITY tidak valid / terlalu pendek")
+	}
+	_, _ = v.CreateRollingBackup("before-replace-cookie")
+
+	v.mu.Lock()
+	if v.cryptoSess == nil {
+		v.mu.Unlock()
+		return fmt.Errorf("brankas terkunci")
+	}
+	found := false
+	for i := range v.records {
+		if v.records[i].ID == id {
+			v.records[i].CookiePlain = cookie
+			v.records[i].CookieEnc = ""
+			v.records[i].CookieHash = hashCookie(cookie)
+			v.records[i].BaseStatus = "unchecked"
+			v.records[i].LastError = ""
+			found = true
+			break
+		}
+	}
+	if !found {
+		v.mu.Unlock()
+		return fmt.Errorf("akun tidak ditemukan")
+	}
+	if err := v.saveLocked(); err != nil {
+		v.mu.Unlock()
+		return err
+	}
+	v.mu.Unlock()
+
+	if verify {
+		v.CheckIDs([]string{id})
+	}
+	v.engine.Log("info", "Cookie untuk akun %s berhasil diganti (Note & Group tetap dipertahankan).", id)
+	return nil
 }
 
 func (v *Vault) ExportCookies(ids []string, onlyValid bool) (string, int) {

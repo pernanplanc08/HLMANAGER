@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HLMANAGER (RoScale64 2.6) — Real-Time Encrypted Multi-Client Manager</title>
+  <title>HLMANAGER v2.7 — Portable Encrypted Multi-Client &amp; Multi-VPS Manager</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <!-- FULL-SCREEN VAULT LOCK / FIRST-TIME SETUP OVERLAY -->
   <div id="vaultLockScreen" class="lock-overlay">
     <div class="lock-card">
-      <div class="lock-logo">R64</div>
+      <div class="lock-logo">HL</div>
       <h2 id="lockTitle">Brankas Terkunci</h2>
       <p id="lockSubtitle" class="muted">Masukkan kode enkripsi lokal untuk membuka brankas cookie.</p>
       <div id="lockMigrateBanner" class="lock-migrate hidden"></div>
@@ -29,7 +29,7 @@
       </form>
 
       <div class="lock-meta">
-        <span>🔒 PBKDF2-HMAC-SHA256 (310k) &bull; AES-256-GCM</span>
+        <span>🔒 PBKDF2-HMAC-SHA256 (310k) &bull; AES-256-GCM &bull; v2.7</span>
       </div>
     </div>
   </div>
@@ -39,7 +39,7 @@
     <header class="topbar">
       <div class="top-left">
         <div class="brand-emblem">HL</div>
-        <span class="brand-title">HLMANAGER <b>2.6</b></span>
+        <span class="brand-title">HLMANAGER <b>2.7</b></span>
         <span class="divider">|</span>
         <div class="sys-strip">
           <span id="topSysCpu">CPU 0%</span>
@@ -53,21 +53,25 @@
       </div>
 
       <div class="top-right">
+        <span id="badgeCluster" class="mini-pill muted" onclick="openModal('modalOptimizer', 'opt-cluster')" title="Pengaturan Multi-VPS Sync & Update">🌐 Lokal</span>
         <span id="badgeMutex" class="mini-pill muted" onclick="toggleMutexQuick()" title="Klik untuk toggle Multi-Instance Mutex">Mutex: Off</span>
         <span id="badgeAdmin" class="mini-pill warn" onclick="actionRestartAdmin()" title="Klik untuk Restart sebagai Administrator (Kernel RAM & Pagefile)">User Mode</span>
         <div class="search-box">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <input type="text" id="searchInput" placeholder="Cari / paste list username..." oninput="renderAccountsTable()" />
+          <input type="text" id="searchInput" placeholder="Cari / paste list username... (Ctrl+F)" oninput="renderAccountsTable()" />
           <button class="search-clear" onclick="clearSingleSearch()" title="Bersihkan pencarian">&times;</button>
         </div>
-        <button class="grp-action-btn primary" onclick="openBulkSearchModal()" title="Cari banyak username sekaligus (Bulk Search)">Bulk Search</button>
-        <button class="icon-btn" onclick="actionLockVault()" title="Kunci Brankas Sekarang (Hapus kunci dari RAM)">
+        <div class="bulk-btn-wrap">
+          <button id="btnTopBulkSearch" class="grp-action-btn primary" onclick="openBulkSearchModal()" title="Cari banyak username sekaligus (Ctrl+Shift+F)">Bulk Search</button>
+          <button id="btnTopBulkClear" class="btn-xs danger hidden" onclick="clearBulkFilter()" title="Hapus Filter Bulk Search (Esc)">&times;</button>
+        </div>
+        <button class="icon-btn" onclick="actionLockVault()" title="Kunci Brankas Sekarang (Ctrl+L)">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
         </button>
         <button class="icon-btn" onclick="openModal('modalOptimizer', 'opt-logs')" title="Log Aktivitas">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
         </button>
-        <button class="icon-btn" onclick="openModal('modalOptimizer', 'opt-cpu')" title="Pengaturan Optimizer, Keamanan & Sistem">
+        <button class="icon-btn" onclick="openModal('modalOptimizer', 'opt-cpu')" title="Pengaturan Optimizer, Keamanan, Multi-VPS & Update">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
       </div>
@@ -152,6 +156,58 @@
       <span id="waveBannerText">Smart Wave-Launch...</span>
       <button class="btn-xs danger" onclick="actionCancelDirectWave()">Batalkan</button>
     </div>
+
+    <!-- MULTI-VPS NODE STRIP (visible when Hub/Worker active or remote VPS connected) -->
+    <section id="nodeStripBar" class="node-bar hidden">
+      <div id="nodeTabs" class="node-tabs"></div>
+      <div class="row-gap">
+        <span id="nodeSyncHint" class="muted" style="font-size:11.5px"></span>
+        <button class="btn-xs" onclick="openModal('modalOptimizer', 'opt-cluster')">⚙ Atur Multi-VPS</button>
+      </div>
+    </section>
+
+    <!-- REMOTE VPS QUICK ACTION BAR (visible when viewing a specific remote VPS) -->
+    <section id="remoteCtrlBar" class="remote-ctrl-bar hidden">
+      <span id="remoteCtrlTitle" style="font-size:12.5px; font-weight:700">Remote VPS</span>
+      <div class="row-gap" style="flex-wrap:wrap">
+        <button class="btn-xs play" onclick="sendRemoteCmd('trim_ram')">Remote Trim RAM</button>
+        <button class="btn-xs" onclick="sendRemoteCmd('ghost_on')">Remote Ghost AFK</button>
+        <button class="btn-xs" onclick="sendRemoteCmd('ghost_off')">Remote Wake</button>
+        <button class="btn-xs" onclick="sendRemoteCmd('check_all')">Remote Cek Cookie</button>
+        <button class="btn-xs danger" onclick="sendRemoteCmd('close_all')">Remote Close All</button>
+        <button class="btn-xs" onclick="actionRemoveCurrentRemoteNode()">Hapus Node</button>
+      </div>
+    </section>
+
+    <!-- STICKY BULK SEARCH ACTIVE FILTER BANNER -->
+    <section id="bulkActiveBanner" class="bulk-banner hidden">
+      <div class="bulk-banner-left">
+        <span>🔎 <b>Filter Bulk Search Aktif</b></span>
+        <span id="bulkBannerDetail" class="muted" style="color:#bae6fd"></span>
+      </div>
+      <div class="bulk-banner-actions">
+        <button class="btn-xs" onclick="openBulkSearchModal()">Edit Daftar</button>
+        <button class="btn-xs play" onclick="selectBulkMatched()">Centang Semua Hasil</button>
+        <button id="btnBannerCopyMissing" class="btn-xs hidden" onclick="copyBulkMissing()">Salin Missing</button>
+        <button class="btn-xs danger" onclick="clearBulkFilter()">✕ Hapus Filter Bulk</button>
+      </div>
+    </section>
+
+    <!-- FLOATING BULK SELECTION ACTION BAR (appears when >= 1 local account is checked) -->
+    <section id="bulkSelectionBar" class="sel-bar hidden">
+      <div class="sel-bar-left">
+        <span>☑ <b id="selBarCount">0</b> akun terpilih</span>
+      </div>
+      <div class="sel-bar-actions">
+        <button class="btn-xs play" onclick="actionLaunchSelected()">▶ Launch Terpilih</button>
+        <button class="btn-xs" onclick="actionCheckAllCookies()">Cek Cookie</button>
+        <button class="btn-xs" onclick="openMoveGroupModal()">Pindah Grup</button>
+        <button class="btn-xs" onclick="actionBulkEditNote()">Ubah Note</button>
+        <button class="btn-xs" onclick="actionExportCookies()">Export</button>
+        <button class="btn-xs danger" onclick="actionRemoveSelected()">Hapus</button>
+        <button class="btn-xs" onclick="clearAllSelections()">Batal Pilih</button>
+      </div>
+    </section>
 
     <!-- GROUP TABS & QUICK CONTROLS BAR -->
     <section class="group-bar">
@@ -276,16 +332,17 @@
   <div id="modalOptimizer" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalOptimizer')">
     <div class="modal-card lg">
       <div class="modal-head">
-        <h3>RoScale64 Optimizer &amp; System Control</h3>
+        <h3>HLMANAGER v2.7 — Optimizer, Multi-VPS &amp; System Control</h3>
         <button class="icon-btn" onclick="closeModal('modalOptimizer')">&times;</button>
       </div>
 
       <div class="modal-tabs">
-        <button class="m-tab active" data-mtab="opt-cpu" onclick="switchModalTab('opt-cpu')">CPU &amp; RAM Optimizer</button>
-        <button class="m-tab" data-mtab="opt-gfx" onclick="switchModalTab('opt-gfx')">Window, Grafik &amp; GPU</button>
-        <button class="m-tab" data-mtab="opt-tele" onclick="switchModalTab('opt-tele')">Deskripsi &amp; Telemetry</button>
-        <button class="m-tab" data-mtab="opt-sec" onclick="switchModalTab('opt-sec')">🔒 Keamanan &amp; Enkripsi</button>
-        <button class="m-tab" data-mtab="opt-sys" onclick="switchModalTab('opt-sys')">Wave-Launch &amp; Pagefile</button>
+        <button class="m-tab active" data-mtab="opt-cpu" onclick="switchModalTab('opt-cpu')">CPU &amp; RAM</button>
+        <button class="m-tab" data-mtab="opt-gfx" onclick="switchModalTab('opt-gfx')">Window &amp; GPU</button>
+        <button class="m-tab" data-mtab="opt-tele" onclick="switchModalTab('opt-tele')">Telemetry</button>
+        <button class="m-tab" data-mtab="opt-sec" onclick="switchModalTab('opt-sec')">🔒 Keamanan &amp; Backup</button>
+        <button class="m-tab" data-mtab="opt-cluster" onclick="switchModalTab('opt-cluster')">🌐 Multi-VPS &amp; Update</button>
+        <button class="m-tab" data-mtab="opt-sys" onclick="switchModalTab('opt-sys')">Wave &amp; Pagefile</button>
         <button class="m-tab" data-mtab="opt-logs" onclick="switchModalTab('opt-logs')">Log &amp; Proses</button>
       </div>
 
@@ -497,7 +554,7 @@
             </div>
 
             <div class="subcard">
-              <h4>Lokasi Penyimpanan, Backup &amp; Auto-Lock</h4>
+              <h4>Lokasi Penyimpanan, Auto-Backup &amp; Auto-Lock</h4>
               <p class="muted">Algoritma: <b id="lblCipherInfo">PBKDF2-HMAC-SHA256 (310k) + AES-256-GCM</b></p>
               <div class="row-gap mt-10" style="justify-content:space-between; align-items:center">
                 <span class="field-lbl" style="margin:0">Folder Data Brankas:</span>
@@ -507,10 +564,19 @@
               <div class="row-gap mt-10" style="flex-wrap:wrap">
                 <button class="bar-btn compact" onclick="actionOpenDataFolder()">📂 Buka Folder Data</button>
                 <button id="btnMigratePortable" class="bar-btn compact" onclick="actionMigratePortable()">📦 Pindah ke Portable (.\data\)</button>
-                <button class="bar-btn compact" onclick="actionBackupVault()">⬇ Backup (.enc.json)</button>
-                <button class="bar-btn compact ghost" onclick="triggerRestoreVaultFile()">⬆ Restore Backup</button>
+                <button class="bar-btn compact" onclick="actionBackupVault()">⬇ Unduh Backup</button>
+                <button class="bar-btn compact ghost" onclick="triggerRestoreVaultFile()">⬆ Restore File</button>
                 <input type="file" id="restoreVaultFile" accept=".json" class="hidden" onchange="handleRestoreVaultFile(this)" />
               </div>
+
+              <div class="row-gap mt-12" style="justify-content:space-between; align-items:center">
+                <span class="field-lbl" style="margin:0">Auto-Backup Rolling (<code>backups/</code>, maks. 10)</span>
+                <button class="btn-xs play" onclick="actionCreateSnapshot()">+ Buat Snapshot</button>
+              </div>
+              <div id="backupSnapList" class="snap-list">
+                <div class="muted" style="font-size:11.5px">Belum ada snapshot backup otomatis.</div>
+              </div>
+
               <div class="field-group mt-10">
                 <label class="field-lbl">Auto-Lock Otomatis Saat Idle</label>
                 <select id="secAutoLockMin" onchange="submitAutoLockSetting()">
@@ -522,7 +588,94 @@
                 </select>
               </div>
               <hr class="sep" />
-              <button class="bar-btn danger-outline" onclick="actionLockVault()">🔒 Kunci Brankas Sekarang</button>
+              <div class="row-gap" style="flex-wrap:wrap">
+                <button class="bar-btn danger-outline" onclick="actionLockVault()">🔒 Kunci Brankas</button>
+                <button class="bar-btn ghost" onclick="actionCleanDeadCookies()">🧹 Hapus Semua Dead Cookie</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUBTAB MULTI-VPS CLUSTER, UPDATER & WEBHOOK -->
+        <div id="opt-cluster" class="m-panel">
+          <div class="grid-2">
+            <div class="subcard">
+              <h4>🌐 Multi-VPS / Multi-PC Sync (Zero-Cookie)</h4>
+              <p class="muted">Pantau &amp; kendalikan semua VPS/PC dalam 1 dashboard. Cookie <code>.ROBLOSECURITY</code> <b>tidak pernah dikirim lewat jaringan</b> — hanya status real-time &amp; perintah remote terautentikasi.</p>
+              <div class="row-2 mt-10">
+                <div>
+                  <label class="field-lbl">Mode Mesin Ini</label>
+                  <select id="cfgClusterMode" onchange="toggleClusterModeFields()">
+                    <option value="standalone">Standalone (Lokal Saja)</option>
+                    <option value="hub">Master Hub (Pusat Pemantau)</option>
+                    <option value="worker">Worker Node (VPS / PC Lain)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-lbl">Nama Node / VPS</label>
+                  <input type="text" id="cfgClusterNodeName" placeholder="Contoh: PC-Utama / VPS-SG-01" />
+                </div>
+              </div>
+
+              <div id="clusterHubFields" class="field-group mt-10 hidden">
+                <label class="field-lbl">Bind Network Hub (Dashboard &amp; Vault tetap terkunci 127.0.0.1!)</label>
+                <select id="cfgClusterBindAddr">
+                  <option value="0.0.0.0">0.0.0.0 — Terima Worker via IP VPS / Tailscale / ZeroTier (Rekomendasi)</option>
+                  <option value="127.0.0.1">127.0.0.1 — Hanya mesin lokal</option>
+                </select>
+              </div>
+
+              <div id="clusterWorkerFields" class="field-group mt-10 hidden">
+                <label class="field-lbl">URL Master Hub (IP / Tailscale + Port)</label>
+                <input type="text" id="cfgClusterHubUrl" placeholder="Contoh: http://100.64.0.10:17964" />
+              </div>
+
+              <div class="field-group mt-10">
+                <div class="row-gap" style="justify-content:space-between; margin-bottom:4px">
+                  <label class="field-lbl" style="margin:0">Cluster Secret Token (Harus sama di Hub &amp; Worker)</label>
+                  <div class="row-gap">
+                    <button type="button" class="btn-xs" onclick="actionGenerateClusterSecret()">Generate Token</button>
+                    <button type="button" class="btn-xs" onclick="copyClusterSecret()">Salin</button>
+                  </div>
+                </div>
+                <input type="text" id="cfgClusterSecret" placeholder="Klik Generate Token di Hub lalu tempel di VPS Worker..." />
+              </div>
+
+              <p id="lblClusterStatus" class="muted mt-10">Status: Standalone (Lokal)</p>
+              <div class="row-gap mt-10" style="flex-wrap:wrap">
+                <button class="bar-btn launch-btn" onclick="saveClusterConfig(false)">Simpan Cluster</button>
+                <button id="btnTestCluster" class="bar-btn hidden" onclick="actionTestCluster()">Tes Koneksi Hub</button>
+              </div>
+            </div>
+
+            <div class="subcard">
+              <h4>⬆ Seamless Update (Anti Bentrok / Tanpa Tutup Roblox)</h4>
+              <p class="muted">Versi aktif: <b id="lblAppVersion">v2.7.0</b>. Jika kamu membuka versi baru, HLMANAGER otomatis melakukan <i>handoff</i> halus ke versi baru tanpa mematikan Roblox yang sedang jalan.</p>
+              <div class="field-group mt-10">
+                <label class="field-lbl">GitHub Token Read-Only (opsional untuk cek rilis repo Private)</label>
+                <input type="password" id="cfgGhToken" placeholder="ghp_... (opsional — atau gunakan Update Offline di bawah)" />
+              </div>
+              <div class="row-gap mt-10" style="flex-wrap:wrap">
+                <button class="bar-btn compact" onclick="actionCheckUpdate()">🔍 Cek Update GitHub</button>
+                <button class="bar-btn compact launch-btn" onclick="triggerOfflineUpdateFile()">⬆ Update Offline (Pilih .exe Baru)</button>
+                <input type="file" id="offlineUpdateFile" accept=".exe" class="hidden" onchange="handleOfflineUpdateFile(this)" />
+              </div>
+              <p id="lblUpdateResult" class="muted mt-10"></p>
+
+              <hr class="sep" />
+              <h4>🔔 Notifikasi Webhook (Discord)</h4>
+              <div class="field-group mt-10">
+                <label class="field-lbl">Discord Webhook URL (opsional)</label>
+                <input type="text" id="cfgDiscordWebhook" placeholder="https://discord.com/api/webhooks/..." />
+              </div>
+              <div class="row-2 mt-10">
+                <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgNotifyDead" checked /> <span>Alert Dead Cookie</span></label>
+                <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgNotifyNodeOff" checked /> <span>Alert VPS Offline</span></label>
+              </div>
+              <div class="row-gap mt-10">
+                <button class="bar-btn compact" onclick="saveNotifyConfig()">Simpan Webhook</button>
+                <button class="bar-btn compact ghost" onclick="testNotifyWebhook()">Tes Kirim Notif</button>
+              </div>
             </div>
           </div>
         </div>
@@ -680,22 +833,30 @@
     </div>
   </div>
 
-  <!-- MODAL 6: BULK USERNAME SEARCH -->
+  <!-- MODAL 6: BULK USERNAME SEARCH v2 -->
   <div id="modalBulkSearch" class="modal-overlay hidden" onclick="closeModalOnBg(event, 'modalBulkSearch')">
     <div class="modal-card md">
       <div class="modal-head">
-        <h3>Bulk Username Search (Cari Banyak Akun Sekaligus)</h3>
+        <h3>🔎 Bulk Username Search (Cari Banyak Akun Sekaligus)</h3>
         <button class="icon-btn" onclick="closeModal('modalBulkSearch')">&times;</button>
       </div>
       <div class="modal-body">
-        <p class="muted">Tempel daftar username (dipisah <b>baris baru</b>, <b>koma</b>, atau <b>spasi</b>; format <code>username:password</code> juga otomatis dibaca username-nya).</p>
-        <textarea id="bulkSearchInput" rows="6" class="mt-10" placeholder="hardlinegame14837&#10;hardlinegame38990&#10;hardlinegamejdiu"></textarea>
-        <div class="row-gap mt-10" style="justify-content:space-between">
+        <div class="row-gap" style="justify-content:space-between; align-items:center">
+          <span class="muted">Tempel daftar ke bawah / koma / spasi (<code>user:pass</code> otomatis dibersihkan).</span>
+          <span id="bulkQueryCounter" class="mini-pill muted">0 username</span>
+        </div>
+        <textarea id="bulkSearchInput" rows="6" class="mt-10" oninput="updateBulkQueryCounter()" placeholder="hardlinegame14837&#10;hardlinegame38990&#10;hardlinegamejdiu"></textarea>
+        <div class="row-gap mt-10" style="justify-content:space-between; flex-wrap:wrap">
           <div class="row-gap">
-            <label class="check-row" style="margin-top:0"><input type="radio" name="bulkMode" value="exact" checked /> <span>Exact Match (Persis)</span></label>
-            <label class="check-row" style="margin-top:0"><input type="radio" name="bulkMode" value="contains" /> <span>Contains (Mengandung kata)</span></label>
+            <label class="check-row" style="margin-top:0"><input type="radio" name="bulkMode" value="exact" checked /> <span>Exact (Persis)</span></label>
+            <label class="check-row" style="margin-top:0"><input type="radio" name="bulkMode" value="contains" /> <span>Contains</span></label>
+            <button type="button" class="btn-xs" onclick="pasteToBulkSearch()">📋 Tempel</button>
+            <button type="button" class="btn-xs" onclick="clearBulkSearchInput()">Bersihkan</button>
           </div>
-          <button class="bar-btn launch-btn" onclick="runBulkSearch()">Cari Sekarang</button>
+          <div class="row-gap">
+            <button class="bar-btn compact" onclick="runBulkSearch(false)">Cari &amp; Lihat Detail</button>
+            <button class="bar-btn compact launch-btn" onclick="runBulkSearch(true)">🔎 Cari &amp; Filter Tabel</button>
+          </div>
         </div>
 
         <div id="bulkSearchResults" class="bulk-res hidden mt-12">
@@ -706,10 +867,11 @@
           </div>
           <div id="bulkFoundWrap" class="mt-10 hidden">
             <div class="row-gap" style="justify-content:space-between; margin-bottom:4px">
-              <span class="field-lbl" style="margin:0">Username Ditemukan di Brankas:</span>
+              <span class="field-lbl" style="margin:0">Username Ditemukan (Status Real-Time):</span>
               <button class="btn-xs" onclick="copyBulkFound()">Salin Ditemukan</button>
             </div>
-            <textarea id="bulkFoundBox" rows="3" readonly></textarea>
+            <div id="bulkFoundList" class="bulk-found-list"></div>
+            <textarea id="bulkFoundBox" class="hidden" readonly></textarea>
           </div>
           <div id="bulkMissingWrap" class="mt-10 hidden">
             <div class="row-gap" style="justify-content:space-between; margin-bottom:4px">
@@ -718,10 +880,10 @@
             </div>
             <textarea id="bulkMissingBox" rows="3" readonly></textarea>
           </div>
-          <div class="row-gap mt-12">
+          <div class="row-gap mt-12" style="flex-wrap:wrap">
             <button class="bar-btn launch-btn" onclick="applyBulkSearchFilter()">Filter Tabel (Tampilkan Hasil Saja)</button>
             <button class="bar-btn" onclick="selectBulkMatched()">Centang Semua Hasil</button>
-            <button class="bar-btn ghost" onclick="clearBulkFilter(); closeModal('modalBulkSearch')">Reset Filter</button>
+            <button class="bar-btn danger-outline" onclick="clearBulkFilter(); closeModal('modalBulkSearch')">✕ Hapus Filter</button>
           </div>
         </div>
       </div>

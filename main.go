@@ -10,12 +10,16 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"roscale64/internal/accounts"
+	"roscale64/internal/cluster"
 	"roscale64/internal/config"
+	"roscale64/internal/instance"
 	"roscale64/internal/mutex"
+	"roscale64/internal/notify"
 	"roscale64/internal/optimizer"
 	"roscale64/internal/rambridge"
 	"roscale64/internal/server"
@@ -47,10 +51,21 @@ func resolveAppDir() (string, bool) {
 func main() {
 	portFlag := flag.Int("port", 0, "Port lokal untuk Web UI (default dari config: 17964)")
 	noOpen := flag.Bool("no-open", false, "Jangan buka jendela aplikasi secara otomatis")
+	replaceFlag := flag.Bool("replace", false, "Gantikan instance HLMANAGER yang sedang berjalan secara halus (tanpa menutup Roblox)")
 	flag.Parse()
 
 	appDir, isPortable := resolveAppDir()
 	_ = os.MkdirAll(appDir, 0o755)
+
+	// Single-Instance Guard & Seamless Version Handoff
+	existingURL, shouldExit, handedOff, _ := instance.CheckExistingOrHandoff(appDir, instance.AppVersion, *replaceFlag)
+	if shouldExit {
+		fmt.Printf("HLMANAGER sudah berjalan di %s — membuka jendela aktif...\n", existingURL)
+		if !*noOpen && winapi.IsWindows() {
+			winapi.OpenDesktopApp(existingURL)
+		}
+		return
+	}
 
 	store := config.NewStore(appDir)
 	cfg := store.Get()
@@ -64,11 +79,13 @@ func main() {
 
 	engine := optimizer.NewEngine(store)
 	holder := mutex.NewHolder()
+	notifier := notify.New(store)
 	tele := telemetry.NewManager(store)
 	vault := accounts.NewVault(appDir, store, engine, holder)
 	vault.SetPortable(isPortable)
 	vault.SetTelemetry(tele)
 	bridge := rambridge.NewBridge(store, engine)
+	clust := cluster.NewManager(store, engine, vault, notifier)
 
 	// Always acquire Multi-Instance Mutex at startup before any Roblox process runs!
 	if st, err := holder.Enable(); err != nil {
@@ -76,8 +93,13 @@ func main() {
 	} else {
 		engine.Log("info", "Multi-Instance Mutex aktif saat startup (EventOwned=%v, Conflict=%v).", st.EventOwned, st.Conflict)
 	}
+	if handedOff {
+		engine.Log("info", "Handoff mulus dari versi sebelumnya berhasil! Semua proses Roblox tetap berjalan & di-reattach otomatis.")
+	}
+
 	engine.StartBackgroundLoop()
 	vault.StartAutoRejoinLoop()
+	clust.Start()
 	tele.Start(vault.AllUserIDs, vault.AnyValidCookie, func() []uint32 {
 		clients := engine.ListClients()
 		pids := make([]uint32, 0, len(clients))
@@ -86,14 +108,48 @@ func main() {
 		}
 		return pids
 	})
+
 	modeLabel := "AppData"
 	if isPortable {
 		modeLabel = "Portable"
 	}
-	engine.Log("info", "HLMANAGER (RoScale64) v2.6 aktif (Mode=%s, Dir=%s, Admin=%v, CPU Threads=%d, Hybrid=%v).",
-		modeLabel, appDir, winapi.IsAdmin(), engine.Snapshot().CpuTopology.TotalLogical, engine.Snapshot().CpuTopology.IsHybrid)
+	engine.Log("info", "HLMANAGER v%s aktif (Mode=%s, Cluster=%s, Dir=%s, Admin=%v, CPU=%dT).",
+		instance.AppVersion, modeLabel, cfg.ClusterMode, appDir, winapi.IsAdmin(), engine.Snapshot().CpuTopology.TotalLogical)
 
+	// Bind address: 127.0.0.1 by default; 0.0.0.0 allowed ONLY in Hub mode (server middleware enforces
+	// that all UI/Vault/Admin endpoints remain strictly 127.0.0.1 localhost-only!).
+	bindHost := "127.0.0.1"
+	if cfg.ClusterMode == "hub" && strings.TrimSpace(cfg.ClusterBindAddr) == "0.0.0.0" {
+		bindHost = "0.0.0.0"
+	}
+	addr := fmt.Sprintf("%s:%d", bindHost, port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		ln, err = net.Listen("tcp", fmt.Sprintf("%s:0", bindHost))
+		if err != nil {
+			ln, err = net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				log.Fatalf("Gagal membuka port lokal: %v", err)
+			}
+		}
+	}
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	actualURL := fmt.Sprintf("http://127.0.0.1:%d", actualPort)
+	handoffToken := instance.GenerateToken()
+
+	_ = instance.WriteLock(appDir, instance.LockInfo{
+		PID:       os.Getpid(),
+		Port:      actualPort,
+		Version:   instance.AppVersion,
+		URL:       actualURL,
+		Token:     handoffToken,
+		StartedAt: time.Now().Format(time.RFC3339),
+	})
+
+	var httpSrv *http.Server
 	cleanup := func() {
+		instance.RemoveLock(appDir, handoffToken)
+		clust.Stop()
 		vault.StopAutoRejoinLoop()
 		vault.CancelWave()
 		vault.Lock()
@@ -103,25 +159,24 @@ func main() {
 		engine.Stop()
 	}
 
-	// Bind localhost only (never expose to LAN)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		// Fallback to any free localhost port if default is busy
-		ln, err = net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			log.Fatalf("Gagal membuka port lokal: %v", err)
+	onHandoff := func() {
+		engine.Log("info", "Menerima permintaan handoff versi baru — menyerahkan port secara halus (Roblox tetap hidup).")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if httpSrv != nil {
+			_ = httpSrv.Shutdown(ctx)
 		}
+		cleanup()
+		os.Exit(0)
 	}
-	actualURL := fmt.Sprintf("http://%s", ln.Addr().String())
 
-	srv := server.New(appDir, store, engine, holder, vault, tele, bridge, cleanup)
-	httpSrv := &http.Server{
+	srv := server.New(appDir, actualURL, handoffToken, store, engine, holder, vault, tele, bridge, clust, notifier, cleanup, onHandoff)
+	httpSrv = &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	fmt.Printf("RoScale64 berjalan di %s\n", actualURL)
+	fmt.Printf("HLMANAGER v%s berjalan di %s (bind=%s:%d)\n", instance.AppVersion, actualURL, bindHost, actualPort)
 	if !*noOpen && winapi.IsWindows() {
 		go func() {
 			time.Sleep(350 * time.Millisecond)

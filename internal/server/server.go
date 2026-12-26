@@ -2,10 +2,13 @@ package server
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,8 +17,11 @@ import (
 	"time"
 
 	"roscale64/internal/accounts"
+	"roscale64/internal/cluster"
 	"roscale64/internal/config"
+	"roscale64/internal/instance"
 	"roscale64/internal/mutex"
+	"roscale64/internal/notify"
 	"roscale64/internal/optimizer"
 	"roscale64/internal/rambridge"
 	"roscale64/internal/telemetry"
@@ -26,35 +32,65 @@ import (
 var webFS embed.FS
 
 type Server struct {
-	appDir  string
-	store   *config.Store
-	engine  *optimizer.Engine
-	holder  *mutex.Holder
-	vault   *accounts.Vault
-	tele    *telemetry.Manager
-	bridge  *rambridge.Bridge
-	mux     *http.ServeMux
-	onClose func()
+	appDir       string
+	localURL     string
+	handoffToken string
+	store        *config.Store
+	engine       *optimizer.Engine
+	holder       *mutex.Holder
+	vault        *accounts.Vault
+	tele         *telemetry.Manager
+	bridge       *rambridge.Bridge
+	cluster      *cluster.Manager
+	notifier     *notify.Notifier
+	mux          *http.ServeMux
+	onClose      func()
+	onHandoff    func()
 }
 
-func New(appDir string, store *config.Store, engine *optimizer.Engine, holder *mutex.Holder, vault *accounts.Vault, tele *telemetry.Manager, bridge *rambridge.Bridge, onClose func()) *Server {
+func New(appDir, localURL, handoffToken string, store *config.Store, engine *optimizer.Engine, holder *mutex.Holder, vault *accounts.Vault, tele *telemetry.Manager, bridge *rambridge.Bridge, clust *cluster.Manager, notifier *notify.Notifier, onClose, onHandoff func()) *Server {
 	s := &Server{
-		appDir:  appDir,
-		store:   store,
-		engine:  engine,
-		holder:  holder,
-		vault:   vault,
-		tele:    tele,
-		bridge:  bridge,
-		mux:     http.NewServeMux(),
-		onClose: onClose,
+		appDir:       appDir,
+		localURL:     localURL,
+		handoffToken: handoffToken,
+		store:        store,
+		engine:       engine,
+		holder:       holder,
+		vault:        vault,
+		tele:         tele,
+		bridge:       bridge,
+		cluster:      clust,
+		notifier:     notifier,
+		mux:          http.NewServeMux(),
+		onClose:      onClose,
+		onHandoff:    onHandoff,
 	}
 	s.registerRoutes()
 	return s
 }
 
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// Handler enforces strict localhost-only isolation for the Dashboard and Vault APIs.
+// When Hub mode binds 0.0.0.0, remote VPS Workers may ONLY reach POST /api/cluster/heartbeat
+// (which requires a constant-time verified Bearer ClusterSecret).
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackRemote(r.RemoteAddr) {
+			if r.URL.Path != "/api/cluster/heartbeat" {
+				writeErr(w, http.StatusForbidden, "akses ditolak: Dashboard & Vault hanya dapat diakses dari localhost (127.0.0.1)")
+				return
+			}
+		}
+		s.mux.ServeHTTP(w, r)
+	})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -268,6 +304,45 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus()})
 	})
 
+	s.mux.HandleFunc("/api/vault/backups", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"ok":        true,
+			"backupDir": s.vault.BackupDir(),
+			"backups":   s.vault.ListRollingBackups(),
+		})
+	})
+
+	s.mux.HandleFunc("/api/vault/backups/create", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		name, err := s.vault.CreateRollingBackup("manual")
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		s.engine.Log("info", "Snapshot backup terenkripsi dibuat: %s", name)
+		writeJSON(w, 200, map[string]any{"ok": true, "name": name, "backups": s.vault.ListRollingBackups()})
+	})
+
+	s.mux.HandleFunc("/api/vault/backups/restore", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.vault.RestoreRollingBackup(body.Name); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "security": s.vault.SecurityStatus()})
+	})
+
 	// Status & Telemetry
 	s.mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		s.vault.CheckAutoLock()
@@ -285,6 +360,7 @@ func (s *Server) registerRoutes() {
 		tFolder, tHits, tLast := s.tele.FolderStatus()
 		writeJSON(w, 200, map[string]any{
 			"ok":            true,
+			"appVersion":    instance.AppVersion,
 			"security":      sec,
 			"system":        s.engine.Snapshot(),
 			"config":        s.store.Get(),
@@ -293,6 +369,9 @@ func (s *Server) registerRoutes() {
 			"accounts":      accViews,
 			"accountCounts": accCounts,
 			"groups":        groupSummaries,
+			"cluster":       s.cluster.Snapshot(),
+			"backups":       s.vault.ListRollingBackups(),
+			"backupDir":     s.vault.BackupDir(),
 			"directWave":    s.vault.GetWaveStatus(),
 			"cookieCheck":   s.vault.GetCheckStatus(),
 			"telemetry": map[string]any{
@@ -503,6 +582,50 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	s.mux.HandleFunc("/api/accounts/note-bulk", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			IDs  []string `json:"ids"`
+			Note string   `json:"note"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		n := s.vault.UpdateNotesBulk(body.IDs, body.Note)
+		writeJSON(w, 200, map[string]any{"ok": true, "updated": n})
+	})
+
+	s.mux.HandleFunc("/api/accounts/replace-cookie", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			ID     string `json:"id"`
+			Cookie string `json:"cookie"`
+			Verify bool   `json:"verify"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.vault.ReplaceCookie(body.ID, body.Cookie, body.Verify); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	s.mux.HandleFunc("/api/accounts/remove-dead", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		n := s.vault.RemoveDeadCookies()
+		writeJSON(w, 200, map[string]any{"ok": true, "removed": n})
 	})
 
 	s.mux.HandleFunc("/api/accounts/check", func(w http.ResponseWriter, r *http.Request) {
@@ -954,13 +1077,336 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
+	// Multi-VPS / Multi-PC Cluster Sync (Zero-Cookie Network)
+	s.mux.HandleFunc("/api/cluster/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, 405, "POST only")
+			return
+		}
+		if s.store.Get().ClusterMode != "hub" {
+			writeJSON(w, http.StatusForbidden, cluster.HeartbeatResponse{OK: false, Error: "mesin ini tidak sedang dalam mode Master Hub"})
+			return
+		}
+		if !s.cluster.ValidateAuth(r.Header.Get("Authorization")) {
+			writeJSON(w, http.StatusUnauthorized, cluster.HeartbeatResponse{OK: false, Error: "Cluster Secret salah / tidak valid"})
+			return
+		}
+		var payload cluster.HeartbeatPayload
+		if err := decodeJSON(r, &payload); err != nil {
+			writeJSON(w, 400, cluster.HeartbeatResponse{OK: false, Error: err.Error()})
+			return
+		}
+		res := s.cluster.HandleHeartbeat(payload, r.RemoteAddr)
+		writeJSON(w, 200, res)
+	})
+
+	s.mux.HandleFunc("/api/cluster/config", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			Mode           string `json:"mode"` // "standalone", "hub", "worker"
+			NodeName       string `json:"nodeName"`
+			HubURL         string `json:"hubUrl"`
+			BindAddr       string `json:"bindAddr"` // "127.0.0.1" or "0.0.0.0"
+			Secret         string `json:"secret"`
+			GenerateSecret bool   `json:"generateSecret"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(body.Mode))
+		if mode != "hub" && mode != "worker" {
+			mode = "standalone"
+		}
+		bindAddr := strings.TrimSpace(body.BindAddr)
+		if bindAddr != "0.0.0.0" {
+			bindAddr = "127.0.0.1"
+		}
+		prevBind := s.store.Get().ClusterBindAddr
+		prevMode := s.store.Get().ClusterMode
+
+		var finalSecret string
+		_ = s.store.Update(func(c *config.Config) {
+			c.ClusterMode = mode
+			if strings.TrimSpace(body.NodeName) != "" {
+				c.ClusterNodeName = strings.TrimSpace(body.NodeName)
+			}
+			c.ClusterHubURL = strings.TrimRight(strings.TrimSpace(body.HubURL), "/")
+			c.ClusterBindAddr = bindAddr
+			if body.GenerateSecret {
+				c.ClusterSecret = cluster.GenerateSecret()
+			} else if strings.TrimSpace(body.Secret) != "" {
+				c.ClusterSecret = strings.TrimSpace(body.Secret)
+			} else if mode == "hub" && strings.TrimSpace(c.ClusterSecret) == "" {
+				c.ClusterSecret = cluster.GenerateSecret()
+			}
+			finalSecret = c.ClusterSecret
+		})
+		needsRestart := (mode == "hub" && bindAddr == "0.0.0.0" && (prevMode != "hub" || prevBind != "0.0.0.0"))
+		s.engine.Log("info", "Pengaturan Multi-VPS Cluster diperbarui: Mode=%s, Node=%s, Bind=%s.", mode, s.store.Get().ClusterNodeName, bindAddr)
+		writeJSON(w, 200, map[string]any{
+			"ok":           true,
+			"cluster":      s.cluster.Snapshot(),
+			"secret":       finalSecret,
+			"needsRestart": needsRestart,
+		})
+	})
+
+	s.mux.HandleFunc("/api/cluster/test", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		if err := s.cluster.TestWorkerConnection(); err != nil {
+			writeErr(w, 400, "Koneksi ke Hub gagal: "+err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "cluster": s.cluster.Snapshot()})
+	})
+
+	s.mux.HandleFunc("/api/cluster/command", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			NodeName    string   `json:"nodeName"`
+			Action      string   `json:"action"`
+			AccountIDs  []string `json:"accountIds"`
+			PlaceID     string   `json:"placeId"`
+			JobID       string   `json:"jobId"`
+			PrivateCode string   `json:"privateCode"`
+			PID         uint32   `json:"pid"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		err := s.cluster.QueueCommand(body.NodeName, cluster.RemoteCommand{
+			Action:      body.Action,
+			AccountIDs:  body.AccountIDs,
+			PlaceID:     body.PlaceID,
+			JobID:       body.JobID,
+			PrivateCode: body.PrivateCode,
+			PID:         body.PID,
+		})
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "cluster": s.cluster.Snapshot()})
+	})
+
+	s.mux.HandleFunc("/api/cluster/remove-node", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			NodeName string `json:"nodeName"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		s.cluster.RemoveNode(body.NodeName)
+		writeJSON(w, 200, map[string]any{"ok": true, "cluster": s.cluster.Snapshot()})
+	})
+
+	// Optional Webhook Notifier (Discord / compatible)
+	s.mux.HandleFunc("/api/notify/config", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			DiscordWebhookURL   string `json:"discordWebhookUrl"`
+			NotifyOnDeadCookie  bool   `json:"notifyOnDeadCookie"`
+			NotifyOnDisconnect  bool   `json:"notifyOnDisconnect"`
+			NotifyOnNodeOffline bool   `json:"notifyOnNodeOffline"`
+			NotifyOnHighRam     bool   `json:"notifyOnHighRam"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		_ = s.store.Update(func(c *config.Config) {
+			c.DiscordWebhookURL = strings.TrimSpace(body.DiscordWebhookURL)
+			c.NotifyOnDeadCookie = body.NotifyOnDeadCookie
+			c.NotifyOnDisconnect = body.NotifyOnDisconnect
+			c.NotifyOnNodeOffline = body.NotifyOnNodeOffline
+			c.NotifyOnHighRam = body.NotifyOnHighRam
+		})
+		writeJSON(w, 200, map[string]any{"ok": true, "config": s.store.Get()})
+	})
+
+	s.mux.HandleFunc("/api/notify/test", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			WebhookURL string `json:"webhookUrl"`
+		}
+		_ = decodeJSON(r, &body)
+		if err := s.notifier.SendTest(body.WebhookURL); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	// Single-Instance Ping, Seamless Handoff & In-App Updater
+	s.mux.HandleFunc("/api/system/ping", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, instance.PingResponse{
+			OK:      true,
+			App:     "HLMANAGER",
+			Version: instance.AppVersion,
+			PID:     os.Getpid(),
+			URL:     s.localURL,
+		})
+	})
+
+	s.mux.HandleFunc("/api/system/handoff", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, 405, "POST only")
+			return
+		}
+		var body struct {
+			Token      string `json:"token"`
+			NewVersion string `json:"newVersion"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if s.handoffToken == "" || subtle.ConstantTimeCompare([]byte(body.Token), []byte(s.handoffToken)) != 1 {
+			writeErr(w, 403, "handoff token tidak valid")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "Menyerahkan port ke HLMANAGER v" + body.NewVersion})
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			if s.onHandoff != nil {
+				s.onHandoff()
+			}
+		}()
+	})
+
+	s.mux.HandleFunc("/api/system/check-update", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Repo  string `json:"repo"`
+			Token string `json:"token"`
+		}
+		_ = decodeJSON(r, &body)
+		cfg := s.store.Get()
+		repo := strings.TrimSpace(body.Repo)
+		if repo == "" {
+			repo = strings.TrimSpace(cfg.UpdateGitHubRepo)
+		}
+		if repo == "" {
+			repo = "pernanplanc08/HLMANAGER"
+		}
+		tok := strings.TrimSpace(body.Token)
+		if tok == "" {
+			tok = strings.TrimSpace(cfg.UpdateGitHubToken)
+		}
+		if body.Token != "" {
+			_ = s.store.Update(func(c *config.Config) {
+				c.UpdateGitHubRepo = repo
+				c.UpdateGitHubToken = tok
+			})
+		}
+
+		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+		req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "HLMANAGER/"+instance.AppVersion)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		cli := &http.Client{Timeout: 8 * time.Second}
+		resp, err := cli.Do(req)
+		if err != nil {
+			writeErr(w, 400, "Gagal menghubungi GitHub Releases: "+err.Error())
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == 404 || resp.StatusCode == 401 {
+			writeErr(w, 400, "Repo bersifat Private — isi GitHub Token (read-only) atau gunakan Update Offline dengan memilih file HLMANAGER.exe baru.")
+			return
+		}
+		var rel struct {
+			TagName string `json:"tag_name"`
+			HTMLURL string `json:"html_url"`
+			Name    string `json:"name"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil || rel.TagName == "" {
+			writeErr(w, 400, "Respons rilis GitHub tidak valid")
+			return
+		}
+		updateAvail := instance.CompareVersion(rel.TagName, instance.AppVersion) > 0
+		writeJSON(w, 200, map[string]any{
+			"ok":              true,
+			"currentVersion":  instance.AppVersion,
+			"latestVersion":   strings.TrimPrefix(rel.TagName, "v"),
+			"updateAvailable": updateAvail,
+			"releaseUrl":      rel.HTMLURL,
+			"releaseName":     rel.Name,
+		})
+	})
+
+	s.mux.HandleFunc("/api/system/apply-update", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, 405, "POST only")
+			return
+		}
+		curExe, err := os.Executable()
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		defer r.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 40*1024*1024))
+		if err != nil || len(raw) < 1024*64 {
+			writeErr(w, 400, "file update .exe tidak valid atau terlalu kecil")
+			return
+		}
+		// Verify PE header ("MZ") for Windows executables
+		if raw[0] != 'M' || raw[1] != 'Z' {
+			writeErr(w, 400, "file yang dipilih bukan executable Windows (.exe) yang valid")
+			return
+		}
+		_, _ = s.vault.CreateRollingBackup("before-update")
+		newExe := filepath.Join(filepath.Dir(curExe), "HLMANAGER.new.exe")
+		if err := os.WriteFile(newExe, raw, 0o755); err != nil {
+			writeErr(w, 500, "gagal menulis file update: "+err.Error())
+			return
+		}
+		if err := instance.LaunchSelfUpdateSwap(curExe, newExe); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "Update diterapkan! HLMANAGER akan restart otomatis dalam 2 detik tanpa menutup Roblox."})
+		go func() {
+			time.Sleep(400 * time.Millisecond)
+			if s.onHandoff != nil {
+				s.onHandoff()
+			}
+		}()
+	})
+
 	// Admin Relaunch & Shutdown
 	s.mux.HandleFunc("/api/system/restart-admin", func(w http.ResponseWriter, r *http.Request) {
 		if winapi.IsAdmin() {
 			writeJSON(w, 200, map[string]any{"ok": true, "message": "Sudah berjalan sebagai Administrator"})
 			return
 		}
-		portArg := "--port=" + strconv.Itoa(s.store.Get().Port) + " --no-open"
+		portArg := "--port=" + strconv.Itoa(s.store.Get().Port) + " --no-open --replace"
 		if err := winapi.RelaunchAsAdmin(portArg); err != nil {
 			writeErr(w, 500, err.Error())
 			return

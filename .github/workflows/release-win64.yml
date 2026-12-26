@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v2.4.1)"
+        description: "Release tag name (e.g. v2.7.0)"
         required: false
         default: ""
 
@@ -32,20 +32,20 @@ jobs:
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
           go test -v ./...
 
-      - name: Cross-compile Windows x64 binaries
+      - name: Cross-compile Windows x64 binaries & portable package
         run: |
           chmod +x build.sh
           ./build.sh
-          zip -j dist/HLMANAGER-win64.zip dist/RoScale64.exe dist/RoScale64-console.exe README.md
-          ls -lh dist/
+          ls -lh dist/ dist/HLMANAGER/
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: HLMANAGER-win64
           path: |
+            dist/HLMANAGER.exe
             dist/RoScale64.exe
-            dist/RoScale64-console.exe
+            dist/HLMANAGER-console.exe
             dist/HLMANAGER-win64.zip
 
       - name: Publish GitHub Release assets
@@ -58,9 +58,9 @@ jobs:
             TAG="${{ inputs.tag }}"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/RoScale64.exe dist/RoScale64-console.exe dist/HLMANAGER-win64.zip --clobber
+            gh release upload "$TAG" dist/HLMANAGER-win64.zip dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe --clobber
           else
-            gh release create "$TAG" dist/RoScale64.exe dist/RoScale64-console.exe dist/HLMANAGER-win64.zip \
-              --title "HLMANAGER (RoScale64) $TAG" \
-              --notes "Automated Windows x64 build for HLMANAGER (RoScale64) $TAG. Download \`RoScale64.exe\` directly or \`HLMANAGER-win64.zip\`."
+            gh release create "$TAG" dist/HLMANAGER-win64.zip dist/HLMANAGER.exe dist/RoScale64.exe dist/HLMANAGER-console.exe \
+              --title "HLMANAGER $TAG (Portable + Multi-VPS Edition)" \
+              --notes "Download **\`HLMANAGER-win64.zip\`** untuk paket folder utuh portable (\`HLMANAGER/\` dengan \`portable.mode\`, \`data/\`, \`backups/\`, \`BACA-DULU.txt\`), atau \`HLMANAGER.exe\` langsung untuk update/handoff."
           fi

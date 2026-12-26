@@ -2,6 +2,9 @@ let currentConfig = null;
 let configLoadedOnce = false;
 let latestAccounts = [];
 let latestGroups = [];
+let latestCluster = { mode: "standalone", nodeName: "Lokal", nodes: [] };
+let latestBackups = [];
+let activeNodeFilter = "__local__"; // "__local__", "__all_nodes__", or remote nodeName
 let latestSecurity = { unlocked: false, needsSetup: false, needsMigration: false, legacyCount: 0 };
 let selectedIDs = new Set();
 let statusFilter = "all";
@@ -189,34 +192,84 @@ function clearSingleSearch() {
   renderAccountsTable();
 }
 
+function updateSelectionBar() {
+  const cnt = selectedIDs.size;
+  const elCnt = document.getElementById("cntSelected");
+  if (elCnt) elCnt.textContent = cnt;
+  const bar = document.getElementById("bulkSelectionBar");
+  const barCnt = document.getElementById("selBarCount");
+  if (barCnt) barCnt.textContent = cnt;
+  if (bar) {
+    bar.classList.toggle("hidden", cnt === 0 || activeNodeFilter !== "__local__");
+  }
+}
+
+function clearAllSelections() {
+  selectedIDs.clear();
+  const cbAll = document.getElementById("cbSelectAll");
+  if (cbAll) cbAll.checked = false;
+  updateSelectionBar();
+  renderAccountsTable();
+}
+
 function toggleSelectAll(checked) {
-  const visible = getFilteredAccounts();
+  const visible = getFilteredAccounts().filter((a) => !a._remoteNode);
   if (checked) {
     visible.forEach((a) => selectedIDs.add(a.id));
   } else {
     visible.forEach((a) => selectedIDs.delete(a.id));
   }
+  updateSelectionBar();
   renderAccountsTable();
 }
 
 function toggleRowSelect(id, checked) {
   if (checked) selectedIDs.add(id);
   else selectedIDs.delete(id);
-  document.getElementById("cntSelected").textContent = selectedIDs.size;
+  updateSelectionBar();
+}
+
+function getSourceAccountsForActiveNode() {
+  const nodes = (latestCluster && latestCluster.nodes) || [];
+  if (activeNodeFilter === "__local__") {
+    return latestAccounts;
+  }
+  if (activeNodeFilter === "__all_nodes__") {
+    const merged = latestAccounts.map((a) => Object.assign({}, a, { _nodeLabel: latestCluster.nodeName || "Lokal" }));
+    nodes.forEach((n) => {
+      (n.accounts || []).forEach((ra) => {
+        merged.push(Object.assign({}, ra, { _remoteNode: n.nodeName, _nodeOnline: n.online, _nodeLabel: n.nodeName }));
+      });
+    });
+    return merged;
+  }
+  const target = nodes.find((n) => n.nodeName === activeNodeFilter);
+  if (!target) return [];
+  return (target.accounts || []).map((ra) => Object.assign({}, ra, { _remoteNode: target.nodeName, _nodeOnline: target.online, _nodeLabel: target.nodeName }));
 }
 
 function getFilteredAccounts() {
   const q = (document.getElementById("searchInput").value || "").trim().toLowerCase();
-  return latestAccounts.filter((a) => {
-    if (bulkMatchIDs !== null && !bulkMatchIDs.has(a.id)) return false;
-    if (activeGroupFilter === "__ungrouped__") {
-      if (a.group) return false;
-    } else if (activeGroupFilter !== "__all__") {
-      if (String(a.group || "").toLowerCase() !== activeGroupFilter.toLowerCase()) return false;
+  const src = getSourceAccountsForActiveNode();
+  return src.filter((a) => {
+    if (bulkMatchIDs !== null) {
+      if (a._remoteNode) {
+        const names = new Set(((lastBulkResult && lastBulkResult.matchedUsernames) || []).map((u) => u.toLowerCase()));
+        if (!names.has(String(a.username || "").toLowerCase())) return false;
+      } else if (!bulkMatchIDs.has(a.id)) {
+        return false;
+      }
+    }
+    if (activeNodeFilter === "__local__") {
+      if (activeGroupFilter === "__ungrouped__") {
+        if (a.group) return false;
+      } else if (activeGroupFilter !== "__all__") {
+        if (String(a.group || "").toLowerCase() !== activeGroupFilter.toLowerCase()) return false;
+      }
     }
     if (statusFilter !== "all" && a.status !== statusFilter) return false;
     if (q) {
-      const hay = `${a.username} ${a.displayName || ""} ${a.note || ""} ${a.group || ""} ${a.userId || ""} ${a.pid || ""}`.toLowerCase();
+      const hay = `${a.username} ${a.displayName || ""} ${a.note || ""} ${a.group || ""} ${a.userId || ""} ${a.pid || ""} ${a._nodeLabel || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -228,7 +281,8 @@ function fmtNum(v) {
 }
 
 function buildAccountRowHTML(a, idx, showGroupTag) {
-  const isSel = selectedIDs.has(a.id);
+  const isRemote = !!a._remoteNode;
+  const isSel = !isRemote && selectedIDs.has(a.id);
   let stClass = "st-" + (a.status || "active");
   if (a.statusLabel === "OFFLINE") stClass = "st-offline";
   else if (a.statusLabel === "ONLINE WEB") stClass = "st-web";
@@ -294,28 +348,43 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
     parts.push(`<span class="d-item d-err">${escapeHtml(a.lastError)}</span>`);
   }
 
+  const nodeTag = (activeNodeFilter === "__all_nodes__" && a._nodeLabel)
+    ? `<span class="grp-tag" style="border-color:${isRemote ? "#34d39955" : "#818cf855"}">${isRemote ? "🌐" : "🖥"} ${escapeHtml(a._nodeLabel)}</span>`
+    : "";
   const grpBadge = (showGroupTag && a.group)
     ? `<span class="grp-tag" style="border-color:${escapeHtml(getGroupColor(a.group))}55"><span class="grp-dot" style="width:6px;height:6px;background:${escapeHtml(getGroupColor(a.group))}"></span>${escapeHtml(a.group)}</span>`
     : "";
 
-  const actions = a.pid
-    ? `
-      <button class="btn-xs" onclick="focusPid(${a.pid})">Fokus</button>
-      <button class="btn-xs" onclick="trimPid(${a.pid})">Trim</button>
-      <button class="btn-xs" onclick="openMoveGroupModal(['${a.id}'])">Grup</button>
-      <button class="btn-xs danger" onclick="closePid(${a.pid})">Tutup</button>
-    `
-    : `
-      <button class="btn-xs play" onclick="launchSingle('${a.id}')">Launch</button>
-      <button class="btn-xs" onclick="openMoveGroupModal(['${a.id}'])">Grup</button>
-      <button class="btn-xs" onclick="editNote('${a.id}', '${escapeJs(a.note || "")}')">Note</button>
-      <button class="btn-xs" onclick="checkSingle('${a.id}')">Cek</button>
-    `;
+  let actions = "";
+  if (isRemote) {
+    actions = a.pid
+      ? `<button class="btn-xs danger" onclick="remoteClosePid('${escapeJs(a._remoteNode)}', ${a.pid})">Remote Tutup</button>`
+      : `<button class="btn-xs play" onclick="remoteLaunchAccount('${escapeJs(a._remoteNode)}', '${escapeJs(a.id)}')">Remote Launch</button>`;
+  } else {
+    actions = a.pid
+      ? `
+        <button class="btn-xs" onclick="focusPid(${a.pid})">Fokus</button>
+        <button class="btn-xs" onclick="trimPid(${a.pid})">Trim</button>
+        <button class="btn-xs" onclick="openMoveGroupModal(['${a.id}'])">Grup</button>
+        <button class="btn-xs danger" onclick="closePid(${a.pid})">Tutup</button>
+      `
+      : `
+        <button class="btn-xs play" onclick="launchSingle('${a.id}')">Launch</button>
+        <button class="btn-xs" onclick="openMoveGroupModal(['${a.id}'])">Grup</button>
+        <button class="btn-xs" onclick="editNote('${a.id}', '${escapeJs(a.note || "")}')">Note</button>
+        <button class="btn-xs" onclick="replaceAccountCookie('${a.id}', '${escapeJs(a.username)}')" title="Ganti cookie tanpa hapus Note & Grup">Cookie</button>
+        <button class="btn-xs" onclick="checkSingle('${a.id}')">Cek</button>
+      `;
+  }
+
+  const cbHtml = isRemote
+    ? `<span title="Remote VPS">🌐</span>`
+    : `<input type="checkbox" ${isSel ? "checked" : ""} onchange="toggleRowSelect('${a.id}', this.checked)" />`;
 
   return `<tr class="${isSel ? "row-selected" : ""}">
-    <td class="col-cb"><input type="checkbox" ${isSel ? "checked" : ""} onchange="toggleRowSelect('${a.id}', this.checked)" /></td>
+    <td class="col-cb">${cbHtml}</td>
     <td class="col-num">${idx}</td>
-    <td class="col-user" title="${escapeHtml(a.displayName || a.username)}">${escapeHtml(a.username)}${grpBadge}</td>
+    <td class="col-user" title="${escapeHtml(a.displayName || a.username)}">${escapeHtml(a.username)}${nodeTag}${grpBadge}</td>
     <td class="col-status"><span class="st-badge ${stClass}">${stIcon}${escapeHtml(a.statusLabel || a.status.toUpperCase())}</span></td>
     <td class="col-desc"><div class="desc-line">${parts.join("")}</div></td>
     <td class="col-act"><div class="row-actions">${actions}</div></td>
@@ -324,22 +393,22 @@ function buildAccountRowHTML(a, idx, showGroupTag) {
 
 function renderAccountsTable() {
   const rows = getFilteredAccounts();
-  document.getElementById("cntSelected").textContent = selectedIDs.size;
+  updateSelectionBar();
   const tbody = document.getElementById("accountsBody");
 
   if (rows.length === 0) {
     tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">${
-      latestAccounts.length === 0
+      latestAccounts.length === 0 && activeNodeFilter === "__local__"
         ? 'Belum ada akun tersimpan. Klik <b>+ Add Account</b> di kiri bawah untuk memasukkan cookie <code>.ROBLOSECURITY</code>.'
-        : 'Tidak ada akun yang cocok dengan filter / grup saat ini.'
+        : 'Tidak ada akun yang cocok dengan filter / grup / mesin saat ini.'
     }</td></tr>`;
     return;
   }
 
-  // Collapsible Grouped View when viewing "All" and at least 1 group exists
-  const useSections = groupedView && activeGroupFilter === "__all__" && latestGroups.length > 0;
+  // Collapsible Grouped View when viewing Local "All" and at least 1 group exists
+  const useSections = activeNodeFilter === "__local__" && groupedView && activeGroupFilter === "__all__" && latestGroups.length > 0;
   if (!useSections) {
-    tbody.innerHTML = rows.map((a, i) => buildAccountRowHTML(a, i + 1, activeGroupFilter === "__all__")).join("");
+    tbody.innerHTML = rows.map((a, i) => buildAccountRowHTML(a, i + 1, activeGroupFilter === "__all__" || activeNodeFilter !== "__local__")).join("");
     return;
   }
 
@@ -433,6 +502,28 @@ function hydrateConfigForm(cfg) {
   document.getElementById("jobIdInput").value = cfg.defaultJobId || "";
   const tf = document.getElementById("cfgTelemetryFolder");
   if (tf) tf.value = cfg.telemetryFolder || "";
+
+  // Cluster & Webhook fields
+  const cm = document.getElementById("cfgClusterMode");
+  if (cm) {
+    cm.value = cfg.clusterMode || "standalone";
+    toggleClusterModeFields();
+  }
+  const cn = document.getElementById("cfgClusterNodeName");
+  if (cn) cn.value = cfg.clusterNodeName || "";
+  const cb = document.getElementById("cfgClusterBindAddr");
+  if (cb) cb.value = cfg.clusterBindAddr || "127.0.0.1";
+  const cu = document.getElementById("cfgClusterHubUrl");
+  if (cu) cu.value = cfg.clusterHubUrl || "";
+  const cs = document.getElementById("cfgClusterSecret");
+  if (cs && cfg.clusterSecret) cs.value = cfg.clusterSecret;
+
+  const dwUrl = document.getElementById("cfgDiscordWebhook");
+  if (dwUrl) dwUrl.value = cfg.discordWebhookUrl || "";
+  const nd = document.getElementById("cfgNotifyDead");
+  if (nd) nd.checked = cfg.notifyOnDeadCookie !== false;
+  const nn = document.getElementById("cfgNotifyNodeOff");
+  if (nn) nn.checked = cfg.notifyOnNodeOffline !== false;
 }
 
 function collectConfigFromForm() {
@@ -482,6 +573,11 @@ async function pollStatus() {
   const ck = data.cookieCheck || {};
   const tele = data.telemetry || {};
 
+  if (data.appVersion) {
+    const vEl = document.getElementById("lblAppVersion");
+    if (vEl) vEl.textContent = "v" + data.appVersion;
+  }
+
   if (!configLoadedOnce && data.config) {
     hydrateConfigForm(data.config);
     configLoadedOnce = true;
@@ -516,6 +612,14 @@ async function pollStatus() {
   if (arLive && data.security && document.activeElement !== arLive) {
     arLive.checked = !!data.security.autoRejoinEnabled;
   }
+
+  // Rolling Backups list
+  latestBackups = data.backups || [];
+  renderBackupSnapshots();
+
+  // Multi-VPS Cluster live state
+  latestCluster = data.cluster || { mode: "standalone", nodeName: "Lokal", nodes: [] };
+  renderClusterIndicators();
 
   const teleEl = document.getElementById("lblTeleFolderStatus");
   if (teleEl) {
@@ -591,7 +695,7 @@ async function pollStatus() {
   document.getElementById("lblCoolMode").textContent = sys.coolMode && sys.coolMode.active ? `Aktif (Max ${sys.coolMode.maxCpuPct}%)` : "Nonaktif";
   document.getElementById("lblSmoothStatus").textContent = gfx.smoothPlasticActive ? "AKTIF" : "Default";
   document.getElementById("mutexDetail").textContent = mx.active
-    ? (mx.conflict ? `Aktif (Shared): ${mx.conflictReason}` : "Aktif — RoScale64 memegang ROBLOX_singletonEvent & ROBLOX_singletonMutex.")
+    ? (mx.conflict ? `Aktif (Shared): ${mx.conflictReason}` : "Aktif — HLMANAGER memegang ROBLOX_singletonEvent & ROBLOX_singletonMutex.")
     : "Nonaktif — otomatis dinyalakan saat kamu klik Launch banyak akun.";
   const pfList = (gfx.pagefileConfig || []).join(", ") || "Otomatis";
   document.getElementById("pagefileDetail").textContent =
@@ -600,17 +704,16 @@ async function pollStatus() {
   // Accounts & Groups
   latestGroups = data.groups || [];
   latestAccounts = data.accounts || [];
-  // Reset activeGroupFilter if group was deleted
   if (activeGroupFilter !== "__all__" && activeGroupFilter !== "__ungrouped__") {
     if (!getGroupObj(activeGroupFilter)) {
       activeGroupFilter = "__all__";
     }
   }
-  // Prune stale selected IDs
   const aliveIds = new Set(latestAccounts.map((a) => a.id));
   for (const id of Array.from(selectedIDs)) {
     if (!aliveIds.has(id)) selectedIDs.delete(id);
   }
+  renderNodeStrip();
   renderGroupBar();
   renderAccountsTable();
 
@@ -1007,13 +1110,87 @@ async function handleRestoreVaultFile(input) {
   }
 }
 
-// Bulk Username Search Handlers
+// Bulk Username Search v2 Handlers
 function openBulkSearchModal() {
   openModal("modalBulkSearch");
+  updateBulkQueryCounter();
   setTimeout(() => document.getElementById("bulkSearchInput").focus(), 50);
 }
 
-async function runBulkSearch() {
+function updateBulkQueryCounter() {
+  const el = document.getElementById("bulkSearchInput");
+  const badge = document.getElementById("bulkQueryCounter");
+  if (!el || !badge) return;
+  const tokens = (el.value || "").split(/[\r\n,;\t ]+/).map((t) => t.trim().replace(/^["']|["']$/g, "").split(":")[0].trim()).filter(Boolean);
+  const uniq = new Set(tokens.map((t) => t.toLowerCase()));
+  badge.textContent = `${uniq.size} username unik`;
+  badge.className = uniq.size > 0 ? "mini-pill ok" : "mini-pill muted";
+}
+
+async function pasteToBulkSearch() {
+  try {
+    const txt = await navigator.clipboard.readText();
+    if (!txt) return toast("Clipboard kosong.", true);
+    const box = document.getElementById("bulkSearchInput");
+    box.value = txt.trim();
+    updateBulkQueryCounter();
+    toast("Daftar username ditempel dari clipboard.");
+  } catch (e) {
+    toast("Tekan Ctrl+V langsung di kotak teks.", true);
+  }
+}
+
+function clearBulkSearchInput() {
+  const box = document.getElementById("bulkSearchInput");
+  if (box) box.value = "";
+  updateBulkQueryCounter();
+  document.getElementById("bulkSearchResults")?.classList.add("hidden");
+}
+
+function syncBulkFilterUI() {
+  const active = bulkMatchIDs !== null;
+  const count = active ? bulkMatchIDs.size : 0;
+  const totalQ = (lastBulkResult && lastBulkResult.totalQueries) || count;
+  const missCnt = (lastBulkResult && lastBulkResult.notFoundCount) || 0;
+
+  // 1) Topbar Bulk Search button + quick clear X
+  const topBtn = document.getElementById("btnTopBulkSearch");
+  const topClr = document.getElementById("btnTopBulkClear");
+  if (topBtn) {
+    topBtn.classList.toggle("bulk-active", active);
+    topBtn.textContent = active ? `🔎 Bulk (${count})` : "Bulk Search";
+  }
+  if (topClr) {
+    topClr.classList.toggle("hidden", !active);
+  }
+
+  // 2) Sticky Bulk Active Banner right above the table
+  const banner = document.getElementById("bulkActiveBanner");
+  const detail = document.getElementById("bulkBannerDetail");
+  const btnMiss = document.getElementById("btnBannerCopyMissing");
+  if (banner) {
+    banner.classList.toggle("hidden", !active);
+  }
+  if (detail && active) {
+    detail.textContent = `— Menampilkan ${count} dari ${totalQ} dicari${missCnt > 0 ? ` (${missCnt} tidak ditemukan)` : " (semua ketemu!)"}`;
+  }
+  if (btnMiss) {
+    btnMiss.classList.toggle("hidden", !(active && missCnt > 0));
+  }
+
+  // 3) Header pill
+  const pill = document.getElementById("bulkFilterPill");
+  if (pill) {
+    if (active) {
+      pill.textContent = `Bulk Search (${count} akun) ×`;
+      pill.classList.remove("hidden");
+    } else {
+      pill.classList.add("hidden");
+    }
+  }
+}
+
+async function runBulkSearch(autoApply = false) {
   const usernames = document.getElementById("bulkSearchInput").value.trim();
   if (!usernames) return toast("Tempel minimal 1 username untuk dicari.", true);
   const mode = document.querySelector('input[name="bulkMode"]:checked')?.value || "exact";
@@ -1026,9 +1203,24 @@ async function runBulkSearch() {
   document.getElementById("bulkTotalQ").textContent = lastBulkResult.totalQueries || 0;
   document.getElementById("bulkSearchResults").classList.remove("hidden");
 
+  const accById = new Map(latestAccounts.map((a) => [a.id, a]));
   const foundWrap = document.getElementById("bulkFoundWrap");
-  if ((lastBulkResult.matchedUsernames || []).length > 0) {
-    document.getElementById("bulkFoundBox").value = lastBulkResult.matchedUsernames.join("\n");
+  const foundList = document.getElementById("bulkFoundList");
+  const matchedIds = lastBulkResult.matchedIds || [];
+  if (matchedIds.length > 0) {
+    document.getElementById("bulkFoundBox").value = (lastBulkResult.matchedUsernames || []).join("\n");
+    if (foundList) {
+      foundList.innerHTML = matchedIds.map((id) => {
+        const a = accById.get(id);
+        if (!a) return "";
+        const stCls = a.statusLabel === "OFFLINE" ? "st-offline" : (a.statusLabel === "ONLINE WEB" ? "st-web" : `st-${a.status}`);
+        const grp = a.group ? `<span class="grp-tag">${escapeHtml(a.group)}</span>` : "";
+        return `<div class="bulk-found-item">
+          <span><b>${escapeHtml(a.username)}</b> ${grp}</span>
+          <span class="st-badge ${stCls}" style="font-size:11px">${escapeHtml(a.statusLabel || a.status.toUpperCase())}</span>
+        </div>`;
+      }).join("");
+    }
     foundWrap.classList.remove("hidden");
   } else {
     foundWrap.classList.add("hidden");
@@ -1042,14 +1234,15 @@ async function runBulkSearch() {
     missWrap.classList.add("hidden");
   }
   toast(`Bulk Search: ${lastBulkResult.matchedCount} ditemukan, ${lastBulkResult.notFoundCount} tidak ditemukan.`);
+  if (autoApply) {
+    applyBulkSearchFilter();
+  }
 }
 
 function applyBulkSearchFilter() {
   if (!lastBulkResult) return;
   bulkMatchIDs = new Set(lastBulkResult.matchedIds || []);
-  const pill = document.getElementById("bulkFilterPill");
-  pill.textContent = `Bulk Search (${bulkMatchIDs.size} akun) ×`;
-  pill.classList.remove("hidden");
+  syncBulkFilterUI();
   closeModal("modalBulkSearch");
   renderAccountsTable();
 }
@@ -1057,14 +1250,14 @@ function applyBulkSearchFilter() {
 function selectBulkMatched() {
   if (!lastBulkResult) return;
   (lastBulkResult.matchedIds || []).forEach((id) => selectedIDs.add(id));
+  updateSelectionBar();
   toast(`${(lastBulkResult.matchedIds || []).length} akun hasil pencarian dicentang.`);
   renderAccountsTable();
 }
 
 function clearBulkFilter() {
   bulkMatchIDs = null;
-  const pill = document.getElementById("bulkFilterPill");
-  if (pill) pill.classList.add("hidden");
+  syncBulkFilterUI();
   renderAccountsTable();
 }
 
@@ -1323,7 +1516,343 @@ async function actionRestartAdmin() {
   if (r.ok) toast(r.message || "Memulai ulang sebagai Administrator...");
 }
 
-// Auto-detect multi-line paste in topbar search box -> open Bulk Search & execute immediately
+// v2.7 Bulk Note, Replace Cookie & Dead Cookie Cleaner
+async function actionBulkEditNote() {
+  const ids = Array.from(selectedIDs);
+  if (ids.length === 0) return toast("Centang minimal 1 akun terlebih dahulu.", true);
+  const note = prompt(`Ubah catatan / label untuk ${ids.length} akun terpilih:`, "");
+  if (note === null) return;
+  const r = await api("/api/accounts/note-bulk", { ids, note });
+  if (r.ok) {
+    toast(`Catatan diperbarui untuk ${r.updated} akun.`);
+    pollStatus();
+  }
+}
+
+async function replaceAccountCookie(id, username) {
+  const cookie = prompt(`Ganti cookie .ROBLOSECURITY untuk akun "${username}" (Note & Grup tetap dipertahankan):`);
+  if (!cookie || !cookie.trim()) return;
+  const r = await api("/api/accounts/replace-cookie", { id, cookie: cookie.trim(), verify: true });
+  if (r.ok) {
+    toast(`Cookie untuk ${username} diperbarui & sedang diverifikasi...`);
+    pollStatus();
+  }
+}
+
+async function actionCleanDeadCookies() {
+  const deadCnt = latestAccounts.filter((a) => a.status === "dead").length;
+  if (deadCnt === 0) return toast("Tidak ada akun berstatus DEAD COOKIE.");
+  if (!confirm(`Hapus semua ${deadCnt} akun berstatus DEAD COOKIE? (Backup otomatis akan dibuat terlebih dahulu di folder backups/)`)) return;
+  const r = await api("/api/accounts/remove-dead", {});
+  if (r.ok) {
+    toast(`${r.removed} akun DEAD dihapus (snapshot backup tersimpan otomatis).`);
+    pollStatus();
+  }
+}
+
+// Rolling Auto-Backup Snapshots
+function renderBackupSnapshots() {
+  const box = document.getElementById("backupSnapList");
+  if (!box) return;
+  if (!latestBackups || latestBackups.length === 0) {
+    box.innerHTML = `<div class="muted" style="font-size:11.5px">Belum ada snapshot backup otomatis.</div>`;
+    return;
+  }
+  box.innerHTML = latestBackups.map((b) => {
+    const kb = Math.max(1, Math.round((b.sizeBytes || 0) / 1024));
+    return `<div class="snap-row">
+      <span title="${escapeHtml(b.name)}"><b>${escapeHtml(b.name)}</b> <span class="muted">(${kb} KB &bull; ${escapeHtml(b.createdAt)})</span></span>
+      <button class="btn-xs" onclick="actionRestoreSnapshot('${escapeJs(b.name)}')">Restore</button>
+    </div>`;
+  }).join("");
+}
+
+async function actionCreateSnapshot() {
+  const r = await api("/api/vault/backups/create", {});
+  if (r.ok) {
+    toast(`Snapshot backup dibuat: ${r.name}`);
+    pollStatus();
+  }
+}
+
+async function actionRestoreSnapshot(name) {
+  if (!confirm(`Restore snapshot "${name}"? Brankas sekarang akan di-backup dulu lalu dikunci agar kamu bisa membuka snapshot tersebut.`)) return;
+  const r = await api("/api/vault/backups/restore", { name });
+  if (r.ok) {
+    selectedIDs.clear();
+    clearBulkFilter();
+    closeModal("modalOptimizer");
+    updateLockOverlay(r.security || { unlocked: false, needsSetup: false });
+    toast("Snapshot dipulihkan! Masukkan kode enkripsi untuk membuka.");
+  }
+}
+
+// Multi-VPS Cluster Sync UI & Remote Actions
+function toggleClusterModeFields() {
+  const mode = document.getElementById("cfgClusterMode")?.value || "standalone";
+  document.getElementById("clusterHubFields")?.classList.toggle("hidden", mode !== "hub");
+  document.getElementById("clusterWorkerFields")?.classList.toggle("hidden", mode !== "worker");
+  document.getElementById("btnTestCluster")?.classList.toggle("hidden", mode !== "worker");
+}
+
+function renderClusterIndicators() {
+  const c = latestCluster || { mode: "standalone", nodes: [] };
+  const badge = document.getElementById("badgeCluster");
+  const stEl = document.getElementById("lblClusterStatus");
+  const nodes = c.nodes || [];
+
+  if (badge) {
+    if (c.mode === "hub") {
+      badge.textContent = `🌐 Hub (${c.onlineNodeCount || 0}/${nodes.length} VPS)`;
+      badge.className = (c.onlineNodeCount || 0) > 0 ? "mini-pill ok" : "mini-pill warn";
+    } else if (c.mode === "worker") {
+      badge.textContent = c.workerConnected ? `🌐 Worker: Connected` : `🌐 Worker: Offline`;
+      badge.className = c.workerConnected ? "mini-pill ok" : "mini-pill warn";
+    } else {
+      badge.textContent = "🌐 Lokal";
+      badge.className = "mini-pill muted";
+    }
+  }
+
+  if (stEl) {
+    if (c.mode === "hub") {
+      stEl.textContent = `Master Hub aktif (${c.nodeName}) • Bind ${c.bindAddr || "127.0.0.1"} • ${c.onlineNodeCount || 0} dari ${nodes.length} VPS online.`;
+    } else if (c.mode === "worker") {
+      stEl.textContent = c.workerConnected
+        ? `Terhubung ke Hub (${c.hubUrl}) • Sync terakhir: ${c.workerLastSync || "-"}`
+        : `Belum terhubung ke Hub: ${c.workerLastError || "menunggu sync..."}`;
+    } else {
+      stEl.textContent = "Status: Standalone (Lokal) — pilih Master Hub atau Worker Node untuk menghubungkan banyak VPS/PC.";
+    }
+  }
+}
+
+function renderNodeStrip() {
+  const c = latestCluster || { mode: "standalone", nodes: [] };
+  const nodes = c.nodes || [];
+  const bar = document.getElementById("nodeStripBar");
+  const tabs = document.getElementById("nodeTabs");
+  const hint = document.getElementById("nodeSyncHint");
+  const rCtrl = document.getElementById("remoteCtrlBar");
+  if (!bar || !tabs) return;
+
+  const showStrip = c.mode === "hub" || nodes.length > 0 || c.mode === "worker";
+  bar.classList.toggle("hidden", !showStrip);
+  if (!showStrip) {
+    activeNodeFilter = "__local__";
+    if (rCtrl) rCtrl.classList.add("hidden");
+    return;
+  }
+
+  // Fallback if selected remote node was removed
+  if (activeNodeFilter !== "__local__" && activeNodeFilter !== "__all_nodes__") {
+    if (!nodes.some((n) => n.nodeName === activeNodeFilter)) {
+      activeNodeFilter = "__local__";
+    }
+  }
+
+  const localRun = latestAccounts.filter((a) => a.status === "running" || a.status === "sleep").length;
+  const pills = [];
+  pills.push(`<button class="node-pill ${activeNodeFilter === "__local__" ? "active" : ""}" onclick="selectNodeFilter('__local__')">
+    <span class="node-dot"></span>
+    <span>🖥 ${escapeHtml(c.nodeName || "Lokal")}</span>
+    <span class="grp-cnt">${latestAccounts.length}</span>
+    ${localRun > 0 ? `<span class="grp-run">${localRun}▶</span>` : ""}
+  </button>`);
+
+  if (nodes.length > 0) {
+    const totalAll = latestAccounts.length + (c.totalRemoteAccounts || 0);
+    pills.push(`<button class="node-pill ${activeNodeFilter === "__all_nodes__" ? "active" : ""}" onclick="selectNodeFilter('__all_nodes__')">
+      <span>🌐 Semua Mesin</span>
+      <span class="grp-cnt">${totalAll}</span>
+    </button>`);
+  }
+
+  nodes.forEach((n) => {
+    const run = (n.accountCounts && ((n.accountCounts.running || 0) + (n.accountCounts.sleep || 0))) || 0;
+    const isAct = activeNodeFilter === n.nodeName;
+    pills.push(`<button class="node-pill ${isAct ? "active" : ""} ${!n.online ? "offline" : ""}" onclick="selectNodeFilter('${escapeJs(n.nodeName)}')" title="CPU ${(n.cpuPercent || 0).toFixed(0)}% • RAM ${(n.ramUsedGB || 0).toFixed(1)}/${(n.ramTotalGB || 0).toFixed(0)} GB • Terakhir: ${n.lastSeen}">
+      <span class="node-dot ${!n.online ? "off" : ""}"></span>
+      <span>${escapeHtml(n.nodeName)}</span>
+      <span class="grp-cnt">${(n.accounts || []).length}</span>
+      ${n.online ? (run > 0 ? `<span class="grp-run">${run}▶</span>` : `<span class="muted">${(n.cpuPercent || 0).toFixed(0)}%</span>`) : `<span style="color:#f87171">OFFLINE</span>`}
+    </button>`);
+  });
+
+  tabs.innerHTML = pills.join("");
+
+  if (hint) {
+    if (c.mode === "worker") {
+      hint.textContent = c.workerConnected ? `Sync Hub OK (${c.workerLastSync})` : `Worker belum konek Hub`;
+    } else if (c.mode === "hub") {
+      hint.textContent = `Master Hub • ${c.onlineNodeCount || 0}/${nodes.length} VPS Online`;
+    } else {
+      hint.textContent = "";
+    }
+  }
+
+  // Show Remote VPS Control Bar when inspecting a specific remote VPS
+  if (rCtrl) {
+    const activeRemote = nodes.find((n) => n.nodeName === activeNodeFilter);
+    if (activeRemote) {
+      rCtrl.classList.remove("hidden");
+      const title = document.getElementById("remoteCtrlTitle");
+      if (title) {
+        title.textContent = `🌐 Remote VPS: ${activeRemote.nodeName} (${activeRemote.online ? "ONLINE" : "OFFLINE"} • CPU ${(activeRemote.cpuPercent || 0).toFixed(0)}% • RAM ${(activeRemote.ramUsedGB || 0).toFixed(1)}/${(activeRemote.ramTotalGB || 0).toFixed(0)} GB • Commit ${(activeRemote.commitLoadPct || 0).toFixed(0)}%)`;
+      }
+    } else {
+      rCtrl.classList.add("hidden");
+    }
+  }
+}
+
+function selectNodeFilter(nodeKey) {
+  activeNodeFilter = nodeKey;
+  renderNodeStrip();
+  renderAccountsTable();
+}
+
+async function actionGenerateClusterSecret() {
+  const mode = document.getElementById("cfgClusterMode").value;
+  const nodeName = document.getElementById("cfgClusterNodeName").value.trim();
+  const bindAddr = document.getElementById("cfgClusterBindAddr").value;
+  const hubUrl = document.getElementById("cfgClusterHubUrl").value.trim();
+  const r = await api("/api/cluster/config", { mode, nodeName, bindAddr, hubUrl, generateSecret: true });
+  if (r.ok && r.secret) {
+    document.getElementById("cfgClusterSecret").value = r.secret;
+    toast("Cluster Secret baru dibuat! Salin token ini ke semua VPS Worker.");
+    pollStatus();
+  }
+}
+
+function copyClusterSecret() {
+  const val = document.getElementById("cfgClusterSecret")?.value.trim();
+  if (!val) return toast("Token secret masih kosong.", true);
+  navigator.clipboard.writeText(val).then(() => toast("Cluster Secret disalin ke clipboard."));
+}
+
+async function saveClusterConfig() {
+  const mode = document.getElementById("cfgClusterMode").value;
+  const nodeName = document.getElementById("cfgClusterNodeName").value.trim();
+  const bindAddr = document.getElementById("cfgClusterBindAddr").value;
+  const hubUrl = document.getElementById("cfgClusterHubUrl").value.trim();
+  const secret = document.getElementById("cfgClusterSecret").value.trim();
+  const r = await api("/api/cluster/config", { mode, nodeName, bindAddr, hubUrl, secret });
+  if (r.ok) {
+    if (r.secret) document.getElementById("cfgClusterSecret").value = r.secret;
+    toast(r.needsRestart ? "Pengaturan Hub (0.0.0.0) disimpan! Restart HLMANAGER 1x agar membuka listener jaringan Cluster." : "Pengaturan Multi-VPS Cluster disimpan!");
+    pollStatus();
+  }
+}
+
+async function actionTestCluster() {
+  const r = await api("/api/cluster/test", {});
+  if (r.ok) {
+    toast("Berhasil terhubung & mengirim status ke Master Hub!");
+    pollStatus();
+  }
+}
+
+async function sendRemoteCmd(action) {
+  if (activeNodeFilter === "__local__" || activeNodeFilter === "__all_nodes__") return;
+  if (action === "close_all" && !confirm(`Tutup semua Roblox di VPS "${activeNodeFilter}"?`)) return;
+  const r = await api("/api/cluster/command", { nodeName: activeNodeFilter, action });
+  if (r.ok) toast(`Perintah "${action}" dikirim ke VPS ${activeNodeFilter} (eksekusi dalam ~4 dtk).`);
+}
+
+async function remoteLaunchAccount(nodeName, accountId) {
+  const placeId = document.getElementById("placeIdInput").value.trim();
+  const jobOrPriv = document.getElementById("jobIdInput").value.trim();
+  if (!placeId) return toast("Isi Place ID game di bar bawah terlebih dahulu!", true);
+  const payload = { nodeName, action: "launch", accountIds: [accountId], placeId };
+  if (jobOrPriv.includes("privateServerLinkCode") || jobOrPriv.includes("linkCode")) {
+    payload.privateCode = jobOrPriv;
+  } else {
+    payload.jobId = jobOrPriv;
+  }
+  const r = await api("/api/cluster/command", payload);
+  if (r.ok) toast(`Perintah Remote Launch dikirim ke VPS ${nodeName}!`);
+}
+
+async function remoteClosePid(nodeName, pid) {
+  const r = await api("/api/cluster/command", { nodeName, action: "close_pid", pid });
+  if (r.ok) toast(`Perintah Remote Tutup PID ${pid} dikirim ke VPS ${nodeName}.`);
+}
+
+async function actionRemoveCurrentRemoteNode() {
+  if (activeNodeFilter === "__local__" || activeNodeFilter === "__all_nodes__") return;
+  if (!confirm(`Hapus node "${activeNodeFilter}" dari daftar Master Hub?`)) return;
+  const r = await api("/api/cluster/remove-node", { nodeName: activeNodeFilter });
+  if (r.ok) {
+    activeNodeFilter = "__local__";
+    toast("Node dihapus dari daftar.");
+    pollStatus();
+  }
+}
+
+// Seamless Updater & Discord Webhook Handlers
+async function actionCheckUpdate() {
+  const token = document.getElementById("cfgGhToken")?.value.trim() || "";
+  const out = document.getElementById("lblUpdateResult");
+  if (out) out.textContent = "Memeriksa rilis terbaru di GitHub...";
+  const r = await api("/api/system/check-update", { token });
+  if (!r.ok) {
+    if (out) out.textContent = r.error || "Gagal memeriksa update.";
+    return;
+  }
+  if (out) {
+    out.innerHTML = r.updateAvailable
+      ? `🎉 Versi baru tersedia: <b>v${escapeHtml(r.latestVersion)}</b> (sekarang v${escapeHtml(r.currentVersion)}) — <a href="${escapeHtml(r.releaseUrl)}" target="_blank" style="color:#38bdf8">Unduh di GitHub</a>`
+      : `✅ Kamu sudah memakai versi terbaru (<b>v${escapeHtml(r.currentVersion)}</b>).`;
+  }
+}
+
+function triggerOfflineUpdateFile() {
+  const inp = document.getElementById("offlineUpdateFile");
+  if (!inp) return;
+  inp.value = "";
+  inp.click();
+}
+
+async function handleOfflineUpdateFile(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  if (!confirm(`Terapkan update dari "${file.name}"? Brankas akan di-backup otomatis lalu HLMANAGER restart mulus tanpa menutup Roblox.`)) {
+    input.value = "";
+    return;
+  }
+  try {
+    toast("Mengunggah & menyiapkan update otomatis...");
+    const resp = await fetch("/api/system/apply-update", { method: "POST", body: file });
+    const data = await resp.json();
+    if (data.ok) {
+      toast(data.message || "Update sedang diterapkan, halaman akan memuat ulang otomatis...");
+      setTimeout(() => location.reload(), 3500);
+    } else {
+      toast(data.error || "Gagal menerapkan update.", true);
+    }
+  } catch (e) {
+    toast("Gagal update offline: " + e.message, true);
+  } finally {
+    input.value = "";
+  }
+}
+
+async function saveNotifyConfig() {
+  const discordWebhookUrl = document.getElementById("cfgDiscordWebhook")?.value.trim() || "";
+  const notifyOnDeadCookie = !!document.getElementById("cfgNotifyDead")?.checked;
+  const notifyOnNodeOffline = !!document.getElementById("cfgNotifyNodeOff")?.checked;
+  const r = await api("/api/notify/config", { discordWebhookUrl, notifyOnDeadCookie, notifyOnNodeOffline });
+  if (r.ok) toast("Pengaturan Webhook Notifikasi disimpan.");
+}
+
+async function testNotifyWebhook() {
+  const webhookUrl = document.getElementById("cfgDiscordWebhook")?.value.trim() || "";
+  const r = await api("/api/notify/test", { webhookUrl });
+  if (r.ok) toast("Pesan tes berhasil dikirim ke Discord Webhook!");
+}
+
+// Auto-detect multi-line paste in topbar search box -> open Bulk Search & apply filter immediately
 const singleSearchEl = document.getElementById("searchInput");
 if (singleSearchEl) {
   singleSearchEl.addEventListener("paste", (e) => {
@@ -1335,11 +1864,41 @@ if (singleSearchEl) {
       const bulkBox = document.getElementById("bulkSearchInput");
       if (bulkBox) {
         bulkBox.value = pasted.trim();
-        runBulkSearch();
+        updateBulkQueryCounter();
+        runBulkSearch(true);
       }
     }
   });
 }
+
+// Keyboard shortcuts: Ctrl+F (Single Search), Ctrl+Shift+F (Bulk Search), Ctrl+L (Lock), Esc (Close modal / Clear Bulk filter)
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    openBulkSearchModal();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    const s = document.getElementById("searchInput");
+    if (s) { s.focus(); s.select(); }
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
+    e.preventDefault();
+    if (latestSecurity && latestSecurity.unlocked) actionLockVault();
+    return;
+  }
+  if (e.key === "Escape") {
+    const openModals = Array.from(document.querySelectorAll(".modal-overlay:not(.hidden)"));
+    if (openModals.length > 0) {
+      openModals.forEach((m) => m.classList.add("hidden"));
+    } else if (bulkMatchIDs !== null) {
+      clearBulkFilter();
+      toast("Filter Bulk Search dihapus.");
+    }
+  }
+});
 
 pollStatus();
 setInterval(pollStatus, 1500);

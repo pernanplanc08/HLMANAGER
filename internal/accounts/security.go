@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -248,6 +249,123 @@ func (v *Vault) Lock() {
 	v.groups = nil
 }
 
+// BackupSnapshot describes one rolling encrypted backup file inside backups/.
+type BackupSnapshot struct {
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"sizeBytes"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// BackupDir returns the rolling backups directory (.\backups\ in portable mode, or <appDir>\backups).
+func (v *Vault) BackupDir() string {
+	v.mu.Lock()
+	encPath := v.encPath
+	portable := v.isPortable
+	v.mu.Unlock()
+	appDir := filepath.Dir(encPath)
+	if portable && strings.EqualFold(filepath.Base(appDir), "data") {
+		return filepath.Join(filepath.Dir(appDir), "backups")
+	}
+	return filepath.Join(appDir, "backups")
+}
+
+// CreateRollingBackup copies the current encrypted vault.enc.json into backups/ and prunes to keep latest 10.
+func (v *Vault) CreateRollingBackup(reason string) (string, error) {
+	raw, err := v.ReadEncryptedBackup()
+	if err != nil {
+		return "", err
+	}
+	bDir := v.BackupDir()
+	if err := os.MkdirAll(bDir, 0o755); err != nil {
+		return "", err
+	}
+	cleanReason := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '-'
+	}, strings.TrimSpace(reason))
+	if cleanReason == "" {
+		cleanReason = "auto"
+	}
+	fname := fmt.Sprintf("vault-%s-%s.enc.json", time.Now().Format("20060102-150405"), cleanReason)
+	full := filepath.Join(bDir, fname)
+	if err := os.WriteFile(full, raw, 0o600); err != nil {
+		return "", err
+	}
+
+	// Prune older snapshots keeping latest 10
+	entries, err := os.ReadDir(bDir)
+	if err == nil {
+		type fItem struct {
+			name string
+			mod  time.Time
+		}
+		var snaps []fItem
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".enc.json") {
+				continue
+			}
+			if info, ierr := e.Info(); ierr == nil {
+				snaps = append(snaps, fItem{name: e.Name(), mod: info.ModTime()})
+			}
+		}
+		sort.Slice(snaps, func(i, j int) bool { return snaps[i].mod.After(snaps[j].mod) })
+		for i := 10; i < len(snaps); i++ {
+			_ = os.Remove(filepath.Join(bDir, snaps[i].name))
+		}
+	}
+	return fname, nil
+}
+
+// ListRollingBackups lists encrypted rolling backup snapshots newest-first.
+func (v *Vault) ListRollingBackups() []BackupSnapshot {
+	bDir := v.BackupDir()
+	entries, err := os.ReadDir(bDir)
+	if err != nil {
+		return []BackupSnapshot{}
+	}
+	type snapSort struct {
+		snap BackupSnapshot
+		mod  time.Time
+	}
+	var list []snapSort
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".enc.json") {
+			continue
+		}
+		if info, ierr := e.Info(); ierr == nil {
+			list = append(list, snapSort{
+				snap: BackupSnapshot{
+					Name:      e.Name(),
+					SizeBytes: info.Size(),
+					CreatedAt: info.ModTime().Format("2006-01-02 15:04:05"),
+				},
+				mod: info.ModTime(),
+			})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].mod.After(list[j].mod) })
+	out := make([]BackupSnapshot, 0, len(list))
+	for _, item := range list {
+		out = append(out, item.snap)
+	}
+	return out
+}
+
+// RestoreRollingBackup restores a named snapshot from backups/ safely (rejects path traversal).
+func (v *Vault) RestoreRollingBackup(name string) error {
+	clean := filepath.Base(strings.TrimSpace(name))
+	if clean == "" || clean != name || !strings.HasSuffix(clean, ".enc.json") {
+		return fmt.Errorf("nama file snapshot tidak valid")
+	}
+	raw, err := os.ReadFile(filepath.Join(v.BackupDir(), clean))
+	if err != nil {
+		return fmt.Errorf("gagal membaca snapshot %s: %v", clean, err)
+	}
+	return v.RestoreEncryptedBackup(raw)
+}
+
 // ReadEncryptedBackup returns the raw encrypted vault.enc.json bytes for safe offline backup.
 func (v *Vault) ReadEncryptedBackup() ([]byte, error) {
 	v.mu.Lock()
@@ -285,6 +403,8 @@ func (v *Vault) RestoreEncryptedBackup(raw []byte) error {
 	if err != nil || len(ct) < 16 {
 		return fmt.Errorf("ciphertext backup tidak valid")
 	}
+
+	_, _ = v.CreateRollingBackup("before-restore")
 
 	v.mu.Lock()
 	encPath := v.encPath

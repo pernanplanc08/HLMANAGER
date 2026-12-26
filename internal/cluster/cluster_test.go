@@ -1,0 +1,105 @@
+package cluster
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"roscale64/internal/accounts"
+	"roscale64/internal/config"
+	"roscale64/internal/mutex"
+	"roscale64/internal/notify"
+	"roscale64/internal/optimizer"
+)
+
+func TestHubWorkerZeroCookieSyncAndRemoteCommand(t *testing.T) {
+	secret := GenerateSecret()
+
+	// Setup Master Hub
+	hubDir := t.TempDir()
+	hubStore := config.NewStore(hubDir)
+	_ = hubStore.Update(func(c *config.Config) {
+		c.ClusterMode = "hub"
+		c.ClusterNodeName = "PC-Master"
+		c.ClusterSecret = secret
+	})
+	hubEng := optimizer.NewEngine(hubStore)
+	hubVault := accounts.NewVault(hubDir, hubStore, hubEng, mutex.NewHolder())
+	hubMgr := NewManager(hubStore, hubEng, hubVault, notify.New(hubStore))
+
+	// Expose Hub heartbeat endpoint on httptest server
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hubMgr.ValidateAuth(r.Header.Get("Authorization")) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(HeartbeatResponse{OK: false, Error: "unauthorized"})
+			return
+		}
+		var payload HeartbeatPayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		res := hubMgr.HandleHeartbeat(payload, r.RemoteAddr)
+		_ = json.NewEncoder(w).Encode(res)
+	}))
+	defer hubSrv.Close()
+
+	// Setup Worker VPS
+	wkDir := t.TempDir()
+	wkStore := config.NewStore(wkDir)
+	_ = wkStore.Update(func(c *config.Config) {
+		c.ClusterMode = "worker"
+		c.ClusterNodeName = "VPS-SG-01"
+		c.ClusterHubURL = hubSrv.URL
+		c.ClusterSecret = secret
+	})
+	wkEng := optimizer.NewEngine(wkStore)
+	wkVault := accounts.NewVault(wkDir, wkStore, wkEng, mutex.NewHolder())
+	if _, err := wkVault.SetupPasscode("PinVPS99"); err != nil {
+		t.Fatal(err)
+	}
+	wkVault.ImportCookies("vps_user_1:pw:_|WARNING:-DO-NOT-SHARE-THIS.--SECRET_COOKIE_DO_NOT_LEAK_01234567890123456789", "Farm SG", "SG-Team", false)
+	wkMgr := NewManager(wkStore, wkEng, wkVault, notify.New(wkStore))
+
+	// 1) Worker pushes heartbeat to Hub
+	if err := wkMgr.TestWorkerConnection(); err != nil {
+		t.Fatalf("worker heartbeat failed: %v", err)
+	}
+
+	snap := hubMgr.Snapshot()
+	if snap.OnlineNodeCount != 1 || len(snap.Nodes) != 1 || snap.Nodes[0].NodeName != "VPS-SG-01" {
+		t.Fatalf("unexpected hub snapshot: %+v", snap)
+	}
+	if len(snap.Nodes[0].Accounts) != 1 || snap.Nodes[0].Accounts[0].Username != "vps_user_1" {
+		t.Fatalf("expected vps_user_1 synced to hub, got %+v", snap.Nodes[0].Accounts)
+	}
+
+	// Verify Zero-Cookie invariant: JSON of NodeStatus contains NO cookie string!
+	rawSnap, _ := json.Marshal(snap)
+	if contains := string(rawSnap); len(contains) > 0 && (containsSecret(contains, "SECRET_COOKIE_DO_NOT_LEAK") || containsSecret(contains, "WARNING:-DO-NOT-SHARE")) {
+		t.Fatalf("SECURITY VIOLATION: cookie leaked in cluster heartbeat snapshot!")
+	}
+
+	// 2) Master Hub queues a remote command (autorejoin_on) -> Worker executes it on next heartbeat!
+	if err := hubMgr.QueueCommand("VPS-SG-01", RemoteCommand{Action: "autorejoin_on"}); err != nil {
+		t.Fatalf("QueueCommand failed: %v", err)
+	}
+	if err := wkMgr.TestWorkerConnection(); err != nil {
+		t.Fatalf("second worker heartbeat failed: %v", err)
+	}
+	if !wkStore.Get().AutoRejoinEnabled {
+		t.Fatalf("expected worker to execute remote command autorejoin_on")
+	}
+}
+
+func containsSecret(haystack, needle string) bool {
+	return len(needle) > 0 && len(haystack) >= len(needle) && (func() bool {
+		for i := 0; i+len(needle) <= len(haystack); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	})()
+}

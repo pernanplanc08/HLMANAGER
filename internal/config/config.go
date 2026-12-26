@@ -47,9 +47,31 @@ type Config struct {
 	TelemetryFolder   string `json:"telemetryFolder"`
 	AutoLockMinutes   int    `json:"autoLockMinutes"`   // 0 = disabled
 	AutoRejoinEnabled bool   `json:"autoRejoinEnabled"` // Opt-in auto-relaunch on unexpected crash/disconnect
+
+	// Multi-VPS / Multi-PC Cluster Sync (Zero-Cookie Network)
+	ClusterMode     string `json:"clusterMode"`     // "standalone", "hub", "worker"
+	ClusterNodeName string `json:"clusterNodeName"` // Friendly machine name (e.g. PC-Utama, VPS-SG-01)
+	ClusterHubURL   string `json:"clusterHubUrl"`   // Worker -> Hub URL (e.g. http://100.x.y.z:17964)
+	ClusterBindAddr string `json:"clusterBindAddr"` // Hub bind: "127.0.0.1" or "0.0.0.0" (non-cluster routes stay localhost-only!)
+	ClusterSecret   string `json:"clusterSecret"`   // Shared Bearer token for Hub <-> Worker auth
+
+	// Optional Webhook Notifications (Discord / compatible)
+	DiscordWebhookURL   string `json:"discordWebhookUrl"`
+	NotifyOnDeadCookie  bool   `json:"notifyOnDeadCookie"`
+	NotifyOnDisconnect  bool   `json:"notifyOnDisconnect"`
+	NotifyOnNodeOffline bool   `json:"notifyOnNodeOffline"`
+	NotifyOnHighRam     bool   `json:"notifyOnHighRam"`
+
+	// Optional GitHub Releases Update Checker
+	UpdateGitHubRepo  string `json:"updateGitHubRepo"`
+	UpdateGitHubToken string `json:"updateGitHubToken,omitempty"`
 }
 
 func Default() Config {
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "PC-Lokal"
+	}
 	return Config{
 		Port:               17964,
 		Preset:             "low_end",
@@ -73,16 +95,22 @@ func Default() Config {
 		GraphicsAPI:        "d3d11",
 		HoldMutexOnStartup: true,
 
-		RAMFolder:      "",
-		RAMHost:        "127.0.0.1",
-		RAMPort:        7963,
-		RAMPassword:    "",
-		WaveDelaySec:   8,
-		WaveMaxCpuPct:  85,
-		WaveMaxRamPct:  92,
-		WaveBatchSize:  1,
-		DefaultPlaceID: "",
-		DefaultJobID:   "",
+		RAMFolder:         "",
+		RAMHost:           "127.0.0.1",
+		RAMPort:           7963,
+		RAMPassword:       "",
+		WaveDelaySec:      8,
+		WaveMaxCpuPct:     85,
+		WaveMaxRamPct:     92,
+		WaveBatchSize:     1,
+		DefaultPlaceID:    "",
+		DefaultJobID:      "",
+		ClusterMode:       "standalone",
+		ClusterNodeName:   host,
+		ClusterBindAddr:   "127.0.0.1",
+		UpdateGitHubRepo:  "pernanplanc08/HLMANAGER",
+		NotifyOnDeadCookie:  true,
+		NotifyOnNodeOffline: true,
 	}
 }
 
