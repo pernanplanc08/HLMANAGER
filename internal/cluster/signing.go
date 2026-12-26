@@ -1,10 +1,13 @@
 package cluster
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strconv"
@@ -60,6 +63,62 @@ func GenerateNonce() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// deriveRelayKey derives a 32-byte AES-256 key from clusterSecret, matching Cloud Hub Node.js byte-for-byte.
+func deriveRelayKey(secret string) [32]byte {
+	return sha256.Sum256([]byte("hlm-cookie-relay-v1:" + strings.TrimSpace(secret)))
+}
+
+// EncryptSecretPayload encrypts sensitive ephemeral relay text using AES-256-GCM (layout: base64(nonce12 || ct || tag16)).
+func EncryptSecretPayload(secret, plaintext string) (string, error) {
+	if strings.TrimSpace(secret) == "" {
+		return "", fmt.Errorf("cluster secret kosong")
+	}
+	key := deriveRelayKey(secret)
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
+	return base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// DecryptSecretPayload decrypts an AES-256-GCM base64(nonce12 || ct || tag16) payload from Cloud Hub / Master Hub.
+func DecryptSecretPayload(secret, b64 string) (string, error) {
+	if strings.TrimSpace(secret) == "" {
+		return "", fmt.Errorf("cluster secret kosong")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil {
+		return "", fmt.Errorf("payload terenkripsi tidak valid: %w", err)
+	}
+	key := deriveRelayKey(secret)
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	ns := gcm.NonceSize()
+	if len(raw) < ns+gcm.Overhead() {
+		return "", fmt.Errorf("payload terenkripsi terlalu pendek")
+	}
+	plain, err := gcm.Open(nil, raw[:ns], raw[ns:], nil)
+	if err != nil {
+		return "", fmt.Errorf("gagal dekripsi payload (Cluster Secret tidak cocok atau data rusak)")
+	}
+	return string(plain), nil
 }
 
 // SignRequest computes HMAC-SHA256(secret, "<ts>\n<nonce>\n<sha256(body)>").
@@ -127,6 +186,14 @@ func commandCanonicalPayload(cmd RemoteCommand) string {
 	}
 	if cmd.Group != "" || cmd.Note != "" {
 		parts = append(parts, cmd.Group, cmd.Note)
+	}
+	if cmd.EncryptedCookies != "" {
+		sum := sha256.Sum256([]byte(cmd.EncryptedCookies))
+		verifyFlag := "0"
+		if cmd.Verify {
+			verifyFlag = "1"
+		}
+		parts = append(parts, hex.EncodeToString(sum[:]), verifyFlag)
 	}
 	return strings.Join(parts, "|")
 }

@@ -42,7 +42,7 @@ type HeartbeatPayload struct {
 // RemoteCommand is queued by Master Hub and executed by the target Worker VPS on its next heartbeat.
 type RemoteCommand struct {
 	ID                 string   `json:"id"`
-	Action             string   `json:"action"` // "launch", "close_pid", "close_all", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off", "arrange_windows", "restart_account", "remote_update", "set_group", "set_note", "remove_dead", "sync_vault"
+	Action             string   `json:"action"` // "launch", "close_pid", "close_all", "close_stuck", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off", "arrange_windows", "restart_account", "remote_update", "set_group", "set_note", "remove_dead", "remove_accounts", "import_cookies", "replace_cookie", "sync_vault"
 	AccountIDs         []string `json:"accountIds,omitempty"`
 	PlaceID            string   `json:"placeId,omitempty"`
 	JobID              string   `json:"jobId,omitempty"`
@@ -51,6 +51,8 @@ type RemoteCommand struct {
 	Note               string   `json:"note,omitempty"`
 	PID                uint32   `json:"pid,omitempty"`
 	EncryptedVaultJSON string   `json:"encryptedVaultJson,omitempty"` // Ciphertext-only vault.enc.json for E2E Vault Sync
+	EncryptedCookies   string   `json:"encryptedCookies,omitempty"`   // Ephemeral AES-256-GCM encrypted cookie batch (never persisted on Hub)
+	Verify             bool     `json:"verify,omitempty"`
 	CreatedAt          string   `json:"createdAt"`
 	IssuedAt           int64    `json:"issuedAt,omitempty"`
 	Nonce              string   `json:"nonce,omitempty"`
@@ -790,6 +792,47 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 		}
 		n := m.vault.RemoveDeadCookies()
 		m.engine.Log("warn", "Remote Hapus Dead Cookie selesai (%d akun dihapus, backup otomatis tersimpan).", n)
+	case "remove_accounts":
+		if !m.vault.IsUnlocked() {
+			m.engine.Log("warn", "Remote Hapus Akun diabaikan: brankas di node ini masih terkunci.")
+			return
+		}
+		if len(cmd.AccountIDs) == 0 {
+			return
+		}
+		n := m.vault.RemoveIDs(cmd.AccountIDs)
+		m.engine.Log("warn", "Remote Hapus Akun selesai (%d akun dihapus dari brankas lokal, backup otomatis tersimpan).", n)
+	case "import_cookies":
+		if !m.vault.IsUnlocked() {
+			m.engine.Log("warn", "Remote Tambah Cookie diabaikan: brankas di node ini masih terkunci.")
+			return
+		}
+		if strings.TrimSpace(cmd.EncryptedCookies) == "" {
+			return
+		}
+		plain, err := DecryptSecretPayload(m.store.Get().ClusterSecret, cmd.EncryptedCookies)
+		if err != nil {
+			m.engine.Log("error", "Remote Tambah Cookie ditolak: %v", err)
+			return
+		}
+		res := m.vault.ImportCookies(plain, cmd.Note, cmd.Group, cmd.Verify)
+		m.engine.Log("info", "Remote Tambah Cookie selesai: +%d akun ditambahkan, %d diperbarui, %d tidak valid (grup=%q).", res.Added, res.Updated, res.Invalid, cmd.Group)
+	case "replace_cookie":
+		if !m.vault.IsUnlocked() {
+			m.engine.Log("warn", "Remote Ganti Cookie diabaikan: brankas di node ini masih terkunci.")
+			return
+		}
+		if len(cmd.AccountIDs) != 1 || strings.TrimSpace(cmd.EncryptedCookies) == "" {
+			return
+		}
+		plain, err := DecryptSecretPayload(m.store.Get().ClusterSecret, cmd.EncryptedCookies)
+		if err != nil {
+			m.engine.Log("error", "Remote Ganti Cookie ditolak: %v", err)
+			return
+		}
+		if err := m.vault.ReplaceCookie(cmd.AccountIDs[0], plain, cmd.Verify); err != nil {
+			m.engine.Log("error", "Remote Ganti Cookie gagal: %v", err)
+		}
 	case "sync_vault":
 		if strings.TrimSpace(cmd.EncryptedVaultJSON) == "" {
 			return
