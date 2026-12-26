@@ -368,8 +368,8 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 		if logRes.ServerJobID != "" && (out.ServerJobID == "" || pid > 0) {
 			out.ServerJobID = logRes.ServerJobID
 		}
-		// Attach log error if PID is alive, OR if it's a recent ban/kick/reconnect while not currently confirmed back in-game
-		if logRes.LastError != "" && (pid > 0 || (out.PresenceType != 2 && time.Since(logRes.UpdatedAt) <= 25*time.Minute)) {
+		// Never flag disconnect/kick/ban while Roblox Presence API confirms the account is actively In-Game!
+		if logRes.LastError != "" && out.PresenceType != 2 && (pid > 0 || time.Since(logRes.UpdatedAt) <= 25*time.Minute) {
 			out.LogError = logRes.LastError
 			out.LogErrorCode = logRes.ErrorCode
 			out.LogErrorKind = logRes.ErrorKind
@@ -915,10 +915,10 @@ var (
 	reLogPlaceOnly   = regexp.MustCompile(`(?i)(?:"placeId"\s*:\s*|placeid\s*[=:]\s*)(\d{5,20})`)
 	reLogUserID      = regexp.MustCompile(`(?i)(?:"userId"\s*:\s*|userid\s*[=:]\s*|user_id\s*[=:]\s*)(\d{5,15})`)
 	reLogUsername    = regexp.MustCompile(`(?i)"(?:userName|username)"\s*:\s*"([A-Za-z0-9_]{3,24})"`)
-	reLogErrorCode   = regexp.MustCompile(`(?i)(?:Error\s*(?:Code)?|errorCode|rCode|returnCode|statusCode|รหัสข้อผิดพลาด)\s*[:=\s]?\s*(600|601|602|266|267|268|272|273|274|277|278|279|291|292|524|529|773)\b`)
+	reLogErrorCode   = regexp.MustCompile(`(?i)(?:Error\s*Code\s*[:=]|ErrorPrompt[^\r\n]*?\bcode\s*[:=]|GuiService[^\r\n]*?errorCode\s*[:=]|\[FLog::Error\][^\r\n]*?ErrorCode\s*[:=]|รหัสข้อผิดพลาด\s*[:=])\s*(600|601|602|266|267|268|272|273|274|277|278|279|291|292|524|529|773)\b`)
 	reLogBanPhrase   = regexp.MustCompile(`(?i)(You were banned from this experience|banned from this experience|avoid an enforcement action|Account Deleted|คุณถูกแบนโดยประสบการณ์นี้)`)
-	reLogKickPhrase  = regexp.MustCompile(`(?i)(You were kicked(?:\s+from this (?:game|experience))?|Same account launched)`)
-	reLogDiscPhrase  = regexp.MustCompile(`(?i)(Connection lost|Lost connection to the game server|Disconnected from game|Client:Disconnect|Failed to connect to the Game)`)
+	reLogKickPhrase  = regexp.MustCompile(`(?i)(You were kicked from this (?:game|experience)|Same account launched (?:game|experience))`)
+	reLogDiscPhrase  = regexp.MustCompile(`(?i)(Lost connection to the game server|Please check your internet connection and try again|Disconnected from game|Failed to connect to the Game)`)
 	reLogErrorDetail = regexp.MustCompile(`(?i)(?:KickMessage|ErrorMessage|message|reason)\s*[:=]\s*"?([^"\r\n]{4,100})`)
 )
 

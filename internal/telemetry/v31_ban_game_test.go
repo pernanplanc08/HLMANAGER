@@ -126,3 +126,47 @@ func TestPlaceNameResolverAndSelfPresenceFallback(t *testing.T) {
 	got := mgr.Get("", 2, 0)
 	t.Fatalf("expected resolved GameName 'Fisch [UPD]', got %+v", fmt.Sprintf("%+v", got))
 }
+
+func TestNoFalsePositiveReconnectOnNormalLogsOrActiveInGame(t *testing.T) {
+	// 1) Normal Roblox runtime log containing Client:Disconnect & VoiceChat Connection lost must NOT flag 277!
+	normalLog := `
+2026-12-26T10:00:01Z Joining game '11111111-2222-3333-4444-555555555555' place 16732694052
+2026-12-26T10:05:12Z [FLog::VoiceChat] Connection lost to voice relay, reconnecting...
+2026-12-26T10:08:44Z [FLog::Network] Client:Disconnect signal cleanup complete
+2026-12-26T10:09:10Z [FLog::Http] statusCode: 277 internal metric
+`
+	res := parseRobloxLogContent(normalLog)
+	if res.LastError != "" || res.ErrorCode != "" {
+		t.Fatalf("normal Roblox log falsely triggered error: %+v", res)
+	}
+
+	// 2) Even if a real disconnect error exists in log, PresenceType == 2 (confirmed In-Game) must NOT report it!
+	store := config.NewStore(t.TempDir())
+	mgr := NewManager(store)
+	mgr.mu.Lock()
+	mgr.byUserID[42] = &AccountTelemetry{UserID: 42, PresenceType: 2, LastLocation: "Raycity RB"}
+	mgr.logByPID[9001] = &LogScanResult{
+		PID:       9001,
+		UserID:    42,
+		LastError: "RECONNECT (277)",
+		ErrorCode: "277",
+		ErrorKind: "reconnect",
+		UpdatedAt: time.Now(),
+	}
+	mgr.mu.Unlock()
+
+	live := mgr.Get("", 42, 9001)
+	if live == nil || live.LogError != "" {
+		t.Fatalf("expected no LogError while PresenceType == 2 (In-Game), got %+v", live)
+	}
+
+	// 3) Once Presence drops to 0 (Offline), the real disconnect error IS surfaced!
+	mgr.mu.Lock()
+	mgr.byUserID[42].PresenceType = 0
+	mgr.mu.Unlock()
+
+	offline := mgr.Get("", 42, 9001)
+	if offline == nil || offline.LogError != "RECONNECT (277)" {
+		t.Fatalf("expected RECONNECT (277) once PresenceType drops to 0, got %+v", offline)
+	}
+}
