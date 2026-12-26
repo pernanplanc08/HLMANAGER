@@ -199,6 +199,13 @@ func commandCanonicalPayload(cmd RemoteCommand) string {
 		sum := sha256.Sum256([]byte(cmd.OptimizerJSON))
 		parts = append(parts, hex.EncodeToString(sum[:]))
 	}
+	if cmd.AutoLaunch || cmd.LaunchDelaySec > 0 {
+		alFlag := "0"
+		if cmd.AutoLaunch {
+			alFlag = "1"
+		}
+		parts = append(parts, alFlag, strconv.Itoa(cmd.LaunchDelaySec))
+	}
 	return strings.Join(parts, "|")
 }
 

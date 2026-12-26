@@ -99,7 +99,8 @@ type Config struct {
 	RelaunchDelayMode       string `json:"relaunchDelayMode,omitempty"`       // "fixed" or "random" delay between clients
 	RelaunchDelayMinSec     int    `json:"relaunchDelayMinSec,omitempty"`     // Fixed delay or random min seconds per client (default 10)
 	RelaunchDelayMaxSec     int    `json:"relaunchDelayMaxSec,omitempty"`     // Random max seconds per client (default 30)
-	AutoCloseBannedEnabled  bool   `json:"autoCloseBannedEnabled,omitempty"`  // Opt-in: auto-close Roblox window if Error 600 (Banned) is detected
+	AutoCloseBannedEnabled  bool   `json:"autoCloseBannedEnabled,omitempty"`  // Opt-in: auto-close Roblox window if Confirmed Banned (3/3) is detected
+	AutoVerifySuspectBan    bool   `json:"autoVerifySuspectBan"`              // Default true: auto-verify SUSPECT BAN (1/3 -> 2/3 -> 3/3) via 2 staggered relaunches before confirming ban
 	AutoStartWindows        bool   `json:"autoStartWindows,omitempty"`        // Opt-in: auto-start HLMANAGER on Windows login (HKCU Run)
 }
 
@@ -157,6 +158,7 @@ func Default() Config {
 		RelaunchDelayMode:   "random",
 		RelaunchDelayMinSec: 10,
 		RelaunchDelayMaxSec: 30,
+		AutoVerifySuspectBan: true,
 	}
 }
 

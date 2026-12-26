@@ -37,13 +37,14 @@ type OptimizerSummary struct {
 	RelaunchDelayMinSec     int    `json:"relaunchDelayMinSec"`
 	RelaunchDelayMaxSec     int    `json:"relaunchDelayMaxSec"`
 	AutoCloseBannedEnabled  bool   `json:"autoCloseBannedEnabled"`
-	StuckWatchdogEnabled   bool   `json:"stuckWatchdogEnabled"`
-	StuckFpsZeroMin        int    `json:"stuckFpsZeroMin"`
-	StuckRateZeroMin       int    `json:"stuckRateZeroMin"`
-	AutoStartWindows       bool   `json:"autoStartWindows"`
-	FpsCap                 int    `json:"fpsCap"`
-	TelemetryProfile       string `json:"telemetryProfile,omitempty"`
-	TelemetryCurrencyKey   string `json:"telemetryCurrencyKey,omitempty"`
+	AutoVerifySuspectBan    bool   `json:"autoVerifySuspectBan"`
+	StuckWatchdogEnabled    bool   `json:"stuckWatchdogEnabled"`
+	StuckFpsZeroMin         int    `json:"stuckFpsZeroMin"`
+	StuckRateZeroMin        int    `json:"stuckRateZeroMin"`
+	AutoStartWindows        bool   `json:"autoStartWindows"`
+	FpsCap                  int    `json:"fpsCap"`
+	TelemetryProfile        string `json:"telemetryProfile,omitempty"`
+	TelemetryCurrencyKey    string `json:"telemetryCurrencyKey,omitempty"`
 }
 
 // HeartbeatPayload is sent from Worker VPS -> Master Hub every 4s.
@@ -69,7 +70,7 @@ type HeartbeatPayload struct {
 // RemoteCommand is queued by Master Hub and executed by the target Worker VPS on its next heartbeat.
 type RemoteCommand struct {
 	ID                 string   `json:"id"`
-	Action             string   `json:"action"` // "launch", "close_pid", "close_all", "close_stuck", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off", "arrange_windows", "restart_account", "remote_update", "set_group", "set_note", "remove_dead", "remove_accounts", "import_cookies", "replace_cookie", "set_optimizer", "fetch_roblox_log", "sync_vault"
+	Action             string   `json:"action"` // "launch", "close_pid", "close_all", "close_stuck", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off", "arrange_windows", "restart_account", "remote_update", "set_group", "set_note", "remove_dead", "remove_accounts", "import_cookies", "replace_cookie", "verify_stock_batch", "set_optimizer", "fetch_roblox_log", "capture_screen", "sync_vault"
 	AccountIDs         []string `json:"accountIds,omitempty"`
 	PlaceID            string   `json:"placeId,omitempty"`
 	JobID              string   `json:"jobId,omitempty"`
@@ -80,7 +81,9 @@ type RemoteCommand struct {
 	EncryptedVaultJSON string   `json:"encryptedVaultJson,omitempty"` // Ciphertext-only vault.enc.json for E2E Vault Sync
 	EncryptedCookies   string   `json:"encryptedCookies,omitempty"`   // Ephemeral AES-256-GCM encrypted cookie batch (never persisted on Hub)
 	Verify             bool     `json:"verify,omitempty"`
-	OptimizerJSON      string   `json:"optimizerJson,omitempty"` // JSON patch for remote set_optimizer command
+	AutoLaunch         bool     `json:"autoLaunch,omitempty"`     // Opt-in: automatically launch account after replace_cookie
+	LaunchDelaySec     int      `json:"launchDelaySec,omitempty"` // Seconds to wait before auto-launching after replace_cookie
+	OptimizerJSON      string   `json:"optimizerJson,omitempty"`  // JSON patch for remote set_optimizer command
 	CreatedAt          string   `json:"createdAt"`
 	IssuedAt           int64    `json:"issuedAt,omitempty"`
 	Nonce              string   `json:"nonce,omitempty"`
@@ -583,7 +586,8 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 			RelaunchDelayMinSec:     cfg.RelaunchDelayMinSec,
 			RelaunchDelayMaxSec:     cfg.RelaunchDelayMaxSec,
 			AutoCloseBannedEnabled:  cfg.AutoCloseBannedEnabled,
-			StuckWatchdogEnabled:   cfg.StuckWatchdogEnabled,
+			AutoVerifySuspectBan:    cfg.AutoVerifySuspectBan,
+			StuckWatchdogEnabled:    cfg.StuckWatchdogEnabled,
 			StuckFpsZeroMin:        cfg.StuckFpsZeroMin,
 			StuckRateZeroMin:       cfg.StuckRateZeroMin,
 			AutoStartWindows:       cfg.AutoStartWindows,
@@ -891,18 +895,71 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			m.engine.Log("error", "Remote Ganti Cookie ditolak: %v", err)
 			return
 		}
-		if err := m.vault.ReplaceCookie(cmd.AccountIDs[0], plain, cmd.Verify); err != nil {
-			m.engine.Log("error", "Remote Ganti Cookie gagal: %v", err)
+		accID := cmd.AccountIDs[0]
+		go func(c RemoteCommand, cookiePlain string) {
+			res, rerr := m.vault.ReplaceCookieWithOptions(accID, cookiePlain, c.Verify, c.Note)
+			if rerr != nil {
+				m.engine.Log("error", "Remote Ganti Cookie gagal: %v", rerr)
+				return
+			}
+			if !c.AutoLaunch {
+				return
+			}
+			targetPlace := strings.TrimSpace(c.PlaceID)
+			if targetPlace == "" {
+				targetPlace = strings.TrimSpace(res.OldPlaceID)
+			}
+			if targetPlace == "" {
+				targetPlace = strings.TrimSpace(m.store.Get().DefaultPlaceID)
+			}
+			if targetPlace == "" {
+				m.engine.Log("warn", "Auto-Launch setelah Ganti Stok dilewati untuk slot %s: Place ID game tidak tersedia.", accID)
+				return
+			}
+			delaySec := c.LaunchDelaySec
+			if delaySec < 0 {
+				delaySec = 0
+			}
+			if delaySec > 300 {
+				delaySec = 300
+			}
+			if delaySec > 0 {
+				m.engine.Log("info", "Ganti Stok + Auto-Launch: menunggu %d detik sebelum meluncurkan slot %s ke Place %s...", delaySec, accID, targetPlace)
+				time.Sleep(time.Duration(delaySec) * time.Second)
+			}
+			// Wait gracefully if another wave is momentarily running (e.g. concurrent bulk stock replace)
+			deadline := time.Now().Add(90 * time.Second)
+			for m.vault.GetWaveStatus().Running && time.Now().Before(deadline) {
+				time.Sleep(2 * time.Second)
+			}
+			if err := m.vault.StartDirectWave(accounts.DirectWaveRequest{
+				AccountIDs:  []string{accID},
+				PlaceID:     targetPlace,
+				JobID:       c.JobID,
+				PrivateCode: c.PrivateCode,
+			}); err != nil {
+				m.engine.Log("warn", "Auto-Launch setelah Ganti Stok gagal untuk slot %s: %v", accID, err)
+			}
+		}(cmd, plain)
+	case "verify_stock_batch":
+		if strings.TrimSpace(cmd.EncryptedCookies) == "" {
+			return
 		}
+		plain, err := DecryptSecretPayload(m.store.Get().ClusterSecret, cmd.EncryptedCookies)
+		if err != nil {
+			m.engine.Log("error", "Remote Cek Stok ditolak: %v", err)
+			return
+		}
+		go m.pushStockVerifyReply(plain)
 	case "set_optimizer":
 		if strings.TrimSpace(cmd.OptimizerJSON) == "" {
 			return
 		}
 		var patch struct {
-			Preset                 *string `json:"preset,omitempty"`
-			AutoTrimEnabled        *bool   `json:"autoTrimEnabled,omitempty"`
-			AutoTrimSec            *int    `json:"autoTrimSec,omitempty"`
-			LeakThresholdMB        *int    `json:"leakThresholdMB,omitempty"`
+			Preset                  *string `json:"preset,omitempty"`
+			AutoTrimEnabled         *bool   `json:"autoTrimEnabled,omitempty"`
+			AutoTrimSec             *int    `json:"autoTrimSec,omitempty"`
+			LeakThresholdMB         *int    `json:"leakThresholdMB,omitempty"`
 			AutoRecycleOnLeak       *bool   `json:"autoRecycleOnLeak,omitempty"`
 			ScheduledRecycleHours   *int    `json:"scheduledRecycleHours,omitempty"`
 			ScheduledRecycleMinutes *int    `json:"scheduledRecycleMinutes,omitempty"`
@@ -910,6 +967,7 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			RelaunchDelayMinSec     *int    `json:"relaunchDelayMinSec,omitempty"`
 			RelaunchDelayMaxSec     *int    `json:"relaunchDelayMaxSec,omitempty"`
 			AutoCloseBannedEnabled  *bool   `json:"autoCloseBannedEnabled,omitempty"`
+			AutoVerifySuspectBan    *bool   `json:"autoVerifySuspectBan,omitempty"`
 			StuckWatchdogEnabled    *bool   `json:"stuckWatchdogEnabled,omitempty"`
 			StuckFpsZeroMin         *int    `json:"stuckFpsZeroMin,omitempty"`
 			StuckRateZeroMin        *int    `json:"stuckRateZeroMin,omitempty"`
@@ -963,6 +1021,9 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			if patch.AutoCloseBannedEnabled != nil {
 				c.AutoCloseBannedEnabled = *patch.AutoCloseBannedEnabled
 			}
+			if patch.AutoVerifySuspectBan != nil {
+				c.AutoVerifySuspectBan = *patch.AutoVerifySuspectBan
+			}
 			if patch.StuckWatchdogEnabled != nil {
 				c.StuckWatchdogEnabled = *patch.StuckWatchdogEnabled
 			}
@@ -997,8 +1058,8 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 		go func() {
 			n, _ := m.engine.ApplyAll()
 			cur := m.store.Get()
-			m.engine.Log("info", "Remote Set Optimizer diterapkan (%d client): Preset=%s, AutoTrim=%v (%dd), Leak=%dMB, Relaunch=%dm (jeda %s %d-%dd), StuckWD=%v, AutoStart=%v.",
-				n, cur.Preset, cur.AutoTrimEnabled, cur.AutoTrimSec, cur.LeakThresholdMB, accounts.EffectiveRecycleMinutes(cur), cur.RelaunchDelayMode, cur.RelaunchDelayMinSec, cur.RelaunchDelayMaxSec, cur.StuckWatchdogEnabled, cur.AutoStartWindows)
+			m.engine.Log("info", "Remote Set Optimizer diterapkan (%d client): Preset=%s, AutoTrim=%v (%dd), Leak=%dMB, Relaunch=%dm (jeda %s %d-%dd), VerifyBan3x=%v, StuckWD=%v, AutoStart=%v.",
+				n, cur.Preset, cur.AutoTrimEnabled, cur.AutoTrimSec, cur.LeakThresholdMB, accounts.EffectiveRecycleMinutes(cur), cur.RelaunchDelayMode, cur.RelaunchDelayMinSec, cur.RelaunchDelayMaxSec, cur.AutoVerifySuspectBan, cur.StuckWatchdogEnabled, cur.AutoStartWindows)
 		}()
 	case "fetch_roblox_log":
 		m.mu.RLock()
@@ -1296,4 +1357,103 @@ func (m *Manager) pushScreenshotReply(accID string, pid uint32) {
 	_ = resp.Body.Close()
 }
 
+// pushStockVerifyReply checks a decrypted batch of Cloud Stock cookies against Roblox API from
+// the local VPS IP (preventing Cloud Run rate-limits) and posts ONLY non-sensitive results
+// (id, valid, username, userId, error) back to Cloud Hub via HMAC-SHA256.
+func (m *Manager) pushStockVerifyReply(batchJSON string) {
+	var batch struct {
+		BatchID string `json:"batchId"`
+		Items   []struct {
+			ID     string `json:"id"`
+			Cookie string `json:"cookie"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(batchJSON), &batch); err != nil || len(batch.Items) == 0 {
+		m.engine.Log("warn", "Cek Stok Cloud: payload batch tidak valid atau kosong.")
+		return
+	}
+	if len(batch.Items) > 60 {
+		batch.Items = batch.Items[:60]
+	}
 
+	m.engine.Log("info", "Cek Stok Cloud: memeriksa %d cookie cadangan via Roblox API...", len(batch.Items))
+	type verifyItemResult struct {
+		ID       string `json:"id"`
+		Valid    bool   `json:"valid"`
+		Username string `json:"username,omitempty"`
+		UserID   int64  `json:"userId,omitempty"`
+		Error    string `json:"error,omitempty"`
+	}
+	results := make([]verifyItemResult, 0, len(batch.Items))
+	validCnt, deadCnt := 0, 0
+	for i, it := range batch.Items {
+		if i > 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
+		ok, uname, uid, errMsg := m.vault.CheckRawCookie(it.Cookie)
+		if ok {
+			validCnt++
+		} else if strings.Contains(errMsg, "401") || strings.Contains(strings.ToLower(errMsg), "tidak valid") {
+			deadCnt++
+		}
+		results = append(results, verifyItemResult{
+			ID:       it.ID,
+			Valid:    ok,
+			Username: uname,
+			UserID:   uid,
+			Error:    errMsg,
+		})
+	}
+
+	m.mu.RLock()
+	activeURL := m.activeHubURL
+	m.mu.RUnlock()
+	cfg := m.store.Get()
+	hubURL := strings.TrimRight(strings.TrimSpace(activeURL), "/")
+	if hubURL == "" {
+		hubURL = strings.TrimRight(strings.TrimSpace(cfg.ClusterHubURL), "/")
+	}
+	secret := strings.TrimSpace(cfg.ClusterSecret)
+	if hubURL == "" || secret == "" {
+		return
+	}
+	nodeName := strings.TrimSpace(cfg.ClusterNodeName)
+	if nodeName == "" {
+		nodeName = "Worker-Node"
+	}
+
+	reply := struct {
+		BatchID  string             `json:"batchId"`
+		NodeName string             `json:"nodeName"`
+		Results  []verifyItemResult `json:"results"`
+	}{
+		BatchID:  batch.BatchID,
+		NodeName: nodeName,
+		Results:  results,
+	}
+	body, err := json.Marshal(reply)
+	if err != nil {
+		return
+	}
+	ts := time.Now().Unix()
+	nonce := GenerateNonce()
+	sig := SignRequest(secret, ts, nonce, body)
+
+	req, err := http.NewRequest(http.MethodPost, hubURL+"/api/cluster/stock-verify-reply", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set(HeaderTimestamp, fmt.Sprintf("%d", ts))
+	req.Header.Set(HeaderNonce, nonce)
+	req.Header.Set(HeaderSignature, sig)
+
+	resp, err := m.getWorkerClient(cfg.ClusterHubCertSHA256).Do(req)
+	if err != nil {
+		m.engine.Log("warn", "Cek Stok Cloud gagal mengirim hasil ke Hub: %v", err)
+		return
+	}
+	_ = resp.Body.Close()
+	m.engine.Log("info", "Cek Stok Cloud selesai: %d valid, %d mati (dikirim ke Cloud Hub).", validCnt, deadCnt)
+}

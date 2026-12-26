@@ -59,13 +59,16 @@ type AccountTelemetry struct {
 	LogErrorCode      string `json:"logErrorCode,omitempty"`
 	LogErrorKind      string `json:"logErrorKind,omitempty"`   // "banned", "kicked", "reconnect"
 	LogErrorReason    string `json:"logErrorReason,omitempty"` // Short extracted reason
+	LogErrorSig       string `json:"-"`                        // Unique log file + error code signature for strike deduplication
+	LiveHealthy       bool   `json:"-"`                        // True when fresh Lua telemetry (FPS > 0, <= 45s) confirms active in-game session
 
 	// Internal rolling calculation state (not serialized)
-	startCurrency float64
-	hasStartCurr  bool
-	startTime     time.Time
-	fpsSum        float64
-	fpsSamples    int
+	startCurrency    float64
+	hasStartCurr     bool
+	startTime        time.Time
+	lastLiveIngestAt time.Time
+	fpsSum           float64
+	fpsSamples       int
 }
 
 // IngestPayload is the flexible JSON payload accepted by POST /api/telemetry.
@@ -375,6 +378,9 @@ func (m *Manager) Ingest(p IngestPayload, source string) AccountTelemetry {
 
 	t.Source = source
 	t.UpdatedAt = time.Now().Format("15:04:05")
+	if source == "api" {
+		t.lastLiveIngestAt = time.Now()
+	}
 
 	if strings.TrimSpace(p.Description) != "" {
 		t.Description = strings.TrimSpace(p.Description)
@@ -482,7 +488,15 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 
 	var logRes *LogScanResult
 	if pid > 0 {
-		logRes = m.logByPID[pid]
+		if cand := m.logByPID[pid]; cand != nil {
+			// Guard against cross-account log mismatch during simultaneous multi-client launches:
+			// reject PID-mapped log if its UserID or Username explicitly belongs to another account.
+			uidMismatch := userID > 0 && cand.UserID > 0 && cand.UserID != userID
+			nameMismatch := key != "" && cand.Username != "" && !strings.EqualFold(cand.Username, key)
+			if !uidMismatch && !nameMismatch {
+				logRes = cand
+			}
+		}
 	}
 	if logRes == nil && userID > 0 {
 		if lr := m.logByUserID[userID]; lr != nil && time.Since(lr.UpdatedAt) <= 30*time.Minute {
@@ -503,6 +517,9 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 	if base != nil {
 		out = *base
 	}
+	liveIngestFresh := !out.lastLiveIngestAt.IsZero() && time.Since(out.lastLiveIngestAt) <= 45*time.Second && out.FPS > 0
+	out.LiveHealthy = liveIngestFresh
+
 	if logRes != nil {
 		if logRes.PlaceID != "" && (out.PlaceID == "" || pid > 0) {
 			out.PlaceID = logRes.PlaceID
@@ -510,12 +527,13 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 		if logRes.ServerJobID != "" && (out.ServerJobID == "" || pid > 0) {
 			out.ServerJobID = logRes.ServerJobID
 		}
-		// Never flag disconnect/kick/ban while Roblox Presence API confirms the account is actively In-Game!
-		if logRes.LastError != "" && out.PresenceType != 2 && (pid > 0 || time.Since(logRes.UpdatedAt) <= 25*time.Minute) {
+		// Never flag disconnect/kick/ban while Roblox Presence API confirms In-Game OR live Lua telemetry (FPS > 0) is active!
+		if logRes.LastError != "" && out.PresenceType != 2 && !liveIngestFresh && (pid > 0 || time.Since(logRes.UpdatedAt) <= 25*time.Minute) {
 			out.LogError = logRes.LastError
 			out.LogErrorCode = logRes.ErrorCode
 			out.LogErrorKind = logRes.ErrorKind
 			out.LogErrorReason = logRes.ErrorReason
+			out.LogErrorSig = filepath.Base(logRes.LogPath) + "|" + logRes.ErrorCode
 		}
 	}
 
@@ -540,6 +558,21 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 	}
 
 	return &out
+}
+
+// ClearAccountLogCache removes cached log error entries for an account (used on cookie replace or fresh relaunch).
+func (m *Manager) ClearAccountLogCache(username string, userID int64, pid uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pid > 0 {
+		delete(m.logByPID, pid)
+	}
+	if userID > 0 {
+		delete(m.logByUserID, userID)
+	}
+	if key := strings.ToLower(strings.TrimSpace(username)); key != "" {
+		delete(m.logByUsername, key)
+	}
 }
 
 // GetRawLogTail returns the sanitized last maxLines lines from the matched Roblox log file for a PID or account.
@@ -1127,8 +1160,9 @@ var (
 	reLogUserID      = regexp.MustCompile(`(?i)(?:authenticatedUserId|user_?id)["']?\s*(?:[:=]|%3D)\s*["']?(\d{5,15})`)
 	reLogUsername    = regexp.MustCompile(`(?i)"(?:userName|username)"\s*:\s*"([A-Za-z0-9_]{3,24})"`)
 	reLogErrorCode   = regexp.MustCompile(`(?i)(?:Error\s*Code\s*[:=]|ErrorPrompt[^\r\n]*?\bcode\s*[:=]|GuiService[^\r\n]*?errorCode\s*[:=]|\[FLog::Error\][^\r\n]*?ErrorCode\s*[:=]|รหัสข้อผิดพลาด\s*[:=])\s*(600|601|602|266|267|268|272|273|274|277|278|279|291|292|524|529|773)\b`)
-	reLogBan600Any   = regexp.MustCompile(`(?i)(?:errorCode|Error\s*Code|returnCode|joinError)\s*[:=\s]?\s*(600|601|602)\b`)
-	reLogGameJoinBan = regexp.MustCompile(`(?i)(?:"status"\s*:\s*12\b[^\r\n]{0,220}(?:ban|moderat|600|cheat)|(?:GameJoin|JoinError|JoinScript)[^\r\n]{0,220}(?:"status"\s*:\s*12|600|banned|moderat))`)
+	reLogBan600Any   = regexp.MustCompile(`(?i)\b(?:errorCode|Error\s*Code|returnCode|joinError)\s*[:=]\s*"?(600|601|602)\b`)
+	reLogGameJoinBan = regexp.MustCompile(`(?i)(?:"status"\s*:\s*12\b[^\r\n]{0,220}(?:ban|moderat|cheat)|(?:GameJoin|JoinError|JoinScript)[^\r\n]{0,220}(?:"status"\s*:\s*12\b|\b(?:errorCode|returnCode|joinError)\s*[:=]\s*60[012]\b|you were banned|banned (?:by|from) this experience|moderation message))`)
+	reLogCode600Tok  = regexp.MustCompile(`(?i)(?:error\s*code\s*[:=]?\s*60[012]\b|\(60[012]\)|\bcode\s*[:=]?\s*60[012]\b)`)
 	reLogFLogDisc    = regexp.MustCompile(`(?i)\[FLog::Network\]\s*(?:Client has been disconnected with reason|Lost connection with reason)\s*:\s*([^\r\n]+)`)
 	reLogFsmErr      = regexp.MustCompile(`(?i)Session Transition FSM:\s*Error Occurred`)
 	reLogBanPhrase   = regexp.MustCompile(`(?i)(You were banned (?:by|from) this experience|banned (?:by|from) this experience|avoid an enforcement action|Account Deleted|คุณถูกแบนโดยประสบการณ์นี้)`)
@@ -1177,7 +1211,7 @@ func classifyDisconnectReasonText(reason string) (code, kind, label, cleanReason
 	}
 	low := strings.ToLower(cleanReason)
 	switch {
-	case strings.Contains(low, "banned") || strings.Contains(low, "enforcement action") || strings.Contains(low, "moderation message") || strings.Contains(low, "600") || strings.Contains(low, "คุณถูกแบน"):
+	case strings.Contains(low, "banned") || strings.Contains(low, "enforcement action") || strings.Contains(low, "moderation message") || reLogCode600Tok.MatchString(cleanReason) || strings.Contains(low, "คุณถูกแบน"):
 		if mm := reLogModMsg.FindStringSubmatch(cleanReason); len(mm) >= 2 {
 			cleanReason = strings.TrimSpace(mm[1])
 		} else if strings.Contains(low, "enforcement action") {
@@ -1244,7 +1278,7 @@ func parseRobloxLogContent(content string) *LogScanResult {
 	}
 	if idxs := reLogBan600Any.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
 		last := idxs[len(idxs)-1]
-		if last[0] >= lastErrIdx || errKind != "banned" {
+		if last[0] > lastJoinIdx && (last[0] >= lastErrIdx || (lastErrIdx-last[0] <= 512 && errKind != "banned")) {
 			if last[0] > lastErrIdx {
 				lastErrIdx = last[0]
 			}
@@ -1254,7 +1288,7 @@ func parseRobloxLogContent(content string) *LogScanResult {
 	}
 	if idxs := reLogGameJoinBan.FindAllStringIndex(content, -1); len(idxs) > 0 {
 		last := idxs[len(idxs)-1]
-		if last[0] >= lastErrIdx || errKind != "banned" {
+		if last[0] > lastJoinIdx && (last[0] >= lastErrIdx || (lastErrIdx-last[0] <= 512 && errKind != "banned")) {
 			if last[0] > lastErrIdx {
 				lastErrIdx = last[0]
 			}
@@ -1268,7 +1302,7 @@ func parseRobloxLogContent(content string) *LogScanResult {
 	}
 	if idxs := reLogBanPhrase.FindAllStringSubmatchIndex(content, -1); len(idxs) > 0 {
 		last := idxs[len(idxs)-1]
-		if last[0] >= lastErrIdx || errKind != "banned" {
+		if last[0] > lastJoinIdx && (last[0] >= lastErrIdx || (lastErrIdx-last[0] <= 512 && errKind != "banned")) {
 			if last[0] > lastErrIdx {
 				lastErrIdx = last[0]
 			}

@@ -47,17 +47,56 @@ type AccountRecord struct {
 	AddedAt     string `json:"addedAt"`
 }
 
+// QuarantineRecord preserves replaced/banned/dead accounts inside the encrypted local vault so they are never permanently lost.
+type QuarantineRecord struct {
+	ID            string `json:"id"`
+	OriginalID    string `json:"originalId,omitempty"`
+	Username      string `json:"username"`
+	DisplayName   string `json:"displayName,omitempty"`
+	UserID        int64  `json:"userId,omitempty"`
+	Group         string `json:"group,omitempty"`
+	Note          string `json:"note,omitempty"`
+	CookiePlain   string `json:"cookiePlain,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	PlaceID       string `json:"placeId,omitempty"`
+	QuarantinedAt string `json:"quarantinedAt"`
+}
+
+// ReplaceCookieResult returns non-sensitive metadata about the archived previous account after ReplaceCookieWithOptions.
+type ReplaceCookieResult struct {
+	OldUsername string
+	OldUserID   int64
+	OldPlaceID  string
+	OldPID      uint32
+	OldReason   string
+	Quarantined bool
+}
+
+type banStrikeState struct {
+	Strikes        int
+	LastLogSig     string
+	LastReason     string
+	LastErrorLabel string
+	LastErrorCode  string
+	LastPlaceID    string
+	NextVerifyAt   time.Time
+	VerifiedCount  int
+	UpdatedAt      time.Time
+}
+
 // AccountView combines stored account info with live Roblox process & game telemetry.
 type AccountView struct {
-	ID          string                      `json:"id"`
-	Username    string                      `json:"username"`
-	DisplayName string                      `json:"displayName,omitempty"`
-	UserID      int64                       `json:"userId,omitempty"`
-	Group       string                      `json:"group,omitempty"`
-	Note        string                      `json:"note,omitempty"`
-	Status       string                      `json:"status"` // "active", "running", "sleep", "warning", "dead"
+	ID           string                      `json:"id"`
+	Username     string                      `json:"username"`
+	DisplayName  string                      `json:"displayName,omitempty"`
+	UserID       int64                       `json:"userId,omitempty"`
+	Group        string                      `json:"group,omitempty"`
+	Note         string                      `json:"note,omitempty"`
+	Status       string                      `json:"status"` // "active", "running", "sleep", "suspect_ban", "banned", "warning", "dead"
 	StatusLabel  string                      `json:"statusLabel"`
 	LaunchSource string                      `json:"launchSource,omitempty"` // "HLM" or "Volt"
+	BanStrikes   int                         `json:"banStrikes,omitempty"`   // 1..3 consecutive ban detections across distinct sessions
+	BanConfirmed bool                        `json:"banConfirmed,omitempty"` // true once Strikes >= 3 (Confirmed Banned 3/3)
 	LastChecked  string                      `json:"lastChecked,omitempty"`
 	LastError    string                      `json:"lastError,omitempty"`
 	PID          uint32                      `json:"pid,omitempty"`
@@ -75,13 +114,14 @@ type AccountView struct {
 }
 
 type SummaryCounts struct {
-	Total   int `json:"total"`
-	Active  int `json:"active"`
-	Running int `json:"running"`
-	Sleep   int `json:"sleep"`
-	Warning int `json:"warning"`
-	Banned  int `json:"banned"`
-	Dead    int `json:"dead"`
+	Total      int `json:"total"`
+	Active     int `json:"active"`
+	Running    int `json:"running"`
+	Sleep      int `json:"sleep"`
+	Warning    int `json:"warning"`
+	SuspectBan int `json:"suspectBan,omitempty"`
+	Banned     int `json:"banned"`
+	Dead       int `json:"dead"`
 }
 
 type DirectWaveStatus struct {
@@ -125,21 +165,23 @@ type Vault struct {
 	notifier   *notify.Notifier
 	http       *http.Client
 
-	mu             sync.Mutex
-	isPortable     bool
-	cryptoSess     *vaultcrypto.DerivedSession
-	failedAttempts int
-	backoffUntil   time.Time
-	lastActivity   time.Time
-	records        []AccountRecord
-	groups         []GroupRecord
-	bindings           map[string]*runtimeBinding // accountID -> bound PID + persistent rejoin target
-	lastTargets        map[string]DirectWaveRequest
-	disconnectedAt     map[string]time.Time
-	stuckSince         map[string]time.Time
-	rateZeroSince      map[string]time.Time
-	lastRateCurr       map[string]float64
-	rejoinHistory      map[string][]time.Time
+	mu                    sync.Mutex
+	isPortable            bool
+	cryptoSess            *vaultcrypto.DerivedSession
+	failedAttempts        int
+	backoffUntil          time.Time
+	lastActivity          time.Time
+	records               []AccountRecord
+	groups                []GroupRecord
+	quarantine            []QuarantineRecord
+	bindings              map[string]*runtimeBinding // accountID -> bound PID + persistent rejoin target
+	lastTargets           map[string]DirectWaveRequest
+	banStrikes            map[string]*banStrikeState // accountID -> 1/3 -> 2/3 -> 3/3 strike state
+	disconnectedAt        map[string]time.Time
+	stuckSince            map[string]time.Time
+	rateZeroSince         map[string]time.Time
+	lastRateCurr          map[string]float64
+	rejoinHistory         map[string][]time.Time
 	lastRejoinAt          map[string]time.Time
 	lastGlobalRejoinAt    time.Time
 	nextGlobalRejoinAfter time.Time
@@ -170,6 +212,7 @@ func NewVault(appDir string, store *config.Store, engine *optimizer.Engine, hold
 		http:               &http.Client{Timeout: 12 * time.Second},
 		bindings:           make(map[string]*runtimeBinding),
 		lastTargets:        make(map[string]DirectWaveRequest),
+		banStrikes:         make(map[string]*banStrikeState),
 		disconnectedAt:     make(map[string]time.Time),
 		stuckSince:         make(map[string]time.Time),
 		rateZeroSince:      make(map[string]time.Time),
@@ -539,44 +582,206 @@ func (v *Vault) UpdateNotesBulk(ids []string, note string) int {
 
 // ReplaceCookie updates a single account's .ROBLOSECURITY cookie while preserving its Group, Note, and ID.
 func (v *Vault) ReplaceCookie(id, rawCookie string, verify bool) error {
-	cookie, _ := NormalizeCookie(rawCookie)
+	_, err := v.ReplaceCookieWithOptions(id, rawCookie, verify, "Diganti manual")
+	return err
+}
+
+// ReplaceCookieWithOptions archives the previous account into the encrypted local Quarantine list,
+// closes any running Roblox process bound to this slot, replaces the cookie cleanly (resetting stale
+// UserID/ban strikes/log cache), and optionally verifies the new cookie synchronously via Roblox API.
+func (v *Vault) ReplaceCookieWithOptions(id, rawCookie string, verify bool, reason string) (ReplaceCookieResult, error) {
+	var res ReplaceCookieResult
+	cookie, hintUser := NormalizeCookie(rawCookie)
 	if len(cookie) < 40 {
-		return fmt.Errorf("format cookie .ROBLOSECURITY tidak valid / terlalu pendek")
+		return res, fmt.Errorf("format cookie .ROBLOSECURITY tidak valid / terlalu pendek")
 	}
 	_, _ = v.CreateRollingBackup("before-replace-cookie")
 
 	v.mu.Lock()
 	if v.cryptoSess == nil {
 		v.mu.Unlock()
-		return fmt.Errorf("brankas terkunci")
+		return res, fmt.Errorf("brankas terkunci")
 	}
-	found := false
+	idx := -1
 	for i := range v.records {
 		if v.records[i].ID == id {
-			v.records[i].CookiePlain = cookie
-			v.records[i].CookieEnc = ""
-			v.records[i].CookieHash = hashCookie(cookie)
-			v.records[i].BaseStatus = "unchecked"
-			v.records[i].LastError = ""
-			found = true
+			idx = i
 			break
 		}
 	}
-	if !found {
+	if idx < 0 {
 		v.mu.Unlock()
-		return fmt.Errorf("akun tidak ditemukan")
+		return res, fmt.Errorf("akun tidak ditemukan")
 	}
+
+	old := v.records[idx]
+	res.OldUsername = old.Username
+	res.OldUserID = old.UserID
+
+	if b, ok := v.bindings[id]; ok {
+		res.OldPID = b.PID
+		res.OldPlaceID = b.PlaceID
+		delete(v.bindings, id)
+		v.saveBindingsLocked()
+	}
+	if res.OldPlaceID == "" {
+		if lt, ok := v.lastTargets[id]; ok && lt.PlaceID != "" {
+			res.OldPlaceID = lt.PlaceID
+		}
+	}
+	if bs, ok := v.banStrikes[id]; ok {
+		if res.OldPlaceID == "" && bs.LastPlaceID != "" {
+			res.OldPlaceID = bs.LastPlaceID
+		}
+		if bs.LastReason != "" {
+			res.OldReason = bs.LastReason
+		} else if bs.LastErrorLabel != "" {
+			res.OldReason = bs.LastErrorLabel
+		}
+		delete(v.banStrikes, id)
+	}
+	delete(v.lastTargets, id)
+	delete(v.disconnectedAt, id)
+	delete(v.stuckSince, id)
+	delete(v.rateZeroSince, id)
+	delete(v.rejoinHistory, id)
+
+	if strings.TrimSpace(reason) == "" {
+		if res.OldReason != "" {
+			reason = res.OldReason
+		} else if old.BaseStatus == "dead" {
+			reason = "DEAD COOKIE (401)"
+		} else {
+			reason = "Diganti dari Stok"
+		}
+	}
+	res.OldReason = reason
+
+	// Archive the old account into encrypted Quarantine so it is NEVER permanently lost.
+	oldCookie := old.CookiePlain
+	if oldCookie == "" && old.CookieEnc != "" {
+		if plain, err := winapi.DPAPIDecrypt(old.CookieEnc); err == nil {
+			oldCookie = string(plain)
+		}
+	}
+	if oldCookie != "" && oldCookie != cookie {
+		v.quarantine = append(v.quarantine, QuarantineRecord{
+			ID:            newID(),
+			OriginalID:    old.ID,
+			Username:      old.Username,
+			DisplayName:   old.DisplayName,
+			UserID:        old.UserID,
+			Group:         old.Group,
+			Note:          old.Note,
+			CookiePlain:   oldCookie,
+			Reason:        reason,
+			PlaceID:       res.OldPlaceID,
+			QuarantinedAt: time.Now().Format(time.RFC3339),
+		})
+		if len(v.quarantine) > 500 {
+			v.quarantine = v.quarantine[len(v.quarantine)-500:]
+		}
+		res.Quarantined = true
+	}
+
+	// Replace slot with fresh cookie and clear stale identity fields so old ban logs never bleed over.
+	v.records[idx].CookiePlain = cookie
+	v.records[idx].CookieEnc = ""
+	v.records[idx].CookieHash = hashCookie(cookie)
+	v.records[idx].BaseStatus = "unchecked"
+	v.records[idx].LastError = ""
+	v.records[idx].UserID = 0
+	v.records[idx].DisplayName = ""
+	if hintUser != "" {
+		v.records[idx].Username = hintUser
+	} else {
+		short := id
+		if len(short) > 6 {
+			short = short[:6]
+		}
+		v.records[idx].Username = "Akun-" + short
+	}
+
 	if err := v.saveLocked(); err != nil {
 		v.mu.Unlock()
-		return err
+		return res, err
 	}
 	v.mu.Unlock()
 
-	if verify {
-		v.CheckIDs([]string{id})
+	// Close old process window if still open
+	if res.OldPID != 0 && v.engine != nil {
+		v.MarkManuallyClosed(res.OldPID)
+		_ = v.engine.ClosePID(res.OldPID)
 	}
-	v.engine.Log("info", "Cookie untuk akun %s berhasil diganti (Note & Group tetap dipertahankan).", id)
-	return nil
+	if v.tele != nil {
+		v.tele.ClearAccountLogCache(res.OldUsername, res.OldUserID, res.OldPID)
+	}
+
+	if verify {
+		_, _ = v.CheckAccount(id)
+	}
+	if v.engine != nil {
+		v.engine.Log("info", "Cookie slot %s (%s) berhasil diganti & akun lama diarsipkan ke Karantina lokal (%s).", id, res.OldUsername, reason)
+	}
+	return res, nil
+}
+
+// CheckRawCookie verifies a standalone .ROBLOSECURITY cookie against Roblox users/authenticated
+// without storing it in the local vault (used by Cloud Hub's verify_stock_batch command).
+func (v *Vault) CheckRawCookie(rawCookie string) (valid bool, username string, userID int64, errMsg string) {
+	cookie, _ := NormalizeCookie(rawCookie)
+	if len(cookie) < 40 {
+		return false, "", 0, "Format cookie tidak valid"
+	}
+	req, err := http.NewRequest("GET", v.authCheckURL, nil)
+	if err != nil {
+		return false, "", 0, err.Error()
+	}
+	req.Header.Set("Cookie", ".ROBLOSECURITY="+cookie)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+	resp, err := v.http.Do(req)
+	if err != nil {
+		return false, "", 0, "Gagal terhubung ke Roblox"
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var u robloxAuthUser
+		if err := json.Unmarshal(body, &u); err != nil || u.Name == "" {
+			return false, "", 0, "Respons Roblox tidak valid"
+		}
+		return true, u.Name, u.ID, ""
+	case http.StatusUnauthorized:
+		return false, "", 0, "Cookie mati / expired (HTTP 401)"
+	case http.StatusTooManyRequests:
+		return false, "", 0, "Rate limit Roblox (HTTP 429)"
+	default:
+		return false, "", 0, fmt.Sprintf("HTTP %d dari Roblox", resp.StatusCode)
+	}
+}
+
+// ResetBanStrike clears the suspect/confirmed ban strike state for an account (e.g. on manual retest launch).
+func (v *Vault) ResetBanStrike(id string) {
+	v.mu.Lock()
+	delete(v.banStrikes, id)
+	var uname string
+	var uid int64
+	var pid uint32
+	for _, r := range v.records {
+		if r.ID == id {
+			uname = r.Username
+			uid = r.UserID
+			break
+		}
+	}
+	if b, ok := v.bindings[id]; ok {
+		pid = b.PID
+	}
+	v.mu.Unlock()
+	if v.tele != nil {
+		v.tele.ClearAccountLogCache(uname, uid, pid)
+	}
 }
 
 func (v *Vault) ExportCookies(ids []string, onlyValid bool) (string, int) {
@@ -1033,15 +1238,93 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			}
 		}
 
+		// Anti-False-Ban 3-Strike State Machine (1/3 -> 2/3 -> Confirmed 3/3)
+		nowEval := time.Now()
+		rawBanDetected := av.Telemetry != nil && av.Telemetry.LogErrorKind == "banned"
+		if rawBanDetected {
+			sig := av.Telemetry.LogErrorSig
+			if sig == "" {
+				sig = "mem|" + av.Telemetry.LogErrorCode
+			}
+			bs := v.banStrikes[r.ID]
+			if bs == nil {
+				placeID := ""
+				if av.Telemetry.PlaceID != "" {
+					placeID = av.Telemetry.PlaceID
+				} else if b, ok := v.bindings[r.ID]; ok && b.PlaceID != "" {
+					placeID = b.PlaceID
+				} else if lt, ok := v.lastTargets[r.ID]; ok && lt.PlaceID != "" {
+					placeID = lt.PlaceID
+				} else {
+					placeID = cfg.DefaultPlaceID
+				}
+				bs = &banStrikeState{
+					Strikes:        1,
+					LastLogSig:     sig,
+					LastReason:     av.Telemetry.LogErrorReason,
+					LastErrorLabel: av.Telemetry.LogError,
+					LastErrorCode:  av.Telemetry.LogErrorCode,
+					LastPlaceID:    placeID,
+					NextVerifyAt:   nowEval.Add(10 * time.Second),
+					UpdatedAt:      nowEval,
+				}
+				v.banStrikes[r.ID] = bs
+			} else if sig != bs.LastLogSig {
+				if bs.Strikes < 3 {
+					bs.Strikes++
+				}
+				bs.LastLogSig = sig
+				if av.Telemetry.LogErrorReason != "" {
+					bs.LastReason = av.Telemetry.LogErrorReason
+				}
+				if av.Telemetry.LogError != "" {
+					bs.LastErrorLabel = av.Telemetry.LogError
+				}
+				if av.Telemetry.LogErrorCode != "" {
+					bs.LastErrorCode = av.Telemetry.LogErrorCode
+				}
+				if av.Telemetry.PlaceID != "" {
+					bs.LastPlaceID = av.Telemetry.PlaceID
+				}
+				bs.UpdatedAt = nowEval
+				if bs.Strikes == 2 {
+					bs.NextVerifyAt = nowEval.Add(18 * time.Second)
+				} else if bs.Strikes >= 3 {
+					bs.NextVerifyAt = time.Time{}
+				}
+			}
+		} else if bs := v.banStrikes[r.ID]; bs != nil {
+			// Account recovered and is genuinely alive in-game -> clear suspect/ban strikes!
+			recovered := (live != nil && av.UptimeSec >= 45 && (av.Telemetry == nil || av.Telemetry.LogError == "")) ||
+				(av.Telemetry != nil && (av.Telemetry.PresenceType == 2 || av.Telemetry.LiveHealthy))
+			if recovered {
+				delete(v.banStrikes, r.ID)
+			}
+		}
+
+		activeStrike := v.banStrikes[r.ID]
+		if activeStrike != nil {
+			av.BanStrikes = activeStrike.Strikes
+			av.BanConfirmed = activeStrike.Strikes >= 3
+		}
+
 		// Determine accurate real-time status (OFFLINE means genuinely off, never misleading "ACTIVE")
 		switch {
-		case av.Telemetry != nil && av.Telemetry.LogErrorKind == "banned":
+		case activeStrike != nil && activeStrike.Strikes >= 3:
 			av.Status = "banned"
-			av.StatusLabel = strings.ToUpper(av.Telemetry.LogError)
-			if av.StatusLabel == "" {
-				av.StatusLabel = "BANNED (600)"
+			av.StatusLabel = "CONFIRMED BANNED (3/3)"
+			if av.LastError == "" && activeStrike.LastErrorLabel != "" {
+				av.LastError = activeStrike.LastErrorLabel
 			}
 			counts.Banned++
+		case activeStrike != nil && activeStrike.Strikes > 0 && (rawBanDetected || live == nil):
+			av.Status = "suspect_ban"
+			av.StatusLabel = fmt.Sprintf("SUSPECT BAN (%d/3)", activeStrike.Strikes)
+			if av.LastError == "" && activeStrike.LastErrorLabel != "" {
+				av.LastError = activeStrike.LastErrorLabel
+			}
+			counts.SuspectBan++
+			counts.Warning++
 		case live != nil && av.UptimeSec < 25:
 			av.Status = "running"
 			av.StatusLabel = "BOOTING"
@@ -1105,8 +1388,8 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 	}
 
 	sort.SliceStable(views, func(i, j int) bool {
-		// Running / Sleep first, then Banned / Warning, then Offline/OnlineWeb, Dead
-		order := map[string]int{"running": 0, "sleep": 1, "banned": 2, "warning": 3, "active": 4, "dead": 5}
+		// Running / Sleep first, then Confirmed Banned / Suspect Ban / Warning, then Offline/OnlineWeb, Dead
+		order := map[string]int{"running": 0, "sleep": 1, "banned": 2, "suspect_ban": 3, "warning": 4, "active": 5, "dead": 6}
 		if order[views[i].Status] != order[views[j].Status] {
 			return order[views[i].Status] < order[views[j].Status]
 		}
@@ -1323,13 +1606,21 @@ func (v *Vault) StartDirectWave(req DirectWaveRequest) error {
 					filtered = append(filtered, id)
 				}
 				if skipped > 0 {
-					v.engine.Log("warn", "Auto-Skip Banned: melewati %d akun berstatus BANNED (600) dari antrean Launch massal.", skipped)
+					v.engine.Log("warn", "Auto-Skip Banned: melewati %d akun berstatus CONFIRMED BANNED (3/3) dari antrean Launch massal.", skipped)
 					if len(filtered) == 0 {
-						return fmt.Errorf("semua akun yang dipilih berstatus BANNED (600)")
+						return fmt.Errorf("semua akun yang dipilih berstatus CONFIRMED BANNED (3/3)")
 					}
 					req.AccountIDs = filtered
 				}
 			}
+		}
+	} else if len(req.AccountIDs) == 1 && v.IsUnlocked() {
+		id := req.AccountIDs[0]
+		v.mu.Lock()
+		isConfirmed := v.banStrikes[id] != nil && v.banStrikes[id].Strikes >= 3
+		v.mu.Unlock()
+		if isConfirmed {
+			v.ResetBanStrike(id)
 		}
 	}
 
@@ -1793,12 +2084,17 @@ func (v *Vault) checkAutoRejoinTick() {
 	for _, av := range views {
 		viewByID[av.ID] = av
 
-		// Opt-in: automatically close Banned (600) Roblox windows to reclaim RAM (works for both HLM & Volt)
+		// Opt-in: automatically close CONFIRMED Banned (3/3) Roblox windows to reclaim RAM
 		if cfg.AutoCloseBannedEnabled && av.Status == "banned" && av.PID != 0 {
 			v.MarkManuallyClosed(av.PID)
 			if err := v.engine.ClosePID(av.PID); err == nil {
 				v.engine.Log("warn", "Auto-Tutup Banned: menutup jendela %s (PID %d, %s) untuk menghemat RAM.", av.Username, av.PID, av.StatusLabel)
 			}
+		}
+
+		// During SUSPECT BAN (1/3 or 2/3), do not spam Banned or Disconnect alerts yet; wait for 3/3 confirmation.
+		if av.Status == "suspect_ban" {
+			continue
 		}
 
 		if v.notifier == nil || av.Telemetry == nil || av.Telemetry.LogError == "" {
@@ -1820,12 +2116,12 @@ func (v *Vault) checkAutoRejoinTick() {
 			reasonLine = fmt.Sprintf("\nAlasan: `%s`", av.Telemetry.LogErrorReason)
 		}
 
-		// 2a) High-priority Banned (Error 600/601/602) alert
+		// 2a) High-priority CONFIRMED Banned (3/3) alert
 		if av.Status == "banned" {
 			v.notifier.SendEvent(
 				"banned_"+av.ID,
-				"Akun Terkena Banned (Kode "+av.Telemetry.LogErrorCode+")",
-				fmt.Sprintf("Akun **%s** terkena **%s**! Auto-Rejoin otomatis dihentikan untuk akun ini.%s%s", av.Username, av.Telemetry.LogError, gameLine, reasonLine),
+				"Akun Terkonfirmasi Banned 3/3 (Kode "+av.Telemetry.LogErrorCode+")",
+				fmt.Sprintf("Akun **%s** terkonfirmasi **%s** setelah 2x uji relaunch! Auto-Rejoin dihentikan — siap diganti dari Stok Cloud.%s%s", av.Username, av.StatusLabel, gameLine, reasonLine),
 				0xf43f5e,
 			)
 			continue
@@ -1843,6 +2139,74 @@ func (v *Vault) checkAutoRejoinTick() {
 	}
 
 	now := time.Now()
+
+	// 2.5) Anti-False-Ban Auto-Verify Relaunch for SUSPECT BAN (1/3 -> 2/3 -> 3/3)
+	if cfg.AutoVerifySuspectBan && !cfg.ExecutorCompanionMode && !v.GetWaveStatus().Running {
+		var verifyReq *DirectWaveRequest
+		var verifyKillPID uint32
+		var verifyName string
+		var verifyUID int64
+		var verifyStrike int
+
+		v.mu.Lock()
+		for accID, bs := range v.banStrikes {
+			if bs == nil || bs.Strikes < 1 || bs.Strikes >= 3 {
+				continue
+			}
+			av, ok := viewByID[accID]
+			if !ok || av.Status == "dead" {
+				continue
+			}
+			// Close the stuck ban-prompt window immediately if still open while waiting for verify timer
+			if av.PID != 0 && av.Status == "suspect_ban" && bs.VerifiedCount < bs.Strikes {
+				verifyKillPID = av.PID
+			}
+			if !bs.NextVerifyAt.IsZero() && !now.Before(bs.NextVerifyAt) && bs.VerifiedCount < bs.Strikes {
+				placeID := bs.LastPlaceID
+				var jobID, privCode string
+				if lt, ok := v.lastTargets[accID]; ok {
+					if placeID == "" {
+						placeID = lt.PlaceID
+					}
+					jobID = lt.JobID
+					privCode = lt.PrivateCode
+				}
+				if placeID == "" {
+					placeID = cfg.DefaultPlaceID
+				}
+				if placeID != "" {
+					bs.VerifiedCount = bs.Strikes
+					verifyReq = &DirectWaveRequest{
+						AccountIDs:  []string{accID},
+						PlaceID:     placeID,
+						JobID:       jobID,
+						PrivateCode: privCode,
+					}
+					verifyName = av.Username
+					verifyUID = av.UserID
+					verifyStrike = bs.Strikes
+					if av.PID != 0 {
+						verifyKillPID = av.PID
+					}
+					break
+				}
+			}
+		}
+		v.mu.Unlock()
+
+		if verifyKillPID != 0 {
+			v.MarkManuallyClosed(verifyKillPID)
+			_ = v.engine.ClosePID(verifyKillPID)
+		}
+		if verifyReq != nil {
+			if v.tele != nil {
+				v.tele.ClearAccountLogCache(verifyName, verifyUID, verifyKillPID)
+			}
+			v.engine.Log("warn", "Anti-False-Ban: Uji Relaunch verifikasi #%d untuk %s (SUSPECT BAN %d/3) ke Place %s...", verifyStrike, verifyName, verifyStrike, verifyReq.PlaceID)
+			_ = v.StartDirectWave(*verifyReq)
+			return
+		}
+	}
 
 	// 3) Scheduled Periodic Cookie Check (opt-in, runs cleanly in background)
 	if cfg.ScheduledCheckHours > 0 {
@@ -1940,6 +2304,10 @@ func (v *Vault) checkAutoRejoinTick() {
 			delete(v.disconnectedAt, accID)
 			delete(v.stuckSince, accID)
 			delete(v.rateZeroSince, accID)
+			continue
+		}
+		// Let Step 2.5 Auto-Verify Suspect Ban handle suspect_ban accounts cleanly without double-rejoining.
+		if av.Status == "suspect_ban" {
 			continue
 		}
 		if last, ok := v.lastRejoinAt[accID]; ok && now.Sub(last) < 60*time.Second {

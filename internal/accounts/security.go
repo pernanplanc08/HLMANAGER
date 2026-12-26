@@ -32,8 +32,9 @@ type VaultSecurityStatus struct {
 }
 
 type encryptedVaultPayload struct {
-	Accounts []AccountRecord `json:"accounts"`
-	Groups   []GroupRecord   `json:"groups"`
+	Accounts   []AccountRecord    `json:"accounts"`
+	Groups     []GroupRecord      `json:"groups"`
+	Quarantine []QuarantineRecord `json:"quarantine,omitempty"`
 }
 
 func (v *Vault) hasEncryptedVault() bool {
@@ -226,10 +227,11 @@ func (v *Vault) Unlock(passcode string) error {
 	v.cryptoSess = sess
 	v.records = payload.Accounts
 	v.groups = payload.Groups
+	v.quarantine = payload.Quarantine
 	v.failedAttempts = 0
 	v.backoffUntil = time.Time{}
 	v.lastActivity = time.Now()
-	v.engine.Log("info", "Brankas berhasil dibuka (%d akun, %d grup).", len(v.records), len(v.groups))
+	v.engine.Log("info", "Brankas berhasil dibuka (%d akun, %d grup, %d karantina).", len(v.records), len(v.groups), len(v.quarantine))
 	if v.tele != nil {
 		v.tele.TriggerPresenceNow()
 	}
@@ -246,6 +248,7 @@ func (v *Vault) Lock() {
 	}
 	v.records = nil
 	v.groups = nil
+	v.quarantine = nil
 }
 
 // BackupSnapshot describes one rolling encrypted backup file inside backups/.
@@ -545,8 +548,9 @@ func (v *Vault) saveEncryptedLocked() error {
 		return err
 	}
 	payload := encryptedVaultPayload{
-		Accounts: v.records,
-		Groups:   v.groups,
+		Accounts:   v.records,
+		Groups:     v.groups,
+		Quarantine: v.quarantine,
 	}
 	plain, err := json.Marshal(payload)
 	if err != nil {
