@@ -113,7 +113,7 @@ func commandCanonicalPayload(cmd RemoteCommand) string {
 		sum := sha256.Sum256([]byte(cmd.EncryptedVaultJSON))
 		vaultHash = hex.EncodeToString(sum[:])
 	}
-	return strings.Join([]string{
+	parts := []string{
 		cmd.ID,
 		cmd.Action,
 		strconv.FormatInt(cmd.IssuedAt, 10),
@@ -124,7 +124,11 @@ func commandCanonicalPayload(cmd RemoteCommand) string {
 		cmd.PrivateCode,
 		strconv.FormatUint(uint64(cmd.PID), 10),
 		vaultHash,
-	}, "|")
+	}
+	if cmd.Group != "" || cmd.Note != "" {
+		parts = append(parts, cmd.Group, cmd.Note)
+	}
+	return strings.Join(parts, "|")
 }
 
 // SignCommand attaches Nonce, IssuedAt, and HMAC-SHA256 Signature to a RemoteCommand.

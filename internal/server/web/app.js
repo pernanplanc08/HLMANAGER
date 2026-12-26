@@ -672,6 +672,14 @@ function hydrateConfigForm(cfg) {
   if (ecomp) ecomp.checked = !!cfg.executorCompanionMode;
   const hmux = document.getElementById("cfgHoldMutexOnStartup");
   if (hmux) hmux.checked = cfg.holdMutexOnStartup !== false && !cfg.executorCompanionMode;
+  const swd = document.getElementById("cfgStuckWatchdog");
+  if (swd) swd.checked = !!cfg.stuckWatchdogEnabled;
+  const sfps = document.getElementById("cfgStuckFpsZeroMin");
+  if (sfps) sfps.value = cfg.stuckFpsZeroMin || 5;
+  const schk = document.getElementById("cfgScheduledCheckHours");
+  if (schk) schk.value = cfg.scheduledCheckHours || 0;
+  const srec = document.getElementById("cfgScheduledRecycleHours");
+  if (srec) srec.value = cfg.scheduledRecycleHours || 0;
 
   const dwUrl = document.getElementById("cfgDiscordWebhook");
   if (dwUrl) dwUrl.value = cfg.discordWebhookUrl || "";
@@ -722,6 +730,14 @@ function collectConfigFromForm() {
   if (arCb) c.autoRejoinEnabled = !c.executorCompanionMode && !!arCb.checked;
   const alCb = document.getElementById("cfgAutoRecycleLeak");
   if (alCb) c.autoRecycleOnLeak = !!alCb.checked;
+  const swd = document.getElementById("cfgStuckWatchdog");
+  if (swd) c.stuckWatchdogEnabled = !c.executorCompanionMode && !!swd.checked;
+  const sfps = document.getElementById("cfgStuckFpsZeroMin");
+  if (sfps) c.stuckFpsZeroMin = Math.max(2, Math.min(60, parseInt(sfps.value, 10) || 5));
+  const schk = document.getElementById("cfgScheduledCheckHours");
+  if (schk) c.scheduledCheckHours = Math.max(0, Math.min(168, parseInt(schk.value, 10) || 0));
+  const srec = document.getElementById("cfgScheduledRecycleHours");
+  if (srec) c.scheduledRecycleHours = Math.max(0, Math.min(168, parseInt(srec.value, 10) || 0));
   const rmux = document.getElementById("cfgRobloxMutexName");
   if (rmux) c.robloxMutexName = rmux.value.trim() || "ROBLOX_singletonEvent";
   const rwin = document.getElementById("cfgRobloxWindowPrefixes");
@@ -2269,6 +2285,16 @@ async function actionTestCluster() {
   if (r.ok) {
     toast("Berhasil terhubung & mengirim status ke Master Hub!");
     pollStatus();
+  }
+}
+
+async function actionPushVaultViaHub() {
+  const target = (document.getElementById("cfgPushVaultTarget")?.value || "").trim();
+  if (!target) return toast("Isi nama Node VPS tujuan terlebih dahulu (contoh: VPS-SG-01).", true);
+  if (!confirm(`Kirim brankas terenkripsi (AES-256-GCM) dari mesin ini ke VPS "${target}" via Cloud Hub?\n\nVPS tujuan akan otomatis membuat backup sebelum menimpa brankas.`)) return;
+  const r = await api("/api/cluster/push-vault", { targetNodeName: target });
+  if (r.ok) {
+    toast(r.message || `Brankas terenkripsi berhasil dikirim ke ${target}!`);
   }
 }
 

@@ -42,11 +42,13 @@ type HeartbeatPayload struct {
 // RemoteCommand is queued by Master Hub and executed by the target Worker VPS on its next heartbeat.
 type RemoteCommand struct {
 	ID                 string   `json:"id"`
-	Action             string   `json:"action"` // "launch", "close_pid", "close_all", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off", "sync_vault"
+	Action             string   `json:"action"` // "launch", "close_pid", "close_all", "trim_ram", "ghost_on", "ghost_off", "check_all", "autorejoin_on", "autorejoin_off", "arrange_windows", "restart_account", "remote_update", "set_group", "set_note", "remove_dead", "sync_vault"
 	AccountIDs         []string `json:"accountIds,omitempty"`
 	PlaceID            string   `json:"placeId,omitempty"`
 	JobID              string   `json:"jobId,omitempty"`
 	PrivateCode        string   `json:"privateCode,omitempty"`
+	Group              string   `json:"group,omitempty"`
+	Note               string   `json:"note,omitempty"`
 	PID                uint32   `json:"pid,omitempty"`
 	EncryptedVaultJSON string   `json:"encryptedVaultJson,omitempty"` // Ciphertext-only vault.enc.json for E2E Vault Sync
 	CreatedAt          string   `json:"createdAt"`
@@ -762,6 +764,27 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 				m.engine.Log("info", "Remote Update: %s", msg)
 			}
 		}()
+	case "set_group":
+		if !m.vault.IsUnlocked() {
+			m.engine.Log("warn", "Remote Ubah Grup diabaikan: brankas di node ini masih terkunci.")
+			return
+		}
+		n := m.vault.AssignAccountsGroup(cmd.AccountIDs, cmd.Group)
+		m.engine.Log("info", "Remote Ubah Grup selesai (%d akun -> %q).", n, cmd.Group)
+	case "set_note":
+		if !m.vault.IsUnlocked() {
+			m.engine.Log("warn", "Remote Ubah Note diabaikan: brankas di node ini masih terkunci.")
+			return
+		}
+		n := m.vault.UpdateNotesBulk(cmd.AccountIDs, cmd.Note)
+		m.engine.Log("info", "Remote Ubah Note selesai (%d akun diperbarui).", n)
+	case "remove_dead":
+		if !m.vault.IsUnlocked() {
+			m.engine.Log("warn", "Remote Hapus Dead Cookie diabaikan: brankas di node ini masih terkunci.")
+			return
+		}
+		n := m.vault.RemoveDeadCookies()
+		m.engine.Log("warn", "Remote Hapus Dead Cookie selesai (%d akun dihapus, backup otomatis tersimpan).", n)
 	case "sync_vault":
 		if strings.TrimSpace(cmd.EncryptedVaultJSON) == "" {
 			return
@@ -772,4 +795,74 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			m.engine.Log("info", "E2E Encrypted Vault Sync diterima dari Master Hub! Buka kunci dengan passcode Master.")
 		}
 	}
+}
+
+// PushEncryptedVaultToHub sends ONLY the AES-256-GCM encrypted vault.enc.json ciphertext
+// to Cloud Hub's zero-knowledge relay endpoint (/api/cluster/relay-vault) for delivery to targetNodeName.
+func (m *Manager) PushEncryptedVaultToHub(targetNodeName string) error {
+	cfg := m.store.Get()
+	hubURL := strings.TrimRight(strings.TrimSpace(cfg.ClusterHubURL), "/")
+	secret := strings.TrimSpace(cfg.ClusterSecret)
+	target := strings.TrimSpace(targetNodeName)
+	if hubURL == "" || secret == "" {
+		return fmt.Errorf("Hub URL atau Cluster Secret belum dikonfigurasi")
+	}
+	if target == "" {
+		return fmt.Errorf("nama node VPS tujuan wajib diisi")
+	}
+	if strings.EqualFold(target, strings.TrimSpace(cfg.ClusterNodeName)) {
+		return fmt.Errorf("node tujuan tidak boleh sama dengan mesin ini sendiri")
+	}
+	rawEnc, err := m.vault.ReadEncryptedBackup()
+	if err != nil {
+		return fmt.Errorf("gagal membaca vault.enc.json lokal: %w", err)
+	}
+
+	payload := struct {
+		SourceNodeName     string `json:"sourceNodeName"`
+		TargetNodeName     string `json:"targetNodeName"`
+		EncryptedVaultJSON string `json:"encryptedVaultJson"`
+	}{
+		SourceNodeName:     strings.TrimSpace(cfg.ClusterNodeName),
+		TargetNodeName:     target,
+		EncryptedVaultJSON: string(rawEnc),
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	ts := time.Now().Unix()
+	nonce := GenerateNonce()
+	sig := SignRequest(secret, ts, nonce, body)
+
+	req, err := http.NewRequest(http.MethodPost, hubURL+"/api/cluster/relay-vault", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set(HeaderTimestamp, fmt.Sprintf("%d", ts))
+	req.Header.Set(HeaderNonce, nonce)
+	req.Header.Set(HeaderSignature, sig)
+
+	resp, err := m.getWorkerClient(cfg.ClusterHubCertSHA256).Do(req)
+	if err != nil {
+		return fmt.Errorf("gagal menghubungi Cloud Hub: %w", err)
+	}
+	defer resp.Body.Close()
+
+	var out struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != http.StatusOK || !out.OK {
+		if out.Error != "" {
+			return fmt.Errorf("%s", out.Error)
+		}
+		return fmt.Errorf("Cloud Hub menolak relay vault (HTTP %d)", resp.StatusCode)
+	}
+	m.engine.Log("info", "Zero-Knowledge E2E Vault Sync (ciphertext AES-256-GCM) dikirim via Cloud Hub ke VPS %q.", target)
+	return nil
 }

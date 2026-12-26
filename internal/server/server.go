@@ -1486,6 +1486,8 @@ func (s *Server) registerRoutes() {
 			PlaceID     string   `json:"placeId"`
 			JobID       string   `json:"jobId"`
 			PrivateCode string   `json:"privateCode"`
+			Group       string   `json:"group"`
+			Note        string   `json:"note"`
 			PID         uint32   `json:"pid"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
@@ -1498,6 +1500,8 @@ func (s *Server) registerRoutes() {
 			PlaceID:     body.PlaceID,
 			JobID:       body.JobID,
 			PrivateCode: body.PrivateCode,
+			Group:       body.Group,
+			Note:        body.Note,
 			PID:         body.PID,
 		})
 		if err != nil {
@@ -1538,6 +1542,25 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "message": "Brankas terenkripsi (AES-256-GCM ciphertext) dikirim ke VPS " + body.NodeName + "."})
+	})
+
+	// Zero-Knowledge E2E Vault Push via Cloud Hub (strictly localhost-only!)
+	s.mux.HandleFunc("/api/cluster/push-vault", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			TargetNodeName string `json:"targetNodeName"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.cluster.PushEncryptedVaultToHub(body.TargetNodeName); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "Ciphertext brankas AES-256-GCM berhasil dikirim via Cloud Hub ke VPS " + strings.TrimSpace(body.TargetNodeName) + " (akan diterapkan dalam ~4 dtk)."})
 	})
 
 	// Optional Webhook Notifier (Discord + Telegram Bot)

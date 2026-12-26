@@ -132,11 +132,13 @@ type Vault struct {
 	lastActivity   time.Time
 	records        []AccountRecord
 	groups         []GroupRecord
-	bindings       map[string]*runtimeBinding // accountID -> bound PID + persistent rejoin target
-	lastTargets    map[string]DirectWaveRequest
-	disconnectedAt map[string]time.Time
-	lastRejoinAt   map[string]time.Time
-	rejoinStopCh   chan struct{}
+	bindings           map[string]*runtimeBinding // accountID -> bound PID + persistent rejoin target
+	lastTargets        map[string]DirectWaveRequest
+	disconnectedAt     map[string]time.Time
+	stuckSince         map[string]time.Time
+	lastRejoinAt       map[string]time.Time
+	lastScheduledCheck time.Time
+	rejoinStopCh       chan struct{}
 
 	waveMu     sync.Mutex
 	wave       DirectWaveStatus
@@ -152,21 +154,23 @@ type Vault struct {
 
 func NewVault(appDir string, store *config.Store, engine *optimizer.Engine, holder *mutex.Holder) *Vault {
 	v := &Vault{
-		path:           filepath.Join(appDir, "accounts-vault.json"),
-		encPath:        filepath.Join(appDir, "vault.enc.json"),
-		bindPath:       filepath.Join(appDir, "runtime-bindings.json"),
-		groupsPath:     filepath.Join(appDir, "account-groups.json"),
-		store:          store,
-		engine:         engine,
-		holder:         holder,
-		http:           &http.Client{Timeout: 12 * time.Second},
-		bindings:       make(map[string]*runtimeBinding),
-		lastTargets:    make(map[string]DirectWaveRequest),
-		disconnectedAt: make(map[string]time.Time),
-		lastRejoinAt:   make(map[string]time.Time),
-		rejoinStopCh:   make(chan struct{}),
-		authCheckURL:   "https://users.roblox.com/v1/users/authenticated",
-		authTicketURL:  "https://auth.roblox.com/v1/authentication-ticket",
+		path:               filepath.Join(appDir, "accounts-vault.json"),
+		encPath:            filepath.Join(appDir, "vault.enc.json"),
+		bindPath:           filepath.Join(appDir, "runtime-bindings.json"),
+		groupsPath:         filepath.Join(appDir, "account-groups.json"),
+		store:              store,
+		engine:             engine,
+		holder:             holder,
+		http:               &http.Client{Timeout: 12 * time.Second},
+		bindings:           make(map[string]*runtimeBinding),
+		lastTargets:        make(map[string]DirectWaveRequest),
+		disconnectedAt:     make(map[string]time.Time),
+		stuckSince:         make(map[string]time.Time),
+		lastRejoinAt:       make(map[string]time.Time),
+		lastScheduledCheck: time.Now(),
+		rejoinStopCh:       make(chan struct{}),
+		authCheckURL:       "https://users.roblox.com/v1/users/authenticated",
+		authTicketURL:      "https://auth.roblox.com/v1/authentication-ticket",
 	}
 	// Vault starts LOCKED until user enters local passcode via SetupPasscode() or Unlock().
 	_ = v.loadBindings()
@@ -1620,15 +1624,38 @@ func (v *Vault) checkAutoRejoinTick() {
 		}
 	}
 
-	if !cfg.AutoRejoinEnabled || cfg.ExecutorCompanionMode || v.GetWaveStatus().Running {
+	now := time.Now()
+
+	// 3) Scheduled Periodic Cookie Check (opt-in, runs cleanly in background)
+	if cfg.ScheduledCheckHours > 0 {
+		v.mu.Lock()
+		due := now.Sub(v.lastScheduledCheck) >= time.Duration(cfg.ScheduledCheckHours)*time.Hour
+		if due {
+			v.lastScheduledCheck = now
+		}
+		v.mu.Unlock()
+		if due && !v.GetCheckStatus().Running {
+			v.engine.Log("info", "Scheduled Maintenance: menjalankan Cek Cookie otomatis (jadwal setiap %d jam).", cfg.ScheduledCheckHours)
+			v.CheckAll()
+		}
+	}
+
+	if cfg.ExecutorCompanionMode || v.GetWaveStatus().Running {
+		return
+	}
+	if !cfg.AutoRejoinEnabled && !cfg.StuckWatchdogEnabled && cfg.ScheduledRecycleHours <= 0 {
 		return
 	}
 
-	now := time.Now()
 	var toRejoin *DirectWaveRequest
 	var killPID uint32
 	var targetName string
 	var reason string
+
+	fpsZeroDur := time.Duration(cfg.StuckFpsZeroMin) * time.Minute
+	if fpsZeroDur < 2*time.Minute {
+		fpsZeroDur = 5 * time.Minute
+	}
 
 	v.mu.Lock()
 	for accID, req := range v.lastTargets {
@@ -1636,42 +1663,93 @@ func (v *Vault) checkAutoRejoinTick() {
 		if !ok || av.Status == "dead" {
 			delete(v.lastTargets, accID)
 			delete(v.disconnectedAt, accID)
-			continue
-		}
-		hasLogErr := av.PID != 0 && av.Telemetry != nil && av.Telemetry.LogError != ""
-		hasLeak := cfg.AutoRecycleOnLeak && cfg.LeakThresholdMB > 0 && av.PID != 0 && av.UptimeSec >= 60 && av.PrivateMB > float64(cfg.LeakThresholdMB)
-		isDown := (av.PID == 0 && (av.Telemetry == nil || av.Telemetry.PresenceType != 2)) || hasLogErr || hasLeak
-		if !isDown {
-			delete(v.disconnectedAt, accID)
-			continue
-		}
-		firstDown, exists := v.disconnectedAt[accID]
-		if !exists {
-			v.disconnectedAt[accID] = now
-			continue
-		}
-		if now.Sub(firstDown) < 20*time.Second {
+			delete(v.stuckSince, accID)
 			continue
 		}
 		if last, ok := v.lastRejoinAt[accID]; ok && now.Sub(last) < 60*time.Second {
 			continue
 		}
-		cp := req
-		toRejoin = &cp
-		if hasLogErr || hasLeak {
+
+		// A) Standard Auto-Rejoin: offline/crash, Roblox log error, or RAM leak
+		if cfg.AutoRejoinEnabled {
+			hasLogErr := av.PID != 0 && av.Telemetry != nil && av.Telemetry.LogError != ""
+			hasLeak := cfg.AutoRecycleOnLeak && cfg.LeakThresholdMB > 0 && av.PID != 0 && av.UptimeSec >= 60 && av.PrivateMB > float64(cfg.LeakThresholdMB)
+			isDown := (av.PID == 0 && (av.Telemetry == nil || av.Telemetry.PresenceType != 2)) || hasLogErr || hasLeak
+			if isDown {
+				firstDown, exists := v.disconnectedAt[accID]
+				if !exists {
+					v.disconnectedAt[accID] = now
+					continue
+				}
+				if now.Sub(firstDown) >= 20*time.Second {
+					cp := req
+					toRejoin = &cp
+					if hasLogErr || hasLeak {
+						killPID = av.PID
+					}
+					targetName = av.Username
+					if hasLeak {
+						reason = fmt.Sprintf("RAM leak %.0f MB > %d MB", av.PrivateMB, cfg.LeakThresholdMB)
+					} else if hasLogErr {
+						reason = av.Telemetry.LogError
+					} else {
+						reason = "offline/crash >20 dtk"
+					}
+					v.lastRejoinAt[accID] = now
+					delete(v.disconnectedAt, accID)
+					delete(v.stuckSince, accID)
+					break
+				}
+				continue
+			}
+			delete(v.disconnectedAt, accID)
+		}
+
+		// B) Smart Stuck / Freeze / FPS-0 Watchdog (HLM-launched clients only, uptime >= 90s)
+		if cfg.StuckWatchdogEnabled && av.PID != 0 && av.LaunchSource == "HLM" && av.UptimeSec >= 90 {
+			isHung := av.Hung
+			// Only evaluate FPS=0 when a telemetry script (api/folder) is actively reporting for this account
+			isFpsZero := av.Telemetry != nil &&
+				(av.Telemetry.Source == "api" || av.Telemetry.Source == "folder") &&
+				av.Telemetry.FPS == 0 && av.Telemetry.AvgFPS == 0
+			if isHung || isFpsZero {
+				firstStuck, exists := v.stuckSince[accID]
+				if !exists {
+					v.stuckSince[accID] = now
+					continue
+				}
+				threshold := 60 * time.Second
+				stuckLabel := "window Hung / Freeze >60 dtk"
+				if !isHung && isFpsZero {
+					threshold = fpsZeroDur
+					stuckLabel = fmt.Sprintf("FPS=0 terus-menerus >%d mnt", int(fpsZeroDur.Minutes()))
+				}
+				if now.Sub(firstStuck) >= threshold {
+					cp := req
+					toRejoin = &cp
+					killPID = av.PID
+					targetName = av.Username
+					reason = "Smart Stuck Watchdog: " + stuckLabel
+					v.lastRejoinAt[accID] = now
+					delete(v.stuckSince, accID)
+					break
+				}
+				continue
+			}
+			delete(v.stuckSince, accID)
+		}
+
+		// C) Scheduled Rolling Anti-Leak Restart (HLM clients older than ScheduledRecycleHours)
+		if cfg.ScheduledRecycleHours > 0 && av.PID != 0 && av.LaunchSource == "HLM" && av.UptimeSec >= int64(cfg.ScheduledRecycleHours)*3600 {
+			cp := req
+			toRejoin = &cp
 			killPID = av.PID
+			targetName = av.Username
+			reason = fmt.Sprintf("Scheduled Rolling Restart (uptime >%d jam)", cfg.ScheduledRecycleHours)
+			v.lastRejoinAt[accID] = now
+			delete(v.stuckSince, accID)
+			break
 		}
-		targetName = av.Username
-		if hasLeak {
-			reason = fmt.Sprintf("RAM leak %.0f MB > %d MB", av.PrivateMB, cfg.LeakThresholdMB)
-		} else if hasLogErr {
-			reason = av.Telemetry.LogError
-		} else {
-			reason = "offline/crash >20 dtk"
-		}
-		v.lastRejoinAt[accID] = now
-		delete(v.disconnectedAt, accID)
-		break // Rejoin one account at a time via Wave-Launch safety queue
 	}
 	v.mu.Unlock()
 

@@ -86,6 +86,12 @@ type Config struct {
 	RobloxWindowPrefixes  string `json:"robloxWindowPrefixes,omitempty"`  // Optional comma-separated extra window prefixes
 	RobloxExePath         string `json:"robloxExePath,omitempty"`         // Optional custom path to RobloxPlayerBeta.exe / Bloxstrap.exe / Fishstrap.exe
 	ExecutorCompanionMode bool   `json:"executorCompanionMode,omitempty"` // Volt/Executor-safe mode: skip startup mutex & guard direct launch/auto-rejoin
+
+	// v3.0 Smart Stuck Watchdog & Scheduled Maintenance (opt-in)
+	StuckWatchdogEnabled  bool `json:"stuckWatchdogEnabled,omitempty"`  // Auto-restart HLM clients when Hung > 60s or FPS=0 continuously
+	StuckFpsZeroMin       int  `json:"stuckFpsZeroMin,omitempty"`       // Minutes of continuous FPS=0 before restart (default 5)
+	ScheduledCheckHours   int  `json:"scheduledCheckHours,omitempty"`   // Periodic auto-check cookies every N hours (0 = off)
+	ScheduledRecycleHours int  `json:"scheduledRecycleHours,omitempty"` // Rolling anti-leak restart for HLM clients older than N hours (0 = off)
 }
 
 func Default() Config {
@@ -138,6 +144,7 @@ func Default() Config {
 		RobloxMutexName:     "ROBLOX_singletonEvent",
 		NotifyOnDeadCookie:  true,
 		NotifyOnNodeOffline: true,
+		StuckFpsZeroMin:     5,
 	}
 }
 

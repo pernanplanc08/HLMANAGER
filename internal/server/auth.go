@@ -243,6 +243,7 @@ func isStrictLocalOnlyPath(path string) bool {
 		"/api/vault/change-passcode",
 		"/api/vault/migrate-portable",
 		"/api/vault/open-folder",
+		"/api/cluster/push-vault",
 		"/api/auth/config",
 		"/api/system/handoff",
 		"/api/system/restart-admin",

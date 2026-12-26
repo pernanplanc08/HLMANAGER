@@ -711,6 +711,15 @@
                 <button id="btnTestCluster" class="bar-btn hidden" onclick="actionTestCluster()">Tes Koneksi Hub</button>
               </div>
 
+              <div class="field-group mt-10" style="padding:10px;border:1px solid rgba(56,189,248,.35);border-radius:8px;background:rgba(56,189,248,.06)">
+                <label class="field-lbl" style="margin-top:0">🔐 Zero-Knowledge E2E Vault Sync (Kirim Brankas Terenkripsi ke VPS Lain via Cloud Hub)</label>
+                <div class="row-gap">
+                  <input type="text" id="cfgPushVaultTarget" placeholder="Nama Node VPS tujuan (mis. VPS-SG-01)" />
+                  <button type="button" class="bar-btn compact" onclick="actionPushVaultViaHub()">🔐 Kirim Brankas</button>
+                </div>
+                <p class="muted" style="font-size:11px;margin:4px 0 0">Hanya ciphertext AES-256-GCM yang dikirim — Cloud Hub tidak pernah bisa membaca cookie atau passcode kamu.</p>
+              </div>
+
               <hr class="sep" />
               <h4>📱 Akses Dashboard Remote (HP / Laptop via Tailscale)</h4>
               <p class="muted">Buka dashboard dari HP/laptop lewat HTTPS + Login sesi (anti brute-force). Export cookie, ganti passcode &amp; shutdown tetap <b>strict localhost-only</b>.</p>
@@ -732,7 +741,7 @@
 
             <div class="subcard">
               <h4>⬆ Seamless Update (SHA-256 + Auto-Rollback)</h4>
-              <p class="muted">Versi aktif: <b id="lblAppVersion">v2.9.4</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
+              <p class="muted">Versi aktif: <b id="lblAppVersion">v3.0.0</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
               <div class="row-2 mt-10">
                 <div>
                   <label class="field-lbl">Channel Update</label>
@@ -829,6 +838,24 @@
                 <input type="checkbox" id="cfgAutoRecycleLeak" />
                 <span><b>Auto-Recycle Anti-Memory-Leak</b> — restart client otomatis jika RAM melewati Leak Limit MB (butuh Auto-Rejoin ON &amp; Leak Limit &gt; 0)</span>
               </label>
+              <label class="check-row mt-10">
+                <input type="checkbox" id="cfgStuckWatchdog" />
+                <span><b>Smart Stuck / Freeze / FPS-0 Auto-Restart</b> — restart otomatis akun HLM yang Hung &gt;60 dtk atau FPS=0 terus-menerus</span>
+              </label>
+              <div class="row-3 mt-10">
+                <div>
+                  <label class="field-lbl">Batas FPS-0 (menit)</label>
+                  <input type="number" id="cfgStuckFpsZeroMin" min="2" max="60" value="5" />
+                </div>
+                <div>
+                  <label class="field-lbl">Auto-Cek Cookie (jam, 0=off)</label>
+                  <input type="number" id="cfgScheduledCheckHours" min="0" max="168" value="0" />
+                </div>
+                <div>
+                  <label class="field-lbl">Rolling Restart (jam, 0=off)</label>
+                  <input type="number" id="cfgScheduledRecycleHours" min="0" max="168" value="0" />
+                </div>
+              </div>
               <div class="row-2 mt-10">
                 <div>
                   <label class="field-lbl">Override Nama Mutex Roblox</label>
