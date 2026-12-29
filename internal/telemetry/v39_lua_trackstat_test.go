@@ -91,7 +91,7 @@ func TestLuaErrorPromptHookAndAutoClear(t *testing.T) {
 func TestGenerateAutoExecLuaV39ContainsHooksAndTrackStat(t *testing.T) {
 	src := GenerateAutoExecLua(17964, "auto", "Beli")
 	mustContain := []string{
-		`local TELE_VER = "4.0.0"`,
+		`local TELE_VER = "5.0.0"`,
 		`GuiService`,
 		`ErrorMessageChanged`,
 		`RobloxPromptGui`,

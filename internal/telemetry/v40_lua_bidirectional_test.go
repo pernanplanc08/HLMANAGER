@@ -56,7 +56,7 @@ func TestLuaBidirectionalCommandQueueAndV4Flags(t *testing.T) {
 func TestGenerateAutoExecLuaV4ContainsBidirectionalHooks(t *testing.T) {
 	src := GenerateAutoExecLua(17964, "auto", "Beli, Fragments")
 	for _, tok := range []string{
-		`local TELE_VER = "4.0.0"`,
+		`local TELE_VER = "5.0.0"`,
 		`TeleportService`,
 		`Set3dRenderingEnabled(false)`,
 		`Set3dRenderingEnabled(true)`,

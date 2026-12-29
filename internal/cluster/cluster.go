@@ -92,10 +92,11 @@ type RemoteCommand struct {
 }
 
 type HeartbeatResponse struct {
-	OK       bool            `json:"ok"`
-	HubName  string          `json:"hubName"`
-	Commands []RemoteCommand `json:"commands,omitempty"`
-	Error    string          `json:"error,omitempty"`
+	OK       bool                    `json:"ok"`
+	HubName  string                  `json:"hubName"`
+	Commands []RemoteCommand         `json:"commands,omitempty"`
+	LuaSync  *telemetry.CloudLuaSync `json:"luaSync,omitempty"`
+	Error    string                  `json:"error,omitempty"`
 }
 
 // NodeStatus represents one connected remote VPS / PC as seen by the Master Hub UI.
@@ -743,6 +744,10 @@ func (m *Manager) pushHeartbeatOnce(cfg config.Config) error {
 	m.activeHubURL = usedURL
 	m.usingFallbackHub = usedBack
 	m.mu.Unlock()
+
+	if hResp.LuaSync != nil {
+		telemetry.SetCloudLuaSync(*hResp.LuaSync)
+	}
 
 	now := time.Now()
 	for _, cmd := range hResp.Commands {

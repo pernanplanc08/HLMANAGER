@@ -5,7 +5,91 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+// CloudGameSchema mirrors one Game Catalog entry synced from Cloud Hub v5.0 heartbeat responses.
+type CloudGameSchema struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	PlaceIDs    []string `json:"placeIds"`
+	PrimaryStat string   `json:"primaryStat"`
+	LuaKeys     []string `json:"luaKeys"`
+}
+
+// CloudLuaSync holds dynamic game telemetry keys pushed from Cloud Hub v5.0 without rebuilding the .exe.
+type CloudLuaSync struct {
+	CustomLuaKeys []string          `json:"customLuaKeys"`
+	GameSchemas   []CloudGameSchema `json:"gameSchemas"`
+}
+
+var (
+	cloudLuaSyncMu sync.RWMutex
+	cloudLuaSync   CloudLuaSync
+)
+
+// SetCloudLuaSync updates the in-memory dynamic game scan keys synced from Cloud Hub v5.0.
+func SetCloudLuaSync(syncCfg CloudLuaSync) {
+	cloudLuaSyncMu.Lock()
+	cloudLuaSync = syncCfg
+	cloudLuaSyncMu.Unlock()
+}
+
+// GetCloudLuaSync returns a copy of the latest Cloud Hub v5.0 game scan config.
+func GetCloudLuaSync() CloudLuaSync {
+	cloudLuaSyncMu.RLock()
+	defer cloudLuaSyncMu.RUnlock()
+	out := CloudLuaSync{
+		CustomLuaKeys: append([]string(nil), cloudLuaSync.CustomLuaKeys...),
+		GameSchemas:   append([]CloudGameSchema(nil), cloudLuaSync.GameSchemas...),
+	}
+	return out
+}
+
+func escapeLuaStr(s string) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", "")
+	return s
+}
+
+func buildCloudLuaInjection(syncCfg CloudLuaSync) (string, string) {
+	seen := map[string]bool{}
+	var extraKeys []string
+	for _, k := range syncCfg.CustomLuaKeys {
+		ck := strings.ToLower(strings.TrimSpace(k))
+		if ck == "" || seen[ck] {
+			continue
+		}
+		seen[ck] = true
+		extraKeys = append(extraKeys, fmt.Sprintf(`"%s"`, escapeLuaStr(ck)))
+		if len(extraKeys) >= 64 {
+			break
+		}
+	}
+
+	var placeEntries []string
+	for _, g := range syncCfg.GameSchemas {
+		prim := escapeLuaStr(strings.ToLower(g.PrimaryStat))
+		var gKeys []string
+		for _, k := range g.LuaKeys {
+			ck := strings.ToLower(strings.TrimSpace(k))
+			if ck != "" {
+				gKeys = append(gKeys, fmt.Sprintf(`"%s"`, escapeLuaStr(ck)))
+			}
+		}
+		for _, pid := range g.PlaceIDs {
+			cleanPid := strings.TrimSpace(pid)
+			if cleanPid == "" {
+				continue
+			}
+			placeEntries = append(placeEntries, fmt.Sprintf(`    ["%s"] = { name = "%s", primary = "%s", keys = { %s } }`,
+				escapeLuaStr(cleanPid), escapeLuaStr(g.Name), prim, strings.Join(gKeys, ", ")))
+		}
+	}
+	return strings.Join(extraKeys, ", "), strings.Join(placeEntries, ",\n")
+}
 
 // GenerateAutoExecLoader returns the 1-time permanent loader snippet for executor autoexec folders.
 // It fetches the live dynamic script from local HLMANAGER (127.0.0.1) so profile updates take effect automatically.
@@ -48,8 +132,8 @@ func InstallAutoExecLoader(autoExecDir string, port int) (string, error) {
 }
 
 // GenerateAutoExecLua produces the live dynamic Lua telemetry script served at GET /api/telemetry/script.lua.
-// Supports profiles: "auto" (auto-detect PlaceId), "raycity" (Raycity RB smart overlay + leaderstats),
-// and "universal" (generic leaderstats + custom key + FPS). Strictly read-only & zero-cookie.
+// Supports profiles: "auto" (auto-detect PlaceId + Cloud Hub v5.0 Game Catalog), "raycity", and "universal".
+// Strictly read-only & zero-cookie.
 func GenerateAutoExecLua(port int, profile, customCurrencyKey string) string {
 	if port <= 0 {
 		port = 17964
@@ -58,11 +142,11 @@ func GenerateAutoExecLua(port int, profile, customCurrencyKey string) string {
 	if prof != "raycity" && prof != "universal" {
 		prof = "auto"
 	}
-	escKey := strings.ReplaceAll(strings.TrimSpace(customCurrencyKey), `\`, `\\`)
-	escKey = strings.ReplaceAll(escKey, `"`, `\"`)
+	escKey := escapeLuaStr(customCurrencyKey)
+	cloudKeysLua, cloudPlaceMapLua := buildCloudLuaInjection(GetCloudLuaSync())
 
-	const tpl = `-- HLMANAGER v4.0.0 Bidirectional Telemetry, TrackStat & Ban/Kick Hook Script (Profile: __PROFILE__ | 100% Lokal, Zero-Cookie)
-local TELE_VER = "4.0.0"
+	const tpl = `-- HLMANAGER v5.0.0 Game-Adaptive Bidirectional Telemetry, TrackStat & Ban/Kick Hook Script (Profile: __PROFILE__ | 100% Lokal, Zero-Cookie)
+local TELE_VER = "5.0.0"
 if getgenv then
     if getgenv()._HLM_TELE_VER == TELE_VER then return end
     getgenv()._HLM_TELE_VER = TELE_VER
@@ -83,6 +167,10 @@ local ENDPOINT = "http://127.0.0.1:__PORT__/api/telemetry"
 local PROFILE = "__PROFILE__"
 local CUSTOM_KEY = "__CUSTOM_KEY__"
 local RAYCITY_PLACE_ID = 117419079466193
+local CLOUD_SCAN_KEYS = { __CLOUD_SCAN_KEYS__ }
+local CLOUD_PLACE_MAP = {
+__CLOUD_PLACE_MAP__
+}
 local FALLBACK_KEYS = { "rain", "coins", "coin", "cash", "money", "gold", "gems", "gem", "beli", "yen", "bucks", "diamonds", "diamond", "points", "balance", "berries", "fragments", "tokens" }
 local EXTRA_FOLDERS = { "Data", "Stats", "PlayerStats", "Currency", "Values", "Inventory", "Profile" }
 local ANCHOR_SET = {
@@ -98,11 +186,33 @@ local ANCHOR_SET = {
 }
 
 local CUSTOM_KEYS = {}
+local _seenCustomKey = {}
+local function addCustomKey(k)
+    local c = tostring(k or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if c ~= "" and not _seenCustomKey[c] then
+        _seenCustomKey[c] = true
+        table.insert(CUSTOM_KEYS, c)
+    end
+end
+-- 1) Game-specific PlaceID schema synced from Cloud Hub v5.0 takes highest priority!
+local _curPlaceSchema = CLOUD_PLACE_MAP[tostring(game.PlaceId or 0)]
+if _curPlaceSchema then
+    if _curPlaceSchema.primary and _curPlaceSchema.primary ~= "" then
+        addCustomKey(_curPlaceSchema.primary)
+    end
+    if type(_curPlaceSchema.keys) == "table" then
+        for _, k in ipairs(_curPlaceSchema.keys) do addCustomKey(k) end
+    end
+end
+-- 2) Local custom keys configured in Desktop UI
 if CUSTOM_KEY ~= "" then
     for tok in string.gmatch(CUSTOM_KEY, "[^,;]+") do
-        local c = tok:gsub("^%s+", ""):gsub("%s+$", ""):lower()
-        if c ~= "" then table.insert(CUSTOM_KEYS, c) end
+        addCustomKey(tok)
     end
+end
+-- 3) Global Cloud Hub v5.0 Game Catalog scan keys
+for _, k in ipairs(CLOUD_SCAN_KEYS) do
+    addCustomKey(k)
 end
 
 local function postTelemetry(payload)
@@ -868,5 +978,7 @@ end)
 		"__PORT__", fmt.Sprintf("%d", port),
 		"__PROFILE__", prof,
 		"__CUSTOM_KEY__", escKey,
+		"__CLOUD_SCAN_KEYS__", cloudKeysLua,
+		"__CLOUD_PLACE_MAP__", cloudPlaceMapLua,
 	).Replace(tpl)
 }
