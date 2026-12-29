@@ -169,30 +169,34 @@ type Manager struct {
 	universeAPIURL     string
 	gamesAPIURL        string
 	placeDetailsAPIURL string
-	rateLimitUntil     time.Time
-	rateLimitHits      int
-	lastRateLimitCode  int
+	rateLimitUntil      time.Time
+	rateLimitHits       int
+	lastRateLimitCode   int
+	autoRenderOffAt     map[string]time.Time
+	manualRenderOnUntil map[string]time.Time
 }
 
 func NewManager(store *config.Store) *Manager {
 	return &Manager{
-		store:              store,
-		http:               &http.Client{Timeout: 8 * time.Second},
-		byUser:             make(map[string]*AccountTelemetry),
-		byUserID:           make(map[int64]*AccountTelemetry),
-		luaCmds:            make(map[string][]LuaCommand),
-		logByPID:           make(map[uint32]*LogScanResult),
-		logByUserID:        make(map[int64]*LogScanResult),
-		logByUsername:      make(map[string]*LogScanResult),
-		placeNameCache:     make(map[string]string),
-		placeFetchAt:       make(map[string]time.Time),
-		selfPollAt:         make(map[int64]time.Time),
-		stopCh:             make(chan struct{}),
-		presenceNowCh:      make(chan struct{}, 1),
-		presenceURL:        "https://presence.roblox.com/v1/presence/users",
-		universeAPIURL:     "https://apis.roblox.com/universes/v1/places/%s/universe",
-		gamesAPIURL:        "https://games.roblox.com/v1/games?universeIds=%d",
-		placeDetailsAPIURL: "https://games.roblox.com/v1/games/multiget-place-details?placeIds=%s",
+		store:               store,
+		http:                &http.Client{Timeout: 8 * time.Second},
+		byUser:              make(map[string]*AccountTelemetry),
+		byUserID:            make(map[int64]*AccountTelemetry),
+		luaCmds:             make(map[string][]LuaCommand),
+		autoRenderOffAt:     make(map[string]time.Time),
+		manualRenderOnUntil: make(map[string]time.Time),
+		logByPID:            make(map[uint32]*LogScanResult),
+		logByUserID:         make(map[int64]*LogScanResult),
+		logByUsername:       make(map[string]*LogScanResult),
+		placeNameCache:      make(map[string]string),
+		placeFetchAt:        make(map[string]time.Time),
+		selfPollAt:          make(map[int64]time.Time),
+		stopCh:              make(chan struct{}),
+		presenceNowCh:       make(chan struct{}, 1),
+		presenceURL:         "https://presence.roblox.com/v1/presence/users",
+		universeAPIURL:      "https://apis.roblox.com/universes/v1/places/%s/universe",
+		gamesAPIURL:         "https://games.roblox.com/v1/games?universeIds=%d",
+		placeDetailsAPIURL:  "https://games.roblox.com/v1/games/multiget-place-details?placeIds=%s",
 	}
 }
 
@@ -305,12 +309,42 @@ func (m *Manager) EnqueueLuaCommand(username string, cmd LuaCommand) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if act == "render_on" {
+		m.manualRenderOnUntil[key] = time.Now().Add(30 * time.Minute)
+	} else if act == "render_off" {
+		delete(m.manualRenderOnUntil, key)
+	}
 	q := append(m.luaCmds[key], cmd)
 	if len(q) > 8 {
 		q = q[len(q)-8:]
 	}
 	m.luaCmds[key] = q
 	return true
+}
+
+// MaybeAutoRenderOff enqueues render_off once per cooldown window when AutoRender3DOff is active
+// and the client reports 3D rendering is still enabled (unless user manually requested render_on).
+func (m *Manager) MaybeAutoRenderOff(username string, alreadyOff bool) bool {
+	if alreadyOff {
+		return false
+	}
+	key := strings.ToLower(strings.TrimSpace(username))
+	if key == "" {
+		return false
+	}
+	now := time.Now()
+	m.mu.Lock()
+	if until, ok := m.manualRenderOnUntil[key]; ok && now.Before(until) {
+		m.mu.Unlock()
+		return false
+	}
+	if last, ok := m.autoRenderOffAt[key]; ok && now.Sub(last) < 60*time.Second {
+		m.mu.Unlock()
+		return false
+	}
+	m.autoRenderOffAt[key] = now
+	m.mu.Unlock()
+	return m.EnqueueLuaCommand(username, LuaCommand{Action: "render_off"})
 }
 
 // DrainLuaCommands returns and removes all unexpired (<120s) queued Lua commands for username.

@@ -45,6 +45,7 @@ type OptimizerSummary struct {
 	FpsCap                  int    `json:"fpsCap"`
 	TelemetryProfile        string `json:"telemetryProfile,omitempty"`
 	TelemetryCurrencyKey    string `json:"telemetryCurrencyKey,omitempty"`
+	AutoRender3DOff         bool   `json:"autoRender3dOff"`
 }
 
 // HeartbeatPayload is sent from Worker VPS -> Master Hub every 4s.
@@ -594,6 +595,7 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 			FpsCap:                 cfg.FpsCap,
 			TelemetryProfile:       prof,
 			TelemetryCurrencyKey:   cfg.TelemetryCurrencyKey,
+			AutoRender3DOff:        cfg.AutoRender3DOff,
 		},
 		AccountCounts: counts,
 		Accounts:      accts,
@@ -1007,6 +1009,7 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			FpsCap                  *int    `json:"fpsCap,omitempty"`
 			TelemetryProfile        *string `json:"telemetryProfile,omitempty"`
 			TelemetryCurrencyKey    *string `json:"telemetryCurrencyKey,omitempty"`
+			AutoRender3DOff         *bool   `json:"autoRender3dOff,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(cmd.OptimizerJSON), &patch); err != nil {
 			m.engine.Log("warn", "Remote Set Optimizer gagal parse JSON: %v", err)
@@ -1079,6 +1082,9 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			}
 			if patch.TelemetryCurrencyKey != nil {
 				c.TelemetryCurrencyKey = strings.TrimSpace(*patch.TelemetryCurrencyKey)
+			}
+			if patch.AutoRender3DOff != nil {
+				c.AutoRender3DOff = *patch.AutoRender3DOff
 			}
 		})
 		if patch.AutoStartWindows != nil {

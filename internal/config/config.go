@@ -48,6 +48,7 @@ type Config struct {
 	TelemetryFolder      string `json:"telemetryFolder"`
 	TelemetryProfile     string `json:"telemetryProfile,omitempty"`     // "auto" (default), "raycity", "universal"
 	TelemetryCurrencyKey string `json:"telemetryCurrencyKey,omitempty"` // Optional custom leaderstats stat name
+	AutoRender3DOff      bool   `json:"autoRender3dOff"`                // Opt-in v4.1: auto-send Lua render_off on first telemetry
 	AutoLockMinutes      int    `json:"autoLockMinutes"`                // 0 = disabled
 	AutoRejoinEnabled    bool   `json:"autoRejoinEnabled"`              // Opt-in auto-relaunch on unexpected crash/disconnect
 

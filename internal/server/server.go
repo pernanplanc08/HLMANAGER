@@ -678,6 +678,9 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		out := s.tele.Ingest(p, "api")
+		if s.store.Get().AutoRender3DOff && !out.Render3DDisabled && p.Username != "" {
+			s.tele.MaybeAutoRenderOff(p.Username, out.Render3DDisabled)
+		}
 		cmds := s.tele.DrainLuaCommands(p.Username)
 		writeJSON(w, 200, map[string]any{"ok": true, "telemetry": out, "commands": cmds})
 	})
