@@ -678,7 +678,52 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		out := s.tele.Ingest(p, "api")
-		writeJSON(w, 200, map[string]any{"ok": true, "telemetry": out})
+		cmds := s.tele.DrainLuaCommands(p.Username)
+		writeJSON(w, 200, map[string]any{"ok": true, "telemetry": out, "commands": cmds})
+	})
+
+	s.mux.HandleFunc("/api/telemetry/lua-command", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, 405, "POST only")
+			return
+		}
+		if !s.requireUnlocked(w) {
+			return
+		}
+		var body struct {
+			Usernames []string `json:"usernames"`
+			Action    string   `json:"action"`
+			PlaceID   string   `json:"placeId"`
+			JobID     string   `json:"jobId"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		targets := body.Usernames
+		if len(targets) == 0 {
+			views, _ := s.vault.ListWithLiveState()
+			for _, av := range views {
+				if av.Status == "running" && av.Username != "" {
+					targets = append(targets, av.Username)
+				}
+			}
+		}
+		queued := 0
+		for _, u := range targets {
+			if s.tele.EnqueueLuaCommand(u, telemetry.LuaCommand{
+				Action:  body.Action,
+				PlaceID: body.PlaceID,
+				JobID:   body.JobID,
+			}) {
+				queued++
+			}
+		}
+		if queued == 0 {
+			writeErr(w, 400, "Tidak ada akun aktif atau aksi Lua tidak valid (render_off / render_on / server_hop / rejoin_same).")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "queued": queued, "action": body.Action})
 	})
 
 	s.mux.HandleFunc("/api/telemetry/scan-folder", func(w http.ResponseWriter, r *http.Request) {
@@ -2201,8 +2246,15 @@ func (s *Server) registerRoutes() {
 				CheckedAt:       time.Now().Format(time.RFC3339),
 			}
 			s.setUpdateInfo(info)
-			if avail && s.engine != nil {
-				s.engine.Log("info", "[Auto-Update] Versi terbaru HLMANAGER v%s tersedia (sekarang v%s).", latestClean, instance.AppVersion)
+			if avail {
+				if s.engine != nil {
+					s.engine.Log("info", "[Auto-Update] Versi terbaru HLMANAGER v%s tersedia (sekarang v%s).", latestClean, instance.AppVersion)
+				}
+				winapi.ShowTrayNotification(
+					"Update HLMANAGER v"+latestClean,
+					"Versi terbaru tersedia! Buka HLMANAGER dan klik Update Sekarang (Roblox tidak ditutup).",
+					false,
+				)
 			}
 			if avail && hasExe && cfg.AutoApplyUpdate && winapi.IsWindows() && s.vault != nil && !s.vault.GetWaveStatus().Running {
 				info.AutoApplying = true

@@ -36,6 +36,10 @@ const (
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
+	nifInfo    = 0x00000010
+
+	niifInfo    = 0x00000001
+	niifWarning = 0x00000002
 
 	mfString    = 0x00000000
 	mfSeparator = 0x00000800
@@ -299,4 +303,31 @@ func StopTray() {
 		removeTrayIcon(hwnd)
 		_, _, _ = procPostMessageW.Call(hwnd, wmDestroy, 0, 0)
 	}
+}
+
+// ShowTrayNotification displays a native Windows balloon/toast notification from the HLMANAGER tray icon.
+func ShowTrayNotification(title, message string, isWarning bool) {
+	trayMu.Lock()
+	hwnd := trayHwnd
+	trayMu.Unlock()
+	if hwnd == 0 {
+		return
+	}
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.HWnd = hwnd
+	nid.UID = 1
+	nid.UFlags = nifInfo
+	if isWarning {
+		nid.DwInfoFlags = niifWarning
+	} else {
+		nid.DwInfoFlags = niifInfo
+	}
+	if t16, err := syscall.UTF16FromString(title); err == nil {
+		copy(nid.SzInfoTitle[:len(nid.SzInfoTitle)-1], t16)
+	}
+	if m16, err := syscall.UTF16FromString(message); err == nil {
+		copy(nid.SzInfo[:len(nid.SzInfo)-1], m16)
+	}
+	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 }

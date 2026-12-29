@@ -49,10 +49,12 @@ type AccountTelemetry struct {
 	ScriptVer     string  `json:"scriptVer,omitempty"`
 
 	// v3.9 Universal Multi-Game TrackStat & Client Health
-	Stats         map[string]string `json:"stats,omitempty"`
-	PingMs        int               `json:"pingMs,omitempty"`
-	ServerPlayers int               `json:"serverPlayers,omitempty"`
-	AfkStuck      bool              `json:"afkStuck,omitempty"`
+	Stats            map[string]string `json:"stats,omitempty"`
+	PingMs           int               `json:"pingMs,omitempty"`
+	ServerPlayers    int               `json:"serverPlayers,omitempty"`
+	AfkStuck         bool              `json:"afkStuck,omitempty"`
+	Render3DDisabled bool              `json:"render3dDisabled,omitempty"`
+	LoadingStuck     bool              `json:"loadingStuck,omitempty"`
 
 	// Official Roblox Presence & Log telemetry
 	PresenceType      int    `json:"presenceType,omitempty"` // 0=Offline, 1=Website, 2=InGame, 3=Studio
@@ -83,38 +85,49 @@ type AccountTelemetry struct {
 	luaErrSig        string
 }
 
+// LuaCommand is a safe 2-way in-game command returned to Lua v4.0 clients in the POST /api/telemetry response.
+type LuaCommand struct {
+	ID       string `json:"id"`
+	Action   string `json:"action"` // "render_off", "render_on", "server_hop", "rejoin_same", "rejoin_place"
+	PlaceID  string `json:"placeId,omitempty"`
+	JobID    string `json:"jobId,omitempty"`
+	IssuedAt int64  `json:"issuedAt"`
+}
+
 // IngestPayload is the flexible JSON payload accepted by POST /api/telemetry.
 type IngestPayload struct {
-	Username        string            `json:"username"`
-	UserID          int64             `json:"userId,omitempty"`
-	Description     string            `json:"description,omitempty"`
-	Currency        *float64          `json:"currency,omitempty"`
-	CurrencyLabel   string            `json:"currencyLabel,omitempty"`
-	RatePerHour     *float64          `json:"ratePerHour,omitempty"`
-	Gained          *float64          `json:"gained,omitempty"`
-	Level           *int              `json:"level,omitempty"`
-	LevelPct        *float64          `json:"levelPct,omitempty"`
-	ETA             string            `json:"eta,omitempty"`
-	FPS             *float64          `json:"fps,omitempty"`
-	AvgFPS          *float64          `json:"avgFps,omitempty"`
-	Quest           string            `json:"quest,omitempty"`
-	Activity        string            `json:"activity,omitempty"`
-	ExpPerHour      *float64          `json:"expPerHour,omitempty"`
-	QuestsDone      *int              `json:"questsDone,omitempty"`
-	BoostTickets    string            `json:"boostTickets,omitempty"`
-	CapsulePoints   string            `json:"capsulePoints,omitempty"`
-	SessionSec      *int64            `json:"sessionSec,omitempty"`
-	ScriptVer       string            `json:"scriptVer,omitempty"`
-	Stats           map[string]string `json:"stats,omitempty"`
-	PingMs          *int              `json:"pingMs,omitempty"`
-	ServerPlayers   *int              `json:"serverPlayers,omitempty"`
-	AfkStuck        *bool             `json:"afkStuck,omitempty"`
-	PlaceID         string            `json:"placeId,omitempty"`
-	ServerJobID     string            `json:"jobId,omitempty"`
-	EventType       string            `json:"eventType,omitempty"` // "heartbeat" | "error_prompt"
-	LuaErrorCode    string            `json:"luaErrorCode,omitempty"`
-	LuaErrorTitle   string            `json:"luaErrorTitle,omitempty"`
-	LuaErrorMessage string            `json:"luaErrorMessage,omitempty"`
+	Username         string            `json:"username"`
+	UserID           int64             `json:"userId,omitempty"`
+	Description      string            `json:"description,omitempty"`
+	Currency         *float64          `json:"currency,omitempty"`
+	CurrencyLabel    string            `json:"currencyLabel,omitempty"`
+	RatePerHour      *float64          `json:"ratePerHour,omitempty"`
+	Gained           *float64          `json:"gained,omitempty"`
+	Level            *int              `json:"level,omitempty"`
+	LevelPct         *float64          `json:"levelPct,omitempty"`
+	ETA              string            `json:"eta,omitempty"`
+	FPS              *float64          `json:"fps,omitempty"`
+	AvgFPS           *float64          `json:"avgFps,omitempty"`
+	Quest            string            `json:"quest,omitempty"`
+	Activity         string            `json:"activity,omitempty"`
+	ExpPerHour       *float64          `json:"expPerHour,omitempty"`
+	QuestsDone       *int              `json:"questsDone,omitempty"`
+	BoostTickets     string            `json:"boostTickets,omitempty"`
+	CapsulePoints    string            `json:"capsulePoints,omitempty"`
+	SessionSec       *int64            `json:"sessionSec,omitempty"`
+	ScriptVer        string            `json:"scriptVer,omitempty"`
+	Stats            map[string]string `json:"stats,omitempty"`
+	PingMs           *int              `json:"pingMs,omitempty"`
+	ServerPlayers    *int              `json:"serverPlayers,omitempty"`
+	AfkStuck         *bool             `json:"afkStuck,omitempty"`
+	Render3DDisabled *bool             `json:"render3dDisabled,omitempty"`
+	LoadingStuck     *bool             `json:"loadingStuck,omitempty"`
+	PlaceID          string            `json:"placeId,omitempty"`
+	ServerJobID      string            `json:"jobId,omitempty"`
+	EventType        string            `json:"eventType,omitempty"` // "heartbeat" | "error_prompt"
+	LuaErrorCode     string            `json:"luaErrorCode,omitempty"`
+	LuaErrorTitle    string            `json:"luaErrorTitle,omitempty"`
+	LuaErrorMessage  string            `json:"luaErrorMessage,omitempty"`
 }
 
 type LogScanResult struct {
@@ -138,6 +151,7 @@ type Manager struct {
 	mu             sync.RWMutex
 	byUser         map[string]*AccountTelemetry // lowercase username -> telemetry
 	byUserID       map[int64]*AccountTelemetry
+	luaCmds        map[string][]LuaCommand // lowercase username -> pending safe Lua v4.0 commands
 	logByPID       map[uint32]*LogScanResult
 	logByUserID    map[int64]*LogScanResult
 	logByUsername  map[string]*LogScanResult
@@ -166,6 +180,7 @@ func NewManager(store *config.Store) *Manager {
 		http:               &http.Client{Timeout: 8 * time.Second},
 		byUser:             make(map[string]*AccountTelemetry),
 		byUserID:           make(map[int64]*AccountTelemetry),
+		luaCmds:            make(map[string][]LuaCommand),
 		logByPID:           make(map[uint32]*LogScanResult),
 		logByUserID:        make(map[int64]*LogScanResult),
 		logByUsername:      make(map[string]*LogScanResult),
@@ -262,6 +277,63 @@ func (m *Manager) TriggerPresenceNow() {
 	case m.presenceNowCh <- struct{}{}:
 	default:
 	}
+}
+
+var allowedLuaCmdActions = map[string]bool{
+	"render_off":   true,
+	"render_on":    true,
+	"server_hop":   true,
+	"rejoin_same":  true,
+	"rejoin_place": true,
+}
+
+// EnqueueLuaCommand queues a safe 2-way in-game command to be delivered to a Lua v4.0 client on its next heartbeat.
+func (m *Manager) EnqueueLuaCommand(username string, cmd LuaCommand) bool {
+	key := strings.ToLower(strings.TrimSpace(username))
+	act := strings.ToLower(strings.TrimSpace(cmd.Action))
+	if key == "" || !allowedLuaCmdActions[act] {
+		return false
+	}
+	cmd.Action = act
+	cmd.PlaceID = strings.TrimSpace(cmd.PlaceID)
+	cmd.JobID = strings.TrimSpace(cmd.JobID)
+	if cmd.IssuedAt <= 0 {
+		cmd.IssuedAt = time.Now().Unix()
+	}
+	if cmd.ID == "" {
+		cmd.ID = fmt.Sprintf("lua-%d-%s", cmd.IssuedAt, act)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q := append(m.luaCmds[key], cmd)
+	if len(q) > 8 {
+		q = q[len(q)-8:]
+	}
+	m.luaCmds[key] = q
+	return true
+}
+
+// DrainLuaCommands returns and removes all unexpired (<120s) queued Lua commands for username.
+func (m *Manager) DrainLuaCommands(username string) []LuaCommand {
+	key := strings.ToLower(strings.TrimSpace(username))
+	if key == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw := m.luaCmds[key]
+	if len(raw) == 0 {
+		return nil
+	}
+	delete(m.luaCmds, key)
+	cutoff := time.Now().Unix() - 120
+	var out []LuaCommand
+	for _, c := range raw {
+		if c.IssuedAt >= cutoff {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (m *Manager) Start(getUserIDs func() []int64, getAuthCookie func() string, getRobloxPIDs func() []uint32) {
@@ -561,6 +633,12 @@ func (m *Manager) Ingest(p IngestPayload, source string) AccountTelemetry {
 	}
 	if p.AfkStuck != nil {
 		t.AfkStuck = *p.AfkStuck
+	}
+	if p.Render3DDisabled != nil {
+		t.Render3DDisabled = *p.Render3DDisabled
+	}
+	if p.LoadingStuck != nil {
+		t.LoadingStuck = *p.LoadingStuck
 	}
 
 	if strings.TrimSpace(p.Description) != "" {

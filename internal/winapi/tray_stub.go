@@ -14,3 +14,4 @@ type TrayCallbacks struct {
 
 func StartTray(tooltip string, cb TrayCallbacks) {}
 func StopTray()                                  {}
+func ShowTrayNotification(title, message string, isWarning bool) {}

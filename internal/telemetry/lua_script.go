@@ -61,8 +61,8 @@ func GenerateAutoExecLua(port int, profile, customCurrencyKey string) string {
 	escKey := strings.ReplaceAll(strings.TrimSpace(customCurrencyKey), `\`, `\\`)
 	escKey = strings.ReplaceAll(escKey, `"`, `\"`)
 
-	const tpl = `-- HLMANAGER v3.9.0 Dynamic Telemetry & Ban/Kick Hook Script (Profile: __PROFILE__ | 100% Lokal, Read-Only, Zero-Cookie)
-local TELE_VER = "3.9.0"
+	const tpl = `-- HLMANAGER v4.0.0 Bidirectional Telemetry, TrackStat & Ban/Kick Hook Script (Profile: __PROFILE__ | 100% Lokal, Zero-Cookie)
+local TELE_VER = "4.0.0"
 if getgenv then
     if getgenv()._HLM_TELE_VER == TELE_VER then return end
     getgenv()._HLM_TELE_VER = TELE_VER
@@ -74,6 +74,7 @@ local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 local GuiService = game:GetService("GuiService")
 local StatsService = game:GetService("Stats")
+local TeleportService = game:GetService("TeleportService")
 
 local req = (syn and syn.request) or http_request or request or (fluxus and fluxus.request)
 if not req then return end
@@ -96,15 +97,30 @@ local ANCHOR_SET = {
     ["show the game"] = true,
 }
 
+local CUSTOM_KEYS = {}
+if CUSTOM_KEY ~= "" then
+    for tok in string.gmatch(CUSTOM_KEY, "[^,;]+") do
+        local c = tok:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+        if c ~= "" then table.insert(CUSTOM_KEYS, c) end
+    end
+end
+
 local function postTelemetry(payload)
-    pcall(function()
-        req({
+    local ok, res = pcall(function()
+        return req({
             Url = ENDPOINT,
             Method = "POST",
             Headers = { ["Content-Type"] = "application/json" },
             Body = HttpService:JSONEncode(payload),
         })
     end)
+    if ok and res and type(res.Body) == "string" and #res.Body > 2 then
+        local dok, decoded = pcall(function() return HttpService:JSONDecode(res.Body) end)
+        if dok and type(decoded) == "table" then
+            return decoded
+        end
+    end
+    return nil
 end
 
 local fpsSamples, fpsCount = 0, 0
@@ -230,9 +246,15 @@ local function readUniversalStats(plr)
         if numVal ~= nil then
             if (low == "level" or low == "lvl" or low == "lv") and lvlVal == nil then
                 lvlVal = math.floor(numVal)
-            elseif CUSTOM_KEY ~= "" and low == string.lower(CUSTOM_KEY) then
-                currVal, currName = numVal, name
-            elseif currVal == nil then
+            elseif #CUSTOM_KEYS > 0 then
+                for _, ck in ipairs(CUSTOM_KEYS) do
+                    if low == ck or string.find(low, ck, 1, true) then
+                        currVal, currName = numVal, name
+                        break
+                    end
+                end
+            end
+            if currVal == nil then
                 for _, k in ipairs(FALLBACK_KEYS) do
                     if string.find(low, k, 1, true) then
                         currVal, currName = numVal, name
@@ -655,10 +677,63 @@ task.spawn(function()
         end)
     end)
 
-    -- AFK / Stuck detector (tracks character HRP movement + currency delta)
+    -- AFK / Stuck & Infinite Loading detectors + Bidirectional v4.0 Command Executor
     local lastPos = nil
     local lastMovedAt = os.clock()
     local lastCurrVal = nil
+    local joinStartedAt = os.clock()
+    local hasEverLoaded = false
+    local render3dDisabled = false
+
+    local function doServerHop()
+        local hopped = false
+        pcall(function()
+            local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=25"
+            local r = req({ Url = url, Method = "GET" })
+            if r and type(r.Body) == "string" then
+                local parsed = HttpService:JSONDecode(r.Body)
+                if parsed and type(parsed.data) == "table" then
+                    for _, sv in ipairs(parsed.data) do
+                        if sv.id and sv.id ~= game.JobId and (sv.playing or 0) < (sv.maxPlayers or 100) then
+                            TeleportService:TeleportToPlaceInstance(game.PlaceId, sv.id, plr)
+                            hopped = true
+                            break
+                        end
+                    end
+                end
+            end
+        end)
+        if not hopped then
+            pcall(function() TeleportService:Teleport(game.PlaceId, plr) end)
+        end
+    end
+
+    local function executeLuaCommands(cmds)
+        if type(cmds) ~= "table" then return end
+        for _, c in ipairs(cmds) do
+            local act = type(c) == "table" and tostring(c.action or "") or ""
+            if act == "render_off" then
+                local ok = pcall(function() RunService:Set3dRenderingEnabled(false) end)
+                if ok then render3dDisabled = true end
+            elseif act == "render_on" then
+                local ok = pcall(function() RunService:Set3dRenderingEnabled(true) end)
+                if ok then render3dDisabled = false end
+            elseif act == "rejoin_same" then
+                pcall(function()
+                    if game.JobId and game.JobId ~= "" then
+                        TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, plr)
+                    else
+                        TeleportService:Teleport(game.PlaceId, plr)
+                    end
+                end)
+            elseif act == "server_hop" then
+                doServerHop()
+            elseif act == "rejoin_place" then
+                local pid = tonumber(c.placeId) or game.PlaceId
+                pcall(function() TeleportService:Teleport(pid, plr) end)
+            end
+        end
+    end
 
     while (not getgenv) or getgenv()._HLM_TELE_VER == TELE_VER do
         task.wait(10)
@@ -676,6 +751,15 @@ task.spawn(function()
         local fps = fpsCount > 0 and math.floor((fpsSamples / fpsCount) + 0.5) or 0
         fpsSamples, fpsCount = 0, 0
 
+        if not hasEverLoaded then
+            local okLoaded = false
+            pcall(function()
+                if game:IsLoaded() and plr.Character ~= nil then okLoaded = true end
+            end)
+            if okLoaded then hasEverLoaded = true end
+        end
+        local loadingStuck = (not hasEverLoaded) and ((os.clock() - joinStartedAt) >= 120)
+
         local payload = {
             eventType = "heartbeat",
             username = plr.Name,
@@ -685,6 +769,8 @@ task.spawn(function()
             fps = fps,
             pingMs = readPingMs(),
             serverPlayers = #Players:GetPlayers(),
+            render3dDisabled = render3dDisabled,
+            loadingStuck = loadingStuck,
             scriptVer = TELE_VER,
         }
 
@@ -747,7 +833,10 @@ task.spawn(function()
         end
         payload.afkStuck = (lastPos ~= nil) and ((nowClk - lastMovedAt) >= 300)
 
-        postTelemetry(payload)
+        local reply = postTelemetry(payload)
+        if reply and type(reply.commands) == "table" and #reply.commands > 0 then
+            executeLuaCommands(reply.commands)
+        end
     end
 end)
 `

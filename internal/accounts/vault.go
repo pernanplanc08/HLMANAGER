@@ -2628,14 +2628,15 @@ func (v *Vault) checkAutoRejoinTick() {
 			delete(v.disconnectedAt, accID)
 		}
 
-		// B) Smart Stuck / Freeze / FPS-0 / Rate-0 Watchdog (HLM-launched clients only)
+		// B) Smart Stuck / Freeze / FPS-0 / Infinite Loading / Rate-0 Watchdog (HLM-launched clients only)
 		if cfg.StuckWatchdogEnabled && av.PID != 0 && av.LaunchSource == "HLM" && av.UptimeSec >= 90 {
 			isHung := av.Hung
+			isLoadingStuck := av.Telemetry != nil && av.Telemetry.LoadingStuck
 			// Only evaluate FPS=0 when a telemetry script (api/folder) is actively reporting for this account
 			isFpsZero := av.Telemetry != nil &&
 				(av.Telemetry.Source == "api" || av.Telemetry.Source == "folder") &&
 				av.Telemetry.FPS == 0 && av.Telemetry.AvgFPS == 0
-			if isHung || isFpsZero {
+			if isHung || isFpsZero || isLoadingStuck {
 				firstStuck, exists := v.stuckSince[accID]
 				if !exists {
 					v.stuckSince[accID] = now
@@ -2643,7 +2644,10 @@ func (v *Vault) checkAutoRejoinTick() {
 				}
 				threshold := 60 * time.Second
 				stuckLabel := "window Hung / Freeze >60 dtk"
-				if !isHung && isFpsZero {
+				if !isHung && isLoadingStuck {
+					threshold = 20 * time.Second
+					stuckLabel = "Infinite Loading Screen >120 dtk"
+				} else if !isHung && isFpsZero {
 					threshold = fpsZeroDur
 					stuckLabel = fmt.Sprintf("FPS=0 terus-menerus >%d mnt", int(fpsZeroDur.Minutes()))
 				}

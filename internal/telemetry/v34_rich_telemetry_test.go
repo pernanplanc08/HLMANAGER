@@ -24,7 +24,7 @@ func TestGenerateAutoExecLuaAndRichIngest(t *testing.T) {
 		`isReallyVisible`,
 		`parsePureNumber`,
 		`findNearbyLabels`,
-		`TELE_VER = "3.9.0"`,
+		`TELE_VER = "4.0.0"`,
 		`scriptVer = TELE_VER`,
 	} {
 		if !strings.Contains(lua, want) {

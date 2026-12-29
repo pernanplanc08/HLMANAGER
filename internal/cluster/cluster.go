@@ -786,6 +786,36 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 		m.engine.TrimAllRAM()
 	case "clean_roblox_cache":
 		go m.engine.CleanRobloxCache()
+	case "lua_render_off", "lua_render_on", "lua_server_hop", "lua_rejoin_same":
+		if m.tele == nil || !m.vault.IsUnlocked() {
+			return
+		}
+		luaAct := strings.TrimPrefix(cmd.Action, "lua_")
+		views, _ := m.vault.ListWithLiveState()
+		targetIDs := map[string]bool{}
+		for _, id := range cmd.AccountIDs {
+			targetIDs[id] = true
+		}
+		queued := 0
+		for _, av := range views {
+			if av.Username == "" {
+				continue
+			}
+			if len(targetIDs) > 0 && !targetIDs[av.ID] {
+				continue
+			}
+			if len(targetIDs) == 0 && av.Status != "running" {
+				continue
+			}
+			if m.tele.EnqueueLuaCommand(av.Username, telemetry.LuaCommand{
+				Action:  luaAct,
+				PlaceID: cmd.PlaceID,
+				JobID:   cmd.JobID,
+			}) {
+				queued++
+			}
+		}
+		m.engine.Log("info", "Remote Lua v4.0 (%s) diantrekan untuk %d akun aktif.", luaAct, queued)
 	case "ghost_on":
 		m.engine.SetGhostMode(true)
 	case "ghost_off":
