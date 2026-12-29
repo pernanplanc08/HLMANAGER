@@ -195,34 +195,46 @@ type Vault struct {
 	checkMu sync.Mutex
 	checkSt CheckStatus
 
-	// Overridable endpoints for unit tests
-	authCheckURL  string
-	authTicketURL string
+	// Overridable endpoints & Anti-403 hooks for unit tests
+	authCheckURL         string
+	authTicketURL        string
+	robloxLocalAppData   string
+	findErrorDialogsFn   func() []winapi.RobloxErrorDialog
+	dismissErrorDialogFn func(winapi.RobloxErrorDialog) error
+	authRetryBackoffs    []time.Duration
+	launchRetryBackoffs  []time.Duration
+	authWatchDuration    time.Duration
 }
 
 func NewVault(appDir string, store *config.Store, engine *optimizer.Engine, holder *mutex.Holder) *Vault {
 	v := &Vault{
-		path:               filepath.Join(appDir, "accounts-vault.json"),
-		encPath:            filepath.Join(appDir, "vault.enc.json"),
-		bindPath:           filepath.Join(appDir, "runtime-bindings.json"),
-		groupsPath:         filepath.Join(appDir, "account-groups.json"),
-		store:              store,
-		engine:             engine,
-		holder:             holder,
-		http:               &http.Client{Timeout: 12 * time.Second},
-		bindings:           make(map[string]*runtimeBinding),
-		lastTargets:        make(map[string]DirectWaveRequest),
-		banStrikes:         make(map[string]*banStrikeState),
-		disconnectedAt:     make(map[string]time.Time),
-		stuckSince:         make(map[string]time.Time),
-		rateZeroSince:      make(map[string]time.Time),
-		lastRateCurr:       make(map[string]float64),
-		rejoinHistory:      make(map[string][]time.Time),
-		lastRejoinAt:       make(map[string]time.Time),
-		lastScheduledCheck: time.Now(),
-		rejoinStopCh:       make(chan struct{}),
-		authCheckURL:       "https://users.roblox.com/v1/users/authenticated",
-		authTicketURL:      "https://auth.roblox.com/v1/authentication-ticket",
+		path:                 filepath.Join(appDir, "accounts-vault.json"),
+		encPath:              filepath.Join(appDir, "vault.enc.json"),
+		bindPath:             filepath.Join(appDir, "runtime-bindings.json"),
+		groupsPath:           filepath.Join(appDir, "account-groups.json"),
+		store:                store,
+		engine:               engine,
+		holder:               holder,
+		http:                 &http.Client{Timeout: 12 * time.Second},
+		bindings:             make(map[string]*runtimeBinding),
+		lastTargets:          make(map[string]DirectWaveRequest),
+		banStrikes:           make(map[string]*banStrikeState),
+		disconnectedAt:       make(map[string]time.Time),
+		stuckSince:           make(map[string]time.Time),
+		rateZeroSince:        make(map[string]time.Time),
+		lastRateCurr:         make(map[string]float64),
+		rejoinHistory:        make(map[string][]time.Time),
+		lastRejoinAt:         make(map[string]time.Time),
+		lastScheduledCheck:   time.Now(),
+		rejoinStopCh:         make(chan struct{}),
+		authCheckURL:         "https://users.roblox.com/v1/users/authenticated",
+		authTicketURL:        "https://auth.roblox.com/v1/authentication-ticket",
+		robloxLocalAppData:   os.Getenv("LOCALAPPDATA"),
+		findErrorDialogsFn:   winapi.FindRobloxErrorDialogs,
+		dismissErrorDialogFn: winapi.DismissAndTerminateDialog,
+		authRetryBackoffs:    []time.Duration{1500 * time.Millisecond, 3000 * time.Millisecond},
+		launchRetryBackoffs:  []time.Duration{4 * time.Second, 7 * time.Second},
+		authWatchDuration:    4 * time.Second,
 	}
 	// Vault starts LOCKED until user enters local passcode via SetupPasscode() or Unlock().
 	_ = v.loadBindings()
@@ -1398,7 +1410,96 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 	return views, counts
 }
 
-// GetAuthTicket exchanges a .ROBLOSECURITY cookie for a one-time rbx-authentication-ticket.
+// ClearStaleRobloxCookies removes shared %LOCALAPPDATA%\Roblox\LocalStorage\RobloxCookies.dat
+// (and its backup/journal files) before launching a new account so Login/Negotiate.ashx never collides
+// with a previous account's cached cookie (the #1 cause of "Authentication Failed — Error Code: 403").
+// Running Roblox clients keep their authenticated session in memory and are unaffected; locked files are skipped safely.
+func ClearStaleRobloxCookies(localAppData string) int {
+	base := strings.TrimSpace(localAppData)
+	if base == "" {
+		return 0
+	}
+	lsDir := filepath.Join(base, "Roblox", "LocalStorage")
+	targets := []string{
+		"RobloxCookies.dat",
+		"RobloxCookies.dat.bak",
+		"RobloxCookies.dat-journal",
+		"RobloxCookies.dat-wal",
+		"RobloxCookies.dat-shm",
+	}
+	removed := 0
+	for _, name := range targets {
+		p := filepath.Join(lsDir, name)
+		if err := os.Remove(p); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+func (v *Vault) clearStaleRobloxCookies() int {
+	return ClearStaleRobloxCookies(v.robloxLocalAppData)
+}
+
+// SweepRobloxErrorDialogs scans and automatically dismisses blocking native Windows Roblox error
+// MessageBoxes (such as "Authentication Failed — Error Code: 403" and "Roblox Crash"), terminates
+// their zombie PID, clears stale RobloxCookies.dat on 403, and unbinds any affected account so
+// Auto-Rejoin can recover it smoothly.
+func (v *Vault) SweepRobloxErrorDialogs() []winapi.RobloxErrorDialog {
+	findFn := v.findErrorDialogsFn
+	dismissFn := v.dismissErrorDialogFn
+	if findFn == nil {
+		findFn = winapi.FindRobloxErrorDialogs
+	}
+	if dismissFn == nil {
+		dismissFn = winapi.DismissAndTerminateDialog
+	}
+	dialogs := findFn()
+	if len(dialogs) == 0 {
+		return nil
+	}
+	cleared403 := false
+	for _, d := range dialogs {
+		_ = dismissFn(d)
+		if d.Code == "403" && !cleared403 {
+			v.clearStaleRobloxCookies()
+			cleared403 = true
+		}
+		var boundAccID, boundName string
+		v.mu.Lock()
+		for accID, b := range v.bindings {
+			if b != nil && b.PID != 0 && b.PID == d.PID {
+				boundAccID = accID
+				delete(v.bindings, accID)
+				if _, hasTarget := v.lastTargets[accID]; hasTarget {
+					// Backdate disconnectedAt so Auto-Rejoin recovers within ~5s instead of waiting 20s
+					v.disconnectedAt[accID] = time.Now().Add(-15 * time.Second)
+				}
+				for _, r := range v.records {
+					if r.ID == accID {
+						boundName = r.Username
+						break
+					}
+				}
+				break
+			}
+		}
+		if boundAccID != "" {
+			v.saveBindingsLocked()
+		}
+		v.mu.Unlock()
+
+		if boundName != "" {
+			v.engine.Log("warn", "[Anti-403] Popup %q (Code %s) terdeteksi pada %s (PID %d) -> ditutup otomatis & RobloxCookies.dat dibersihkan.", d.Title, d.Code, boundName, d.PID)
+		} else {
+			v.engine.Log("warn", "[Anti-403] Popup %q (%s, PID %d, Code %s) ditutup otomatis.", d.Title, d.ExeName, d.PID, d.Code)
+		}
+	}
+	return dialogs
+}
+
+// GetAuthTicket exchanges a .ROBLOSECURITY cookie for a one-time rbx-authentication-ticket,
+// automatically retrying transient CSRF/403/429/5xx responses with short backoff.
 func (v *Vault) GetAuthTicket(cookie string) (string, error) {
 	doPost := func(csrf string) (*http.Response, error) {
 		req, err := http.NewRequest(http.MethodPost, v.authTicketURL, strings.NewReader("{}"))
@@ -1408,6 +1509,7 @@ func (v *Vault) GetAuthTicket(cookie string) (string, error) {
 		req.Header.Set("Cookie", ".ROBLOSECURITY="+cookie)
 		req.Header.Set("Referer", "https://www.roblox.com/")
 		req.Header.Set("Origin", "https://www.roblox.com")
+		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", robloxUserAgent)
 		if csrf != "" {
@@ -1416,34 +1518,66 @@ func (v *Vault) GetAuthTicket(cookie string) (string, error) {
 		return v.http.Do(req)
 	}
 
-	resp, err := doPost("")
-	if err != nil {
-		return "", err
+	maxAttempts := 1 + len(v.authRetryBackoffs)
+	if maxAttempts < 1 {
+		maxAttempts = 1
 	}
-	csrf := resp.Header.Get("x-csrf-token")
-	_ = resp.Body.Close()
+	var lastErr error
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return "", fmt.Errorf("cookie kadaluarsa / tidak valid (HTTP 401)")
-	}
-	if csrf != "" {
-		resp, err = doPost(csrf)
-		if err != nil {
-			return "", err
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 && attempt-1 < len(v.authRetryBackoffs) {
+			time.Sleep(v.authRetryBackoffs[attempt-1])
 		}
-		defer resp.Body.Close()
-	} else if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("gagal memperoleh CSRF token Roblox (HTTP %d)", resp.StatusCode)
-	}
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return "", fmt.Errorf("cookie kadaluarsa / tidak valid (HTTP 401)")
+		resp, err := doPost("")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		csrf := resp.Header.Get("x-csrf-token")
+		status1 := resp.StatusCode
+		_ = resp.Body.Close()
+
+		if status1 == http.StatusUnauthorized {
+			return "", fmt.Errorf("cookie kadaluarsa / tidak valid (HTTP 401)")
+		}
+		if csrf != "" {
+			resp, err = doPost(csrf)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			status2 := resp.StatusCode
+			ticket := resp.Header.Get("rbx-authentication-ticket")
+			_ = resp.Body.Close()
+
+			if status2 == http.StatusUnauthorized {
+				return "", fmt.Errorf("cookie kadaluarsa / tidak valid (HTTP 401)")
+			}
+			if ticket != "" {
+				return ticket, nil
+			}
+			lastErr = fmt.Errorf("rbx-authentication-ticket kosong (HTTP %d)", status2)
+			if status2 == http.StatusForbidden || status2 == http.StatusTooManyRequests || status2 >= 500 {
+				continue
+			}
+			return "", lastErr
+		}
+
+		if status1 == http.StatusOK {
+			lastErr = fmt.Errorf("rbx-authentication-ticket kosong (HTTP 200)")
+			continue
+		}
+		lastErr = fmt.Errorf("gagal memperoleh CSRF token Roblox (HTTP %d)", status1)
+		if status1 == http.StatusForbidden || status1 == http.StatusTooManyRequests || status1 >= 500 {
+			continue
+		}
+		return "", lastErr
 	}
-	ticket := resp.Header.Get("rbx-authentication-ticket")
-	if ticket == "" {
-		return "", fmt.Errorf("rbx-authentication-ticket kosong (HTTP %d)", resp.StatusCode)
+	if lastErr == nil {
+		lastErr = fmt.Errorf("gagal memperoleh auth ticket Roblox")
 	}
-	return ticket, nil
+	return "", lastErr
 }
 
 func randomTrackerID() string {
@@ -1785,70 +1919,150 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 			continue
 		}
 
-		v.waveMu.Lock()
-		v.wave.CurrentAccount = rec.Username
-		v.wave.Phase = fmt.Sprintf("[%d/%d] Mengambil auth ticket untuk %s...", idx+1, len(req.AccountIDs), rec.Username)
-		v.waveMu.Unlock()
+		maxLaunchAttempts := 1 + len(v.launchRetryBackoffs)
+		if maxLaunchAttempts < 1 {
+			maxLaunchAttempts = 1
+		}
 
-		ticket, err := v.GetAuthTicket(cookie)
-		if err != nil {
-			v.waveMu.Lock()
-			v.wave.Failed++
-			v.wave.LastError = rec.Username + ": " + err.Error()
-			v.waveMu.Unlock()
-			if strings.Contains(err.Error(), "401") {
-				v.updateCheckResult(accID, rec.Username, rec.DisplayName, rec.UserID, "dead", time.Now().Format("15:04:05"), err.Error())
-			} else {
-				v.updateCheckResult(accID, rec.Username, rec.DisplayName, rec.UserID, "warning", time.Now().Format("15:04:05"), err.Error())
+		var finalPID uint32
+		var launchSucceeded bool
+		var watchElapsed time.Duration
+
+		for attempt := 0; attempt < maxLaunchAttempts; attempt++ {
+			if ctx.Err() != nil {
+				v.setWavePhase("Dibatalkan", "")
+				return
 			}
-			v.engine.Log("error", "Gagal auth ticket %s: %v", rec.Username, err)
-			continue
-		}
-
-		params, err := BuildRobloxLaunchParams(ticket, req.PlaceID, req.JobID, req.PrivateCode)
-		if err != nil {
-			v.waveMu.Lock()
-			v.wave.Failed++
-			v.wave.LastError = err.Error()
-			v.waveMu.Unlock()
-			continue
-		}
-
-		// Snapshot PIDs before launch
-		beforePIDs := map[uint32]bool{}
-		for _, c := range v.engine.ListClients() {
-			beforePIDs[c.PID] = true
-		}
-
-		v.setWavePhase(fmt.Sprintf("[%d/%d] Meluncurkan %s...", idx+1, len(req.AccountIDs), rec.Username), "")
-		if err := winapi.OpenProtocolURI(params.URI); err != nil {
-			// Automatic fallback: launch RobloxPlayerBeta.exe / Bloxstrap / Fishstrap directly (fixes ShellExecute code 31!)
-			exePath, exeKind := optimizer.FindNewestRobloxExecutable(cfg.RobloxExePath)
-			if exePath != "" {
-				v.engine.Log("warn", "Protokol roblox-player tidak tersedia (%v) — otomatis beralih ke peluncuran langsung: %s", err, filepath.Base(exePath))
-				args := BuildDirectRobloxArgs(exeKind, ticket, params)
-				if derr := winapi.LaunchExecutable(exePath, args); derr != nil {
-					v.waveMu.Lock()
-					v.wave.Failed++
-					v.wave.LastError = derr.Error()
-					v.waveMu.Unlock()
-					v.engine.Log("error", "Gagal membuka Roblox (direct fallback) untuk %s: %v", rec.Username, derr)
-					continue
+			if attempt > 0 {
+				backoff := 4 * time.Second
+				if attempt-1 < len(v.launchRetryBackoffs) {
+					backoff = v.launchRetryBackoffs[attempt-1]
 				}
+				v.setWavePhase(fmt.Sprintf("[%d/%d] Anti-403: retry %s (%d/%d) dalam %d dtk...", idx+1, len(req.AccountIDs), rec.Username, attempt+1, maxLaunchAttempts, int(backoff.Seconds())), "")
+				v.engine.Log("warn", "[Anti-403] %s terkena Error Code 403 saat autentikasi -> membersihkan RobloxCookies.dat & mencoba ulang (%d/%d) dalam %d dtk...", rec.Username, attempt+1, maxLaunchAttempts, int(backoff.Seconds()))
+				select {
+				case <-ctx.Done():
+					v.setWavePhase("Dibatalkan", "")
+					return
+				case <-time.After(backoff):
+				}
+			}
+
+			// Clear any stale shared RobloxCookies.dat before negotiating a fresh account ticket
+			v.clearStaleRobloxCookies()
+			// Sweep any lingering native Roblox error popups before launching the next client
+			v.SweepRobloxErrorDialogs()
+
+			v.waveMu.Lock()
+			v.wave.CurrentAccount = rec.Username
+			if attempt == 0 {
+				v.wave.Phase = fmt.Sprintf("[%d/%d] Mengambil auth ticket untuk %s...", idx+1, len(req.AccountIDs), rec.Username)
 			} else {
+				v.wave.Phase = fmt.Sprintf("[%d/%d] Retry #%d auth ticket untuk %s...", idx+1, len(req.AccountIDs), attempt+1, rec.Username)
+			}
+			v.waveMu.Unlock()
+
+			ticket, err := v.GetAuthTicket(cookie)
+			if err != nil {
+				v.waveMu.Lock()
+				v.wave.Failed++
+				v.wave.LastError = rec.Username + ": " + err.Error()
+				v.waveMu.Unlock()
+				if strings.Contains(err.Error(), "401") {
+					v.updateCheckResult(accID, rec.Username, rec.DisplayName, rec.UserID, "dead", time.Now().Format("15:04:05"), err.Error())
+				} else {
+					v.updateCheckResult(accID, rec.Username, rec.DisplayName, rec.UserID, "warning", time.Now().Format("15:04:05"), err.Error())
+				}
+				v.engine.Log("error", "Gagal auth ticket %s: %v", rec.Username, err)
+				break
+			}
+
+			params, err := BuildRobloxLaunchParams(ticket, req.PlaceID, req.JobID, req.PrivateCode)
+			if err != nil {
 				v.waveMu.Lock()
 				v.wave.Failed++
 				v.wave.LastError = err.Error()
 				v.waveMu.Unlock()
-				v.engine.Log("error", "Gagal membuka Roblox untuk %s: %v (RobloxPlayerBeta.exe tidak ditemukan — install Roblox atau isi Path RobloxPlayerBeta.exe di Settings).", rec.Username, err)
+				break
+			}
+
+			// Snapshot PIDs before launch
+			beforePIDs := map[uint32]bool{}
+			for _, c := range v.engine.ListClients() {
+				beforePIDs[c.PID] = true
+			}
+
+			v.setWavePhase(fmt.Sprintf("[%d/%d] Meluncurkan %s...", idx+1, len(req.AccountIDs), rec.Username), "")
+			if err := winapi.OpenProtocolURI(params.URI); err != nil {
+				// Automatic fallback: launch RobloxPlayerBeta.exe / Bloxstrap / Fishstrap directly (fixes ShellExecute code 31!)
+				exePath, exeKind := optimizer.FindNewestRobloxExecutable(cfg.RobloxExePath)
+				if exePath != "" {
+					v.engine.Log("warn", "Protokol roblox-player tidak tersedia (%v) — otomatis beralih ke peluncuran langsung: %s", err, filepath.Base(exePath))
+					args := BuildDirectRobloxArgs(exeKind, ticket, params)
+					if derr := winapi.LaunchExecutable(exePath, args); derr != nil {
+						v.waveMu.Lock()
+						v.wave.Failed++
+						v.wave.LastError = derr.Error()
+						v.waveMu.Unlock()
+						v.engine.Log("error", "Gagal membuka Roblox (direct fallback) untuk %s: %v", rec.Username, derr)
+						break
+					}
+				} else {
+					v.waveMu.Lock()
+					v.wave.Failed++
+					v.wave.LastError = err.Error()
+					v.waveMu.Unlock()
+					v.engine.Log("error", "Gagal membuka Roblox untuk %s: %v (RobloxPlayerBeta.exe tidak ditemukan — install Roblox atau isi Path RobloxPlayerBeta.exe di Settings).", rec.Username, err)
+					break
+				}
+			}
+
+			v.setWavePhase(fmt.Sprintf("Menunggu proses & autentikasi %s...", rec.Username), "")
+
+			// Wait up to 18s for new RobloxPlayerBeta PID to spawn while watching for immediate Error 403 popups
+			newPID, hitErrDlg := v.waitForNewPIDOrErrorDialog(ctx, beforePIDs, 18*time.Second)
+			if hitErrDlg {
+				v.clearStaleRobloxCookies()
+				if attempt+1 >= maxLaunchAttempts {
+					v.waveMu.Lock()
+					v.wave.Failed++
+					v.wave.LastError = rec.Username + ": Authentication Failed (Error Code 403) setelah 3x percobaan"
+					v.waveMu.Unlock()
+					v.engine.Log("error", "[Anti-403] %s gagal %dx berturut-turut (Error Code 403) — kemungkinan rate-limit IP sementara, naikkan jeda antar-client di Settings.", rec.Username, maxLaunchAttempts)
+				}
 				continue
 			}
+
+			// Brief post-spawn auth watch window (default 4s) to catch RobloxPlayerBeta Error 403 MessageBox right after startup
+			if newPID != 0 && v.authWatchDuration > 0 {
+				watchStart := time.Now()
+				postErrHit := v.watchPIDForErrorDialog(ctx, newPID, beforePIDs, v.authWatchDuration)
+				watchElapsed = time.Since(watchStart)
+				if postErrHit {
+					v.clearStaleRobloxCookies()
+					if attempt+1 >= maxLaunchAttempts {
+						v.waveMu.Lock()
+						v.wave.Failed++
+						v.wave.LastError = rec.Username + ": Authentication Failed (Error Code 403) setelah 3x percobaan"
+						v.waveMu.Unlock()
+						v.engine.Log("error", "[Anti-403] %s gagal %dx berturut-turut (Error Code 403) — kemungkinan rate-limit IP sementara, naikkan jeda antar-client di Settings.", rec.Username, maxLaunchAttempts)
+					}
+					continue
+				}
+			}
+
+			finalPID = newPID
+			launchSucceeded = true
+			break
+		}
+
+		if !launchSucceeded {
+			continue
 		}
 
 		v.waveMu.Lock()
 		v.wave.Completed++
 		v.wave.LaunchedIDs = append(v.wave.LaunchedIDs, accID)
-		v.wave.Phase = fmt.Sprintf("Menunggu proses %s muncul...", rec.Username)
 		v.waveMu.Unlock()
 
 		// Record target for optional Auto-Rejoin Watchdog
@@ -1862,13 +2076,10 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 		delete(v.disconnectedAt, accID)
 		v.mu.Unlock()
 
-		// Wait up to 18s for new RobloxPlayerBeta PID to spawn, then let it boot at FULL speed!
-		// Background optimizer will smoothly apply CPU Cap / EcoQoS / Trim RAM after StartupGraceSec (25s).
-		newPID := v.waitForNewPID(ctx, beforePIDs, 18*time.Second)
-		if newPID != 0 {
+		if finalPID != 0 {
 			v.mu.Lock()
 			v.bindings[accID] = &runtimeBinding{
-				PID:         newPID,
+				PID:         finalPID,
 				LaunchedAt:  time.Now(),
 				PlaceID:     req.PlaceID,
 				JobID:       req.JobID,
@@ -1886,21 +2097,25 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 						return
 					}
 				}
-			}(newPID, rec.Username)
+			}(finalPID, rec.Username)
 
-			v.engine.Log("info", "Akun %s diluncurkan (PID %d). Booting dengan kecepatan penuh (optimasi otomatis aktif setelah %d dtk).", rec.Username, newPID, cfg.StartupGraceSec)
+			v.engine.Log("info", "Akun %s diluncurkan (PID %d). Booting dengan kecepatan penuh (optimasi otomatis aktif setelah %d dtk).", rec.Username, finalPID, cfg.StartupGraceSec)
 		} else {
 			v.engine.Log("warn", "Proses baru untuk %s belum terdeteksi dalam 18 dtk (pastikan Roblox Player terinstall & Mutex aktif sebelum Roblox dibuka).", rec.Username)
 		}
 
-		// Safe per-client delay before next account (supports custom fixed or random Min-Max seconds)
+		// Safe per-client delay before next account (subtracting authWatch elapsed so healthy launches stay snappy)
 		if idx < len(req.AccountIDs)-1 {
 			delay, label := PickRelaunchDelaySec(cfg)
+			rem := time.Duration(delay)*time.Second - watchElapsed
+			if rem < 2*time.Second {
+				rem = 2 * time.Second
+			}
 			v.setWavePhase(fmt.Sprintf("Jeda %d dtk (%s) sebelum akun berikutnya...", delay, label), "")
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Duration(delay) * time.Second):
+			case <-time.After(rem):
 			}
 		}
 	}
@@ -2062,6 +2277,10 @@ func (v *Vault) StopAutoRejoinLoop() {
 
 func (v *Vault) checkAutoRejoinTick() {
 	cfg := v.store.Get()
+
+	// 0) Auto-dismiss blocking native Windows Roblox error popups (Error Code 403, Crash, HttpError)
+	// so they never freeze an account slot or pile up on the VPS screen.
+	v.SweepRobloxErrorDialogs()
 
 	// 1) System Commit RAM High Alert (runs even if Auto-Rejoin is off)
 	if cfg.NotifyOnHighRam && v.notifier != nil {
@@ -2497,22 +2716,47 @@ func (v *Vault) waitSystemCalm(ctx context.Context, cfg config.Config) error {
 	}
 }
 
-func (v *Vault) waitForNewPID(ctx context.Context, before map[uint32]bool, timeout time.Duration) uint32 {
+func (v *Vault) waitForNewPIDOrErrorDialog(ctx context.Context, before map[uint32]bool, timeout time.Duration) (uint32, bool) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
-			return 0
+			return 0, false
+		}
+		for _, d := range v.SweepRobloxErrorDialogs() {
+			if !before[d.PID] && (d.Code == "403" || d.Code == "http") {
+				return 0, true
+			}
 		}
 		for _, c := range v.engine.ListClients() {
 			if !before[c.PID] {
-				return c.PID
+				return c.PID, false
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return 0
-		case <-time.After(1 * time.Second):
+			return 0, false
+		case <-time.After(750 * time.Millisecond):
 		}
 	}
-	return 0
+	return 0, false
+}
+
+func (v *Vault) watchPIDForErrorDialog(ctx context.Context, pid uint32, before map[uint32]bool, dur time.Duration) bool {
+	deadline := time.Now().Add(dur)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return false
+		}
+		for _, d := range v.SweepRobloxErrorDialogs() {
+			if d.PID == pid || (!before[d.PID] && (d.Code == "403" || d.Code == "http")) {
+				return true
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(750 * time.Millisecond):
+		}
+	}
+	return false
 }

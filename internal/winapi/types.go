@@ -37,6 +37,17 @@ type WindowInfo struct {
 	Height      int32   `json:"height"`
 }
 
+// RobloxErrorDialog describes a blocking native Windows MessageBox (#32770) spawned by Roblox
+// (such as "Authentication Failed — Error Code: 403" or "Roblox Crash").
+type RobloxErrorDialog struct {
+	HWND    uintptr `json:"hwnd"`
+	PID     uint32  `json:"pid"`
+	ExeName string  `json:"exeName"`
+	Title   string  `json:"title"`
+	Body    string  `json:"body"`
+	Code    string  `json:"code"` // e.g. "403", "crash", "http", "auth"
+}
+
 type Rect struct {
 	Left   int32
 	Top    int32

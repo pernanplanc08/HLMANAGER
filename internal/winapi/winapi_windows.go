@@ -56,6 +56,8 @@ var (
 	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
 	procSystemParametersInfoW    = modUser32.NewProc("SystemParametersInfoW")
 	procGetWindow                = modUser32.NewProc("GetWindow")
+	procGetClassNameW            = modUser32.NewProc("GetClassNameW")
+	procEnumChildWindows         = modUser32.NewProc("EnumChildWindows")
 
 	procOpenProcessToken      = modAdvapi32.NewProc("OpenProcessToken")
 	procGetTokenInformation   = modAdvapi32.NewProc("GetTokenInformation")
@@ -770,24 +772,40 @@ var (
 	enumPIDsResult []WindowInfo
 )
 
+func getWindowClassName(hwnd uintptr) string {
+	var buf [64]uint16
+	n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:n])
+}
+
+func getWindowText(hwnd uintptr) string {
+	tLen, _, _ := procGetWindowTextLengthW.Call(hwnd)
+	if tLen == 0 || tLen > 4096 {
+		return ""
+	}
+	buf := make([]uint16, tLen+1)
+	procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	return syscall.UTF16ToString(buf)
+}
+
 func enumPIDsCallback(hwnd uintptr, lparam uintptr) uintptr {
 	var pid uint32
 	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 	if !enumPIDsFilter[pid] {
 		return 1
 	}
-	// Skip owned/tool windows
+	// Skip owned/tool windows and native #32770 MessageBox error dialogs (handled separately by FindRobloxErrorDialogs)
 	owner, _, _ := procGetWindow.Call(hwnd, 4) // GW_OWNER
 	if owner != 0 {
 		return 1
 	}
-	tLen, _, _ := procGetWindowTextLengthW.Call(hwnd)
-	title := ""
-	if tLen > 0 {
-		buf := make([]uint16, tLen+1)
-		procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		title = syscall.UTF16ToString(buf)
+	if getWindowClassName(hwnd) == "#32770" {
+		return 1
 	}
+	title := getWindowText(hwnd)
 	vis, _, _ := procIsWindowVisible.Call(hwnd)
 	if title == "" && vis == 0 {
 		return 1
@@ -828,6 +846,104 @@ func EnumWindowsForPIDs(pids map[uint32]bool) []WindowInfo {
 	enumPIDsFilter = nil
 	enumPIDsResult = nil
 	return out
+}
+
+var (
+	errDlgMu     sync.Mutex
+	errDlgOnce   sync.Once
+	errDlgCB     uintptr
+	errDlgChildCB uintptr
+	errDlgParts  []string
+	errDlgResult []RobloxErrorDialog
+)
+
+func enumDialogChildCallback(hwnd uintptr, lparam uintptr) uintptr {
+	cls := strings.ToLower(getWindowClassName(hwnd))
+	if cls == "button" {
+		return 1
+	}
+	txt := strings.TrimSpace(getWindowText(hwnd))
+	if txt != "" {
+		errDlgParts = append(errDlgParts, txt)
+	}
+	return 1
+}
+
+func enumRobloxErrorDialogCallback(hwnd uintptr, lparam uintptr) uintptr {
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	if vis == 0 {
+		return 1
+	}
+	if getWindowClassName(hwnd) != "#32770" {
+		return 1
+	}
+	var pid uint32
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 {
+		return 1
+	}
+	exePath := GetProcessPath(pid)
+	if !IsRobloxDialogProcess(exePath) {
+		return 1
+	}
+	title := strings.TrimSpace(getWindowText(hwnd))
+	errDlgParts = nil
+	procEnumChildWindows.Call(hwnd, errDlgChildCB, 0)
+	body := strings.TrimSpace(strings.Join(errDlgParts, "\n"))
+	errDlgParts = nil
+
+	if isErr, code := ClassifyRobloxErrorDialog(title, body); isErr {
+		errDlgResult = append(errDlgResult, RobloxErrorDialog{
+			HWND:    hwnd,
+			PID:     pid,
+			ExeName: filepath.Base(exePath),
+			Title:   title,
+			Body:    body,
+			Code:    code,
+		})
+	}
+	return 1
+}
+
+// FindRobloxErrorDialogs scans visible native Windows #32770 MessageBoxes owned by Roblox
+// processes (such as "Authentication Failed — Error Code: 403" or "Roblox Crash").
+func FindRobloxErrorDialogs() []RobloxErrorDialog {
+	errDlgMu.Lock()
+	defer errDlgMu.Unlock()
+
+	errDlgOnce.Do(func() {
+		errDlgChildCB = syscall.NewCallback(enumDialogChildCallback)
+		errDlgCB = syscall.NewCallback(enumRobloxErrorDialogCallback)
+	})
+	errDlgResult = nil
+	procEnumWindows.Call(errDlgCB, 0)
+	out := errDlgResult
+	errDlgResult = nil
+	return out
+}
+
+// DismissAndTerminateDialog closes a blocking Roblox error MessageBox via WM_CLOSE and
+// terminates its owning Roblox process so no zombie PID remains stuck on screen.
+func DismissAndTerminateDialog(d RobloxErrorDialog) error {
+	if d.HWND != 0 {
+		const wmClose = 0x0010
+		const smtoAbortIfHung = 0x0002
+		var result uintptr
+		procSendMessageTimeoutW.Call(
+			d.HWND,
+			wmClose,
+			0,
+			0,
+			smtoAbortIfHung,
+			300,
+			uintptr(unsafe.Pointer(&result)),
+		)
+	}
+	if d.PID != 0 {
+		time.Sleep(120 * time.Millisecond)
+		_ = TerminatePID(d.PID)
+	}
+	return nil
 }
 
 func GetWorkArea() Rect {

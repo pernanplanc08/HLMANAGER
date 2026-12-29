@@ -1159,7 +1159,7 @@ var (
 	reLogPlaceOnly   = regexp.MustCompile(`(?i)(?:"placeId"\s*:\s*|placeid\s*[=:]\s*)(\d{5,20})`)
 	reLogUserID      = regexp.MustCompile(`(?i)(?:authenticatedUserId|user_?id)["']?\s*(?:[:=]|%3D)\s*["']?(\d{5,15})`)
 	reLogUsername    = regexp.MustCompile(`(?i)"(?:userName|username)"\s*:\s*"([A-Za-z0-9_]{3,24})"`)
-	reLogErrorCode   = regexp.MustCompile(`(?i)(?:Error\s*Code\s*[:=]|ErrorPrompt[^\r\n]*?\bcode\s*[:=]|GuiService[^\r\n]*?errorCode\s*[:=]|\[FLog::Error\][^\r\n]*?ErrorCode\s*[:=]|รหัสข้อผิดพลาด\s*[:=])\s*(600|601|602|266|267|268|272|273|274|277|278|279|291|292|524|529|773)\b`)
+	reLogErrorCode   = regexp.MustCompile(`(?i)(?:Error\s*Code\s*[:=]|ErrorPrompt[^\r\n]*?\bcode\s*[:=]|GuiService[^\r\n]*?errorCode\s*[:=]|\[FLog::Error\][^\r\n]*?ErrorCode\s*[:=]|รหัสข้อผิดพลาด\s*[:=])\s*(600|601|602|266|267|268|272|273|274|277|278|279|291|292|403|524|529|773)\b`)
 	reLogBan600Any   = regexp.MustCompile(`(?i)\b(?:errorCode|Error\s*Code|returnCode|joinError)\s*[:=]\s*"?(600|601|602)\b`)
 	reLogGameJoinBan = regexp.MustCompile(`(?i)(?:"status"\s*:\s*12\b[^\r\n]{0,220}(?:ban|moderat|cheat)|(?:GameJoin|JoinError|JoinScript)[^\r\n]{0,220}(?:"status"\s*:\s*12\b|\b(?:errorCode|returnCode|joinError)\s*[:=]\s*60[012]\b|you were banned|banned (?:by|from) this experience|moderation message))`)
 	reLogCode600Tok  = regexp.MustCompile(`(?i)(?:error\s*code\s*[:=]?\s*60[012]\b|\(60[012]\)|\bcode\s*[:=]?\s*60[012]\b)`)
@@ -1185,6 +1185,8 @@ func classifyErrorCode(code string) (kind string, label string, defaultReason st
 		return "kicked", "DUPLICATE (273)", "Akun dibuka di perangkat lain"
 	case "291":
 		return "kicked", "KICKED (291)", "Player dihapus dari server"
+	case "403":
+		return "reconnect", "AUTH ERR (403)", "Gagal autentikasi Roblox (Error 403 — coba ulang otomatis)"
 	case "524":
 		return "kicked", "NO ACCESS (524)", "Tidak diizinkan masuk server"
 	case "277":
