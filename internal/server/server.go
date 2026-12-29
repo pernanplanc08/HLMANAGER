@@ -774,8 +774,9 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("/api/telemetry/profile", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Profile     string `json:"profile"`
-			CurrencyKey string `json:"currencyKey"`
+			Profile         string `json:"profile"`
+			CurrencyKey     string `json:"currencyKey"`
+			AutoRender3DOff *bool  `json:"autoRender3dOff,omitempty"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeErr(w, 400, err.Error())
@@ -786,12 +787,17 @@ func (s *Server) registerRoutes() {
 			prof = "auto"
 		}
 		ckey := strings.TrimSpace(body.CurrencyKey)
+		var autoOff bool
 		_ = s.store.Update(func(c *config.Config) {
 			c.TelemetryProfile = prof
 			c.TelemetryCurrencyKey = ckey
+			if body.AutoRender3DOff != nil {
+				c.AutoRender3DOff = *body.AutoRender3DOff
+			}
+			autoOff = c.AutoRender3DOff
 		})
-		s.engine.Log("info", "Profil Telemetri Game disetel ke %q (custom stat=%q).", prof, ckey)
-		writeJSON(w, 200, map[string]any{"ok": true, "profile": prof, "currencyKey": ckey})
+		s.engine.Log("info", "Profil Telemetri Game disetel ke %q (custom stat=%q, auto3dOff=%v).", prof, ckey, autoOff)
+		writeJSON(w, 200, map[string]any{"ok": true, "profile": prof, "currencyKey": ckey, "autoRender3dOff": autoOff})
 	})
 
 	s.mux.HandleFunc("/api/telemetry/install-autoexec", func(w http.ResponseWriter, r *http.Request) {

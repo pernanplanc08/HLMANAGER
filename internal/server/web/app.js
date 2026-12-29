@@ -666,6 +666,8 @@ function hydrateConfigForm(cfg) {
   if (tp) tp.value = cfg.telemetryProfile || "auto";
   const tk = document.getElementById("luaCurrencyKey");
   if (tk) tk.value = cfg.telemetryCurrencyKey || "";
+  const ar3d = document.getElementById("cfgAutoRender3dOff");
+  if (ar3d) ar3d.checked = !!cfg.autoRender3dOff;
 
   // Cluster, Remote Access, Channel, Compatibility & Webhook fields
   const cm = document.getElementById("cfgClusterMode");
@@ -812,6 +814,8 @@ function collectConfigFromForm() {
   c.defaultJobId = document.getElementById("jobIdInput").value.trim();
   const tf = document.getElementById("cfgTelemetryFolder");
   if (tf) c.telemetryFolder = tf.value.trim();
+  const ar3d = document.getElementById("cfgAutoRender3dOff");
+  if (ar3d) c.autoRender3dOff = !!ar3d.checked;
   return c;
 }
 
@@ -2837,13 +2841,34 @@ end)
 async function actionSaveTeleProfile() {
   const profile = document.getElementById("cfgTelemetryProfile")?.value || "auto";
   const currencyKey = document.getElementById("luaCurrencyKey")?.value.trim() || "";
-  const r = await api("/api/telemetry/profile", { profile, currencyKey });
+  const autoRender3dOff = !!document.getElementById("cfgAutoRender3dOff")?.checked;
+  const r = await api("/api/telemetry/profile", { profile, currencyKey, autoRender3dOff });
   if (r.ok) {
     if (currentConfig) {
       currentConfig.telemetryProfile = r.profile;
       currentConfig.telemetryCurrencyKey = r.currencyKey;
+      currentConfig.autoRender3dOff = !!r.autoRender3dOff;
     }
-    toast(`Profil Telemetri "${r.profile}" disimpan!`);
+    toast(`Profil Telemetri "${r.profile}" disimpan (Auto 3D OFF: ${r.autoRender3dOff ? "ON" : "OFF"})!`);
+  }
+}
+
+async function actionSendLuaCmd(action) {
+  const usernames = [];
+  if (typeof selectedIDs !== "undefined" && selectedIDs.size > 0 && Array.isArray(accounts)) {
+    for (const acc of accounts) {
+      if (selectedIDs.has(acc.id) && acc.username) usernames.push(acc.username);
+    }
+  }
+  const r = await api("/api/telemetry/lua-command", { action, usernames });
+  if (r.ok) {
+    const labels = {
+      render_off: "3D Render OFF",
+      render_on: "3D Render ON",
+      server_hop: "Server Hop",
+      rejoin_same: "Rejoin Server Sama",
+    };
+    toast(`Lua v4.0 "${labels[action] || action}" diantrekan ke ${r.queued || 0} akun aktif (~5-10 dtk).`);
   }
 }
 

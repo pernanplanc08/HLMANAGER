@@ -335,6 +335,7 @@
         <button class="bar-btn compact" onclick="actionTrimRam()" title="Kosongkan Working Set RAM">Trim RAM</button>
         <button class="bar-btn compact" onclick="actionArrange('ultra_micro')" title="Grid Ultra-Micro 240x150">240&times;150</button>
         <button class="bar-btn compact" id="btnGhostBottom" onclick="actionToggleGhost()" title="Ghost / Sleep AFK Mode (~0% GPU)">Ghost AFK</button>
+        <button class="bar-btn compact" onclick="actionSendLuaCmd('render_off')" title="Matikan 3D Rendering in-game via Lua v4.0 (Hemat GPU 70%)">3D OFF</button>
         <button class="bar-btn compact danger-outline" onclick="actionCloseStuck()" title="Tutup hanya jendela Banned (600) &amp; NOT IN-GAME (akun sehat aman)">Tutup Stuck</button>
         <button class="bar-btn compact danger-outline" onclick="actionCloseAll()" title="Tutup semua RobloxPlayerBeta.exe">Close All</button>
       </div>
@@ -594,10 +595,17 @@
                   <input type="text" id="luaCurrencyKey" placeholder="Contoh: Rain, Coins, Beli..." />
                 </div>
               </div>
+              <label class="check-row mt-10"><input type="checkbox" id="cfgAutoRender3dOff" /> <span>Auto 3D Render OFF saat Masuk Game (Lua v4.1 — hemat GPU otomatis)</span></label>
               <div class="row-gap mt-10" style="flex-wrap:wrap">
                 <button class="bar-btn launch-btn" onclick="actionSaveTeleProfile()">💾 Simpan Profil Game</button>
                 <button class="bar-btn" onclick="copyAutoExecLoader()">📋 Salin Loader 1-Baris (Rekomendasi)</button>
                 <button class="bar-btn ghost" onclick="copyAutoExecLua()">Salin Full Script</button>
+              </div>
+              <div class="row-gap mt-10" style="flex-wrap:wrap">
+                <button class="bar-btn compact" onclick="actionSendLuaCmd('render_off')" title="Matikan 3D Rendering pada akun terpilih / semua aktif">⚡ 3D Render OFF</button>
+                <button class="bar-btn compact" onclick="actionSendLuaCmd('render_on')" title="Nyalakan kembali 3D Rendering (override 30 menit)">👁 3D Render ON</button>
+                <button class="bar-btn compact" onclick="actionSendLuaCmd('server_hop')" title="Pindah server publik secara instan via Lua">🔀 Server Hop</button>
+                <button class="bar-btn compact" onclick="actionSendLuaCmd('rejoin_same')" title="Rejoin server yang sama via Lua">↻ Rejoin</button>
               </div>
               <div class="field-group mt-10">
                 <label class="field-lbl">Pasang Otomatis ke Folder <code>autoexec</code> Executor (opsional)</label>
@@ -808,7 +816,7 @@
 
             <div class="subcard">
               <h4>⬆ Seamless Update (SHA-256 + Auto-Rollback)</h4>
-              <p class="muted">Versi aktif: <b id="lblAppVersion">v4.1.0</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
+              <p class="muted">Versi aktif: <b id="lblAppVersion">v4.1.1</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
               <div class="row-2 mt-10">
                 <div>
                   <label class="field-lbl">Channel Update</label>

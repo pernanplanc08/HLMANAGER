@@ -2633,7 +2633,9 @@ func (v *Vault) checkAutoRejoinTick() {
 			isHung := av.Hung
 			isLoadingStuck := av.Telemetry != nil && av.Telemetry.LoadingStuck
 			// Only evaluate FPS=0 when a telemetry script (api/folder) is actively reporting for this account
+			// and 3D Rendering is NOT intentionally disabled via Lua v4.0 (3D Render OFF may pause RenderStepped).
 			isFpsZero := av.Telemetry != nil &&
+				!av.Telemetry.Render3DDisabled &&
 				(av.Telemetry.Source == "api" || av.Telemetry.Source == "folder") &&
 				av.Telemetry.FPS == 0 && av.Telemetry.AvgFPS == 0
 			if isHung || isFpsZero || isLoadingStuck {

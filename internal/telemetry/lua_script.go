@@ -124,7 +124,8 @@ local function postTelemetry(payload)
 end
 
 local fpsSamples, fpsCount = 0, 0
-local fpsConn
+local hbSamples, hbCount = 0, 0
+local fpsConn, hbConn
 fpsConn = RunService.RenderStepped:Connect(function(dt)
     if getgenv and getgenv()._HLM_TELE_VER ~= TELE_VER then
         if fpsConn then fpsConn:Disconnect() end
@@ -133,6 +134,16 @@ fpsConn = RunService.RenderStepped:Connect(function(dt)
     if dt > 0 and dt < 1 then
         fpsSamples = fpsSamples + (1 / dt)
         fpsCount = fpsCount + 1
+    end
+end)
+hbConn = RunService.Heartbeat:Connect(function(dt)
+    if getgenv and getgenv()._HLM_TELE_VER ~= TELE_VER then
+        if hbConn then hbConn:Disconnect() end
+        return
+    end
+    if dt > 0 and dt < 1 then
+        hbSamples = hbSamples + (1 / dt)
+        hbCount = hbCount + 1
     end
 end)
 
@@ -748,17 +759,24 @@ task.spawn(function()
             continue
         end
 
-        local fps = fpsCount > 0 and math.floor((fpsSamples / fpsCount) + 0.5) or 0
+        local fps = 0
+        if fpsCount > 0 then
+            fps = math.floor((fpsSamples / fpsCount) + 0.5)
+        elseif hbCount > 0 then
+            fps = math.floor((hbSamples / hbCount) + 0.5)
+        end
         fpsSamples, fpsCount = 0, 0
+        hbSamples, hbCount = 0, 0
 
+        local isGameLoaded = false
+        pcall(function() isGameLoaded = game:IsLoaded() end)
         if not hasEverLoaded then
             local okLoaded = false
             pcall(function()
-                if game:IsLoaded() and plr.Character ~= nil then okLoaded = true end
+                if isGameLoaded and plr.Character ~= nil then okLoaded = true end
             end)
             if okLoaded then hasEverLoaded = true end
         end
-        local loadingStuck = (not hasEverLoaded) and ((os.clock() - joinStartedAt) >= 120)
 
         local payload = {
             eventType = "heartbeat",
@@ -770,7 +788,7 @@ task.spawn(function()
             pingMs = readPingMs(),
             serverPlayers = #Players:GetPlayers(),
             render3dDisabled = render3dDisabled,
-            loadingStuck = loadingStuck,
+            loadingStuck = false,
             scriptVer = TELE_VER,
         }
 
@@ -807,6 +825,12 @@ task.spawn(function()
         if statCount > 0 then
             payload.stats = statsMap
         end
+
+        -- Non-character/menu/garage games count as loaded once game:IsLoaded() AND live stats/currency arrive
+        if not hasEverLoaded and isGameLoaded and (statCount > 0 or payload.currency ~= nil or payload.level ~= nil) then
+            hasEverLoaded = true
+        end
+        payload.loadingStuck = (not hasEverLoaded) and ((os.clock() - joinStartedAt) >= 120)
 
         -- Evaluate AFK / Stuck (position unchanged <1.5 studs for >=5m AND currency didn't increase)
         local nowClk = os.clock()
