@@ -61,8 +61,8 @@ func GenerateAutoExecLua(port int, profile, customCurrencyKey string) string {
 	escKey := strings.ReplaceAll(strings.TrimSpace(customCurrencyKey), `\`, `\\`)
 	escKey = strings.ReplaceAll(escKey, `"`, `\"`)
 
-	const tpl = `-- HLMANAGER v3.4.2 Dynamic Telemetry Script (Profile: __PROFILE__ | 100% Lokal, Read-Only, Zero-Cookie)
-local TELE_VER = "3.4.2"
+	const tpl = `-- HLMANAGER v3.9.0 Dynamic Telemetry & Ban/Kick Hook Script (Profile: __PROFILE__ | 100% Lokal, Read-Only, Zero-Cookie)
+local TELE_VER = "3.9.0"
 if getgenv then
     if getgenv()._HLM_TELE_VER == TELE_VER then return end
     getgenv()._HLM_TELE_VER = TELE_VER
@@ -72,6 +72,8 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
+local GuiService = game:GetService("GuiService")
+local StatsService = game:GetService("Stats")
 
 local req = (syn and syn.request) or http_request or request or (fluxus and fluxus.request)
 if not req then return end
@@ -80,7 +82,8 @@ local ENDPOINT = "http://127.0.0.1:__PORT__/api/telemetry"
 local PROFILE = "__PROFILE__"
 local CUSTOM_KEY = "__CUSTOM_KEY__"
 local RAYCITY_PLACE_ID = 117419079466193
-local FALLBACK_KEYS = { "rain", "coins", "coin", "cash", "money", "gold", "gems", "beli", "yen", "points", "balance" }
+local FALLBACK_KEYS = { "rain", "coins", "coin", "cash", "money", "gold", "gems", "gem", "beli", "yen", "bucks", "diamonds", "diamond", "points", "balance", "berries", "fragments", "tokens" }
+local EXTRA_FOLDERS = { "Data", "Stats", "PlayerStats", "Currency", "Values", "Inventory", "Profile" }
 local ANCHOR_SET = {
     ["rain"] = true,
     ["rain per hour"] = true,
@@ -92,6 +95,17 @@ local ANCHOR_SET = {
     ["fps"] = true,
     ["show the game"] = true,
 }
+
+local function postTelemetry(payload)
+    pcall(function()
+        req({
+            Url = ENDPOINT,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode(payload),
+        })
+    end)
+end
 
 local fpsSamples, fpsCount = 0, 0
 local fpsConn
@@ -111,6 +125,30 @@ local function stripRich(s)
     local clean = s:gsub("<[^>]+>", "")
     clean = clean:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
     return clean
+end
+
+local function isSensitiveKey(name)
+    local low = string.lower(tostring(name or ""))
+    return low:find("cookie", 1, true) or low:find("token", 1, true) or low:find("secret", 1, true) or low:find("pass", 1, true) or low:find("auth", 1, true)
+end
+
+local function formatStatValue(v)
+    local tv = type(v)
+    if tv == "number" then
+        local av = math.abs(v)
+        if av >= 1e9 then return string.format("%.2fB", v / 1e9) end
+        if av >= 1e6 then return string.format("%.2fM", v / 1e6) end
+        if av >= 1e4 then return string.format("%.1fK", v / 1e3) end
+        if math.floor(v) == v then return tostring(math.floor(v)) end
+        return string.format("%.1f", v)
+    elseif tv == "string" then
+        local c = stripRich(v)
+        if #c > 32 then c = string.sub(c, 1, 32) end
+        return c
+    elseif tv == "boolean" then
+        return v and "Yes" or "No"
+    end
+    return ""
 end
 
 -- Strict pure numeric token parser: matches "15.9M", "1,285,353", "+3,645,553", "5"
@@ -171,28 +209,85 @@ local function isReallyVisible(obj)
     return true
 end
 
-local function readLeaderstats(plr)
-    local ls = plr:FindFirstChild("leaderstats")
-    if not ls then return nil, nil, nil end
+-- Universal Multi-Game TrackStat Collector:
+-- 1) Reads ALL leaderstats (up to 12) into stats map + picks primary currency & level
+-- 2) Falls back to Player:GetAttributes() & common stat folders (Data/Stats/Currency/Values)
+local function readUniversalStats(plr)
+    local statsMap = {}
+    local statCount = 0
     local currVal, currName, lvlVal = nil, nil, nil
-    for _, ch in ipairs(ls:GetChildren()) do
-        if ch:IsA("IntValue") or ch:IsA("NumberValue") then
-            local low = string.lower(ch.Name)
-            if low == "level" or low == "lvl" or low == "lv" then
-                lvlVal = ch.Value
+
+    local function considerStat(name, rawVal)
+        if not name or name == "" or isSensitiveKey(name) then return end
+        local low = string.lower(name)
+        local numVal = nil
+        if type(rawVal) == "number" then
+            numVal = rawVal
+        elseif type(rawVal) == "string" then
+            numVal = parsePureNumber(rawVal)
+        end
+
+        if numVal ~= nil then
+            if (low == "level" or low == "lvl" or low == "lv") and lvlVal == nil then
+                lvlVal = math.floor(numVal)
             elseif CUSTOM_KEY ~= "" and low == string.lower(CUSTOM_KEY) then
-                currVal, currName = ch.Value, ch.Name
+                currVal, currName = numVal, name
             elseif currVal == nil then
                 for _, k in ipairs(FALLBACK_KEYS) do
                     if string.find(low, k, 1, true) then
-                        currVal, currName = ch.Value, ch.Name
+                        currVal, currName = numVal, name
                         break
                     end
                 end
             end
         end
+
+        if statCount < 12 and statsMap[name] == nil then
+            local formatted = formatStatValue(rawVal)
+            if formatted ~= "" then
+                statsMap[name] = formatted
+                statCount = statCount + 1
+            end
+        end
     end
-    return currVal, currName, lvlVal
+
+    local ls = plr:FindFirstChild("leaderstats")
+    if ls then
+        for _, ch in ipairs(ls:GetChildren()) do
+            if ch:IsA("IntValue") or ch:IsA("NumberValue") or ch:IsA("StringValue") or ch:IsA("IntConstrainedValue") then
+                pcall(function() considerStat(ch.Name, ch.Value) end)
+            end
+        end
+    end
+
+    if statCount < 3 then
+        pcall(function()
+            local attrs = plr:GetAttributes()
+            if type(attrs) == "table" then
+                for k, v in pairs(attrs) do
+                    if type(v) == "number" or (type(v) == "string" and #v <= 24) then
+                        considerStat(tostring(k), v)
+                    end
+                end
+            end
+        end)
+    end
+
+    if statCount < 4 then
+        for _, fname in ipairs(EXTRA_FOLDERS) do
+            local folder = plr:FindFirstChild(fname)
+            if folder then
+                for _, ch in ipairs(folder:GetChildren()) do
+                    if ch:IsA("IntValue") or ch:IsA("NumberValue") or ch:IsA("StringValue") then
+                        pcall(function() considerStat(ch.Name, ch.Value) end)
+                    end
+                end
+            end
+            if statCount >= 8 then break end
+        end
+    end
+
+    return currVal, currName, lvlVal, statsMap, statCount
 end
 
 local function collectRoots(plr)
@@ -258,7 +353,6 @@ local function readRaycityOverlay(plr)
     local ok, desc = pcall(function() return overlayGui:GetDescendants() end)
     if not ok or not desc then return out end
 
-    -- Collect ONLY truly visible TextLabels (never TextButtons or hidden Hub settings)
     local visLabels = {}
     for _, obj in ipairs(desc) do
         if obj:IsA("TextLabel") and isReallyVisible(obj) then
@@ -409,7 +503,6 @@ local function readRaycityOverlay(plr)
         out.level = fallbackLevel
     end
 
-    -- Find activity line directly below the big session timer (e.g. "Swimming the boss - HP 82% - 3:12 left")
     if timerItem then
         local bestAct, bestDist = nil, 1e9
         for _, item in ipairs(visLabels) do
@@ -434,48 +527,227 @@ local function readRaycityOverlay(plr)
     return out
 end
 
+-- Real-time ErrorPrompt / Ban / Kick / Disconnect Hook (v3.9.0)
+local function extractErrorCodeString(errEnum, msg)
+    local ok, val = pcall(function() return errEnum and errEnum.Value end)
+    if ok and type(val) == "number" and val > 0 then
+        return tostring(math.floor(val))
+    end
+    if type(msg) == "string" then
+        local c = msg:match("[Ee]rror%s+[Cc]ode%s*:%s*(%d+)")
+        if c then return c end
+    end
+    return ""
+end
+
+local function readActiveErrorPrompt()
+    local title, msg = "", ""
+    pcall(function()
+        local pg = CoreGui:FindFirstChild("RobloxPromptGui")
+        if not pg then return end
+        local overlay = pg:FindFirstChild("promptOverlay")
+        if not overlay then return end
+        local prompt = overlay:FindFirstChild("ErrorPrompt")
+        if not prompt then return end
+        for _, d in ipairs(prompt:GetDescendants()) do
+            if d:IsA("TextLabel") then
+                local n = string.lower(d.Name)
+                local t = stripRich(d.Text)
+                if t ~= "" then
+                    if n == "errortitle" or n == "title" then
+                        title = t
+                    elseif n == "errormessage" or n == "message" then
+                        msg = t
+                    end
+                end
+            end
+        end
+    end)
+    return title, msg
+end
+
+local function readPingMs()
+    local ms = 0
+    pcall(function()
+        local net = StatsService and StatsService:FindFirstChild("Network")
+        local items = net and net:FindFirstChild("ServerStatsItem")
+        local dp = items and items:FindFirstChild("Data Ping")
+        if dp and dp.GetValue then
+            ms = math.floor(dp:GetValue() + 0.5)
+        end
+    end)
+    return ms
+end
+
 task.spawn(function()
     local plr = Players.LocalPlayer or Players.PlayerAdded:Wait()
     local useRaycity = (PROFILE == "raycity") or (PROFILE == "auto" and game.PlaceId == RAYCITY_PLACE_ID)
+
+    local lastErrSentSig = ""
+    local lastErrSentAt = 0
+    local function reportErrorPrompt(codeStr, titleStr, msgStr)
+        local c = tostring(codeStr or "")
+        local t = stripRich(tostring(titleStr or ""))
+        local m = stripRich(tostring(msgStr or ""))
+        if c == "" and t == "" and m == "" then return end
+        local sig = c .. "|" .. t .. "|" .. m
+        local now = os.clock()
+        if sig == lastErrSentSig and (now - lastErrSentAt) < 15 then return end
+        lastErrSentSig = sig
+        lastErrSentAt = now
+        postTelemetry({
+            eventType = "error_prompt",
+            username = plr.Name,
+            userId = plr.UserId,
+            placeId = tostring(game.PlaceId or ""),
+            jobId = tostring(game.JobId or ""),
+            luaErrorCode = c,
+            luaErrorTitle = t,
+            luaErrorMessage = m,
+            scriptVer = TELE_VER,
+        })
+    end
+
+    -- Hook 1: GuiService.ErrorMessageChanged (fires instantaneously on Kick / Ban / Disconnect)
+    pcall(function()
+        local errConn
+        errConn = GuiService.ErrorMessageChanged:Connect(function()
+            if getgenv and getgenv()._HLM_TELE_VER ~= TELE_VER then
+                if errConn then errConn:Disconnect() end
+                return
+            end
+            task.defer(function()
+                local gMsg = ""
+                local gCode = nil
+                pcall(function() gMsg = GuiService:GetErrorMessage() end)
+                pcall(function() gCode = GuiService:GetErrorCode() end)
+                local pTitle, pMsg = readActiveErrorPrompt()
+                local finalMsg = (pMsg ~= "" and pMsg) or gMsg
+                local codeStr = extractErrorCodeString(gCode, finalMsg)
+                if codeStr ~= "" or finalMsg ~= "" then
+                    reportErrorPrompt(codeStr, pTitle, finalMsg)
+                end
+            end)
+        end)
+    end)
+
+    -- Hook 2: RobloxPromptGui.promptOverlay ChildAdded (catches custom ErrorPrompt modals)
+    task.spawn(function()
+        pcall(function()
+            local pg = CoreGui:WaitForChild("RobloxPromptGui", 15)
+            local overlay = pg and pg:WaitForChild("promptOverlay", 15)
+            if not overlay then return end
+            local ovConn
+            ovConn = overlay.ChildAdded:Connect(function(ch)
+                if getgenv and getgenv()._HLM_TELE_VER ~= TELE_VER then
+                    if ovConn then ovConn:Disconnect() end
+                    return
+                end
+                if ch and ch.Name == "ErrorPrompt" then
+                    task.wait(0.25)
+                    local pTitle, pMsg = readActiveErrorPrompt()
+                    local gCode = nil
+                    pcall(function() gCode = GuiService:GetErrorCode() end)
+                    local codeStr = extractErrorCodeString(gCode, pMsg)
+                    reportErrorPrompt(codeStr, pTitle, pMsg)
+                end
+            end)
+        end)
+    end)
+
+    -- AFK / Stuck detector (tracks character HRP movement + currency delta)
+    local lastPos = nil
+    local lastMovedAt = os.clock()
+    local lastCurrVal = nil
 
     while (not getgenv) or getgenv()._HLM_TELE_VER == TELE_VER do
         task.wait(10)
         if getgenv and getgenv()._HLM_TELE_VER ~= TELE_VER then break end
 
+        -- If an ErrorPrompt is currently on screen, report it instead of healthy heartbeat
+        local pTitle, pMsg = readActiveErrorPrompt()
+        if pMsg ~= "" then
+            local gCode = nil
+            pcall(function() gCode = GuiService:GetErrorCode() end)
+            reportErrorPrompt(extractErrorCodeString(gCode, pMsg), pTitle, pMsg)
+            continue
+        end
+
         local fps = fpsCount > 0 and math.floor((fpsSamples / fpsCount) + 0.5) or 0
         fpsSamples, fpsCount = 0, 0
 
         local payload = {
+            eventType = "heartbeat",
             username = plr.Name,
             userId = plr.UserId,
+            placeId = tostring(game.PlaceId or ""),
+            jobId = tostring(game.JobId or ""),
             fps = fps,
+            pingMs = readPingMs(),
+            serverPlayers = #Players:GetPlayers(),
             scriptVer = TELE_VER,
         }
+
+        local currVal, currName, lvlVal, statsMap, statCount = readUniversalStats(plr)
 
         if useRaycity then
             local rc = readRaycityOverlay(plr)
             for k, v in pairs(rc) do payload[k] = v end
+            if rc.currency ~= nil then
+                statsMap[rc.currencyLabel or "Rain"] = formatStatValue(rc.currency)
+                statCount = statCount + 1
+            end
+            if rc.ratePerHour ~= nil then
+                statsMap["Rate/h"] = formatStatValue(rc.ratePerHour)
+                statCount = statCount + 1
+            end
+            if rc.level ~= nil then
+                statsMap["Lv"] = tostring(rc.level)
+                statCount = statCount + 1
+            end
+            if rc.questsDone ~= nil then
+                statsMap["Quests"] = tostring(rc.questsDone)
+                statCount = statCount + 1
+            end
         end
 
-        if payload.currency == nil or payload.level == nil then
-            local currVal, currName, lvlVal = readLeaderstats(plr)
-            if payload.currency == nil and currVal ~= nil then
-                payload.currency = currVal
-                payload.currencyLabel = currName
-            end
-            if payload.level == nil and lvlVal ~= nil then
-                payload.level = lvlVal
-            end
+        if payload.currency == nil and currVal ~= nil then
+            payload.currency = currVal
+            payload.currencyLabel = currName
+        end
+        if payload.level == nil and lvlVal ~= nil then
+            payload.level = lvlVal
+        end
+        if statCount > 0 then
+            payload.stats = statsMap
         end
 
+        -- Evaluate AFK / Stuck (position unchanged <1.5 studs for >=5m AND currency didn't increase)
+        local nowClk = os.clock()
+        local currMoved = false
+        if payload.currency ~= nil then
+            if lastCurrVal ~= nil and payload.currency ~= lastCurrVal then
+                currMoved = true
+            end
+            lastCurrVal = payload.currency
+        end
         pcall(function()
-            req({
-                Url = ENDPOINT,
-                Method = "POST",
-                Headers = { ["Content-Type"] = "application/json" },
-                Body = HttpService:JSONEncode(payload),
-            })
+            local ch = plr.Character
+            local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local pos = hrp.Position
+                if lastPos == nil or (pos - lastPos).Magnitude >= 1.5 then
+                    lastPos = pos
+                    lastMovedAt = nowClk
+                end
+            end
         end)
+        if currMoved then
+            lastMovedAt = nowClk
+        end
+        payload.afkStuck = (lastPos ~= nil) and ((nowClk - lastMovedAt) >= 300)
+
+        postTelemetry(payload)
     end
 end)
 `

@@ -1148,7 +1148,7 @@ func focusWinCallback(hwnd uintptr, lparam uintptr) uintptr {
 	buf := make([]uint16, n+1)
 	procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), n+1)
 	title := strings.TrimSpace(syscall.UTF16ToString(buf))
-	if strings.HasPrefix(title, "HLMANAGER ") || strings.HasPrefix(title, "RoScale64 ") {
+	if IsLocalManagerWindowTitle(title) {
 		focusWinFound = hwnd
 		return 0
 	}
@@ -1174,6 +1174,13 @@ func focusExistingManagerWindow() bool {
 	return false
 }
 
+// OpenInDefaultBrowser opens the local dashboard URL directly in the user's default web browser.
+func OpenInDefaultBrowser(url string) {
+	verb, _ := syscall.UTF16PtrFromString("open")
+	target, _ := syscall.UTF16PtrFromString(url)
+	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, uintptr(SWShowNormal))
+}
+
 func OpenDesktopApp(url string) {
 	if focusExistingManagerWindow() {
 		return
@@ -1186,15 +1193,13 @@ func OpenDesktopApp(url string) {
 	}
 	for _, bin := range candidates {
 		if _, err := os.Stat(bin); err == nil {
-			cmd := exec.Command(bin, "--app="+url, "--window-size=1180,780")
+			cmd := exec.Command(bin, "--new-window", "--app="+url, "--window-size=1180,780")
 			if err := cmd.Start(); err == nil {
 				return
 			}
 		}
 	}
-	verb, _ := syscall.UTF16PtrFromString("open")
-	target, _ := syscall.UTF16PtrFromString(url)
-	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, uintptr(SWShowNormal))
+	OpenInDefaultBrowser(url)
 }
 
 // OpenFolderInExplorer opens a local directory directly in Windows File Explorer.

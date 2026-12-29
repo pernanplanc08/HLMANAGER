@@ -78,10 +78,12 @@ type Config struct {
 	NotifyOnHighRam     bool   `json:"notifyOnHighRam"`
 	AutoRecycleOnLeak   bool   `json:"autoRecycleOnLeak"`
 
-	// Optional GitHub Releases Update Checker
+	// Optional GitHub Releases Update Checker & App-Style Auto-Updater (v3.9+)
 	UpdateGitHubRepo  string `json:"updateGitHubRepo"`
 	UpdateGitHubToken string `json:"updateGitHubToken,omitempty"`
 	UpdateChannel     string `json:"updateChannel,omitempty"` // "stable" (default) or "beta"
+	AutoCheckUpdate   bool   `json:"autoCheckUpdate"`         // Default true: check GitHub releases on startup & every 6h
+	AutoApplyUpdate   bool   `json:"autoApplyUpdate"`         // Opt-in: automatically download & apply update when idle
 
 	// Advanced Roblox Compatibility & Executor Companion Overrides
 	RobloxMutexName       string `json:"robloxMutexName,omitempty"`       // Default: ROBLOX_singletonEvent
@@ -96,6 +98,7 @@ type Config struct {
 	ScheduledCheckHours     int    `json:"scheduledCheckHours,omitempty"`     // Periodic auto-check cookies every N hours (0 = off)
 	ScheduledRecycleHours   int    `json:"scheduledRecycleHours,omitempty"`   // Legacy hours-only rolling restart (superseded by ScheduledRecycleMinutes)
 	ScheduledRecycleMinutes int    `json:"scheduledRecycleMinutes,omitempty"` // Custom scheduled auto-relaunch interval in minutes (0 = off, e.g. 60, 180)
+	AutoCleanCacheHours     int    `json:"autoCleanCacheHours,omitempty"`     // Periodic safe Roblox cache clean every N hours (0 = off, e.g. 12 or 24)
 	RelaunchDelayMode       string `json:"relaunchDelayMode,omitempty"`       // "fixed" or "random" delay between clients
 	RelaunchDelayMinSec     int    `json:"relaunchDelayMinSec,omitempty"`     // Fixed delay or random min seconds per client (default 10)
 	RelaunchDelayMaxSec     int    `json:"relaunchDelayMaxSec,omitempty"`     // Random max seconds per client (default 30)
@@ -151,6 +154,8 @@ func Default() Config {
 		RemoteAccessEnabled: false,
 		UpdateGitHubRepo:    "pernanplanc08/HLMANAGER",
 		UpdateChannel:       "stable",
+		AutoCheckUpdate:     true,
+		AutoApplyUpdate:     false,
 		RobloxMutexName:     "ROBLOX_singletonEvent",
 		NotifyOnDeadCookie:  true,
 		NotifyOnNodeOffline: true,

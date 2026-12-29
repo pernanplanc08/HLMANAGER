@@ -246,7 +246,8 @@ func main() {
 	// Start native Windows System Tray icon so closing the UI window keeps HLMANAGER alive & reachable!
 	if winapi.IsWindows() {
 		winapi.StartTray("HLMANAGER v"+instance.AppVersion, winapi.TrayCallbacks{
-			OnOpen: func() { winapi.OpenDesktopApp(actualURL) },
+			OnOpen:        func() { winapi.OpenDesktopApp(actualURL) },
+			OnOpenBrowser: func() { winapi.OpenInDefaultBrowser(actualURL) },
 			OnTrimRAM: func() {
 				engine.TrimAllRAM()
 			},

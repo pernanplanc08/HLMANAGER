@@ -12,6 +12,7 @@ import (
 // TrayCallbacks defines actions invoked from the Windows System Tray icon.
 type TrayCallbacks struct {
 	OnOpen        func()
+	OnOpenBrowser func()
 	OnTrimRAM     func()
 	OnToggleGhost func()
 	OnLockVault   func()
@@ -44,11 +45,12 @@ const (
 
 	idiApplication = 32512
 
-	trayCmdOpen  = 1001
-	trayCmdTrim  = 1002
-	trayCmdGhost = 1003
-	trayCmdLock  = 1004
-	trayCmdQuit  = 1005
+	trayCmdOpen        = 1001
+	trayCmdTrim        = 1002
+	trayCmdGhost       = 1003
+	trayCmdLock        = 1004
+	trayCmdQuit        = 1005
+	trayCmdOpenBrowser = 1006
 )
 
 var (
@@ -151,6 +153,10 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			if cb.OnOpen != nil {
 				go cb.OnOpen()
 			}
+		case trayCmdOpenBrowser:
+			if cb.OnOpenBrowser != nil {
+				go cb.OnOpenBrowser()
+			}
 		case trayCmdTrim:
 			if cb.OnTrimRAM != nil {
 				go cb.OnTrimRAM()
@@ -194,6 +200,7 @@ func showTrayMenu(hwnd uintptr) {
 	}
 
 	addItem(trayCmdOpen, "Buka Dashboard HLMANAGER")
+	addItem(trayCmdOpenBrowser, "Buka di Browser Biasa")
 	addSep()
 	addItem(trayCmdTrim, "Trim All RAM Roblox")
 	addItem(trayCmdGhost, "Toggle Ghost AFK Mode")

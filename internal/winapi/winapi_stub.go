@@ -45,6 +45,7 @@ func RegDeleteHKCUValue(subKey, valueName string) error             { return nil
 func RegReadHKLMStringList(subKey, valueName string) ([]string, error) { return nil, fmt.Errorf("hanya tersedia di Windows") }
 func RegWriteHKLMMultiSZ(subKey, valueName string, values []string) error { return fmt.Errorf("hanya tersedia di Windows") }
 func OpenDesktopApp(url string)                                     {}
+func OpenInDefaultBrowser(url string)                               {}
 func OpenFolderInExplorer(dir string) error                         { return fmt.Errorf("hanya tersedia di Windows") }
 func FindRobloxErrorDialogs() []RobloxErrorDialog                   { return nil }
 func DismissAndTerminateDialog(d RobloxErrorDialog) error           { return nil }

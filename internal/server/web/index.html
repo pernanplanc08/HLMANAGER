@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HLMANAGER v3.4.0 — Secure Core &amp; Remote Ready Manager</title>
+  <title>HLMANAGER Local — v3.9.0</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -22,7 +22,7 @@
         <button type="submit" id="remoteLoginBtn" class="bar-btn launch-btn full-btn mt-12">Masuk Dashboard</button>
       </form>
       <div class="lock-meta">
-        <span>🛡️ HTTPS Session Auth &bull; Anti Brute-Force &bull; Zero-Cookie &bull; v3.4</span>
+        <span>🛡️ HTTPS Session Auth &bull; Anti Brute-Force &bull; Zero-Cookie &bull; v3.9</span>
       </div>
     </div>
   </div>
@@ -49,7 +49,7 @@
       </form>
 
       <div class="lock-meta">
-        <span>🔒 PBKDF2-HMAC-SHA256 (310k) &bull; AES-256-GCM &bull; v3.4</span>
+        <span>🔒 PBKDF2-HMAC-SHA256 (310k) &bull; AES-256-GCM &bull; v3.9</span>
       </div>
     </div>
   </div>
@@ -59,7 +59,7 @@
     <header class="topbar">
       <div class="top-left">
         <div class="brand-emblem">HL</div>
-        <span class="brand-title">HLMANAGER <b>3.4.0</b></span>
+        <span class="brand-title">HLMANAGER <b id="lblBrandVersion">3.9.0</b></span>
         <span class="divider">|</span>
         <div class="sys-strip">
           <span id="topSysCpu">CPU 0%</span>
@@ -98,6 +98,19 @@
         </button>
       </div>
     </header>
+
+    <!-- APP-STYLE AUTO-UPDATE NOTIFICATION BANNER -->
+    <div id="updateNotifyBanner" class="update-notify-banner hidden">
+      <div class="unb-left">
+        <span class="unb-badge">UPDATE BARU</span>
+        <span id="unbMessage">Update terbaru HLMANAGER tersedia — klik Update Sekarang untuk menerapkan secara mulus tanpa menutup Roblox.</span>
+      </div>
+      <div class="unb-actions">
+        <button id="unbBtnApply" class="bar-btn compact launch-btn" onclick="actionDownloadOnlineUpdate(true)">⬆ Update Sekarang</button>
+        <a id="unbLinkRelease" class="bar-btn compact ghost" href="#" target="_blank" rel="noopener">Lihat Rilis</a>
+        <button class="btn-xs" onclick="dismissUpdateBanner()" title="Sembunyikan sementara">Nanti</button>
+      </div>
+    </div>
 
     <!-- GLOWING KPI / FILTER CARDS ROW -->
     <section class="kpi-strip">
@@ -446,6 +459,17 @@
                 <button class="bar-btn" onclick="actionTrimRam()">Trim RAM Biasa</button>
                 <button class="bar-btn ghost" onclick="actionCleanRobloxCache()" title="Bersihkan RobloxCookies.dat lama, log >24 jam &amp; cache HTTP Roblox (aman untuk akun in-game)">Bersihkan Cache Roblox</button>
               </div>
+              <div class="row-2 mt-10" style="align-items:end">
+                <div>
+                  <label class="field-lbl">Auto-Clean Cache Roblox Terjadwal</label>
+                  <select id="cfgAutoCleanCacheHours" onchange="saveConfig(false)">
+                    <option value="0">Nonaktif (Manual)</option>
+                    <option value="12">Otomatis tiap 12 Jam</option>
+                    <option value="24">Otomatis tiap 24 Jam</option>
+                  </select>
+                </div>
+                <div class="muted" style="font-size:11px;padding-bottom:6px">Aman: hanya hapus cache &amp; log lama saat tidak sedang Wave Launch.</div>
+              </div>
               <hr class="sep" />
               <h4>Mode Dingin Laptop (Matikan Turbo Boost)</h4>
               <p class="muted">Status: <b id="lblCoolMode">Nonaktif</b></p>
@@ -784,7 +808,7 @@
 
             <div class="subcard">
               <h4>⬆ Seamless Update (SHA-256 + Auto-Rollback)</h4>
-              <p class="muted">Versi aktif: <b id="lblAppVersion">v3.1.2</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
+              <p class="muted">Versi aktif: <b id="lblAppVersion">v3.9.0</b>. Jika versi baru gagal jalan setelah update, HLMANAGER otomatis <b>rollback</b> ke versi sebelumnya tanpa menutup Roblox.</p>
               <div class="row-2 mt-10">
                 <div>
                   <label class="field-lbl">Channel Update</label>
@@ -797,6 +821,10 @@
                   <label class="field-lbl">GitHub Token Read-Only (repo Private)</label>
                   <input type="password" id="cfgGhToken" placeholder="ghp_... (opsional)" />
                 </div>
+              </div>
+              <div class="row-2 mt-10">
+                <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgAutoCheckUpdate" checked onchange="saveConfig(false)" /> <span>Cek &amp; tampilkan notif update otomatis</span></label>
+                <label class="check-row" style="margin-top:0"><input type="checkbox" id="cfgAutoApplyUpdate" onchange="saveConfig(false)" /> <span>Auto-Install update saat idle (hands-free)</span></label>
               </div>
               <div class="row-gap mt-10" style="flex-wrap:wrap">
                 <button class="bar-btn compact" onclick="actionCheckUpdate()">🔍 Cek Update GitHub</button>

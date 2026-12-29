@@ -695,6 +695,12 @@ function hydrateConfigForm(cfg) {
   if (remEn) remEn.checked = !!cfg.remoteAccessEnabled;
   const uCh = document.getElementById("cfgUpdateChannel");
   if (uCh) uCh.value = cfg.updateChannel === "beta" ? "beta" : "stable";
+  const acu = document.getElementById("cfgAutoCheckUpdate");
+  if (acu) acu.checked = cfg.autoCheckUpdate !== false;
+  const aau = document.getElementById("cfgAutoApplyUpdate");
+  if (aau) aau.checked = !!cfg.autoApplyUpdate;
+  const acc = document.getElementById("cfgAutoCleanCacheHours");
+  if (acc) acc.value = String(cfg.autoCleanCacheHours || 0);
   const rmux = document.getElementById("cfgRobloxMutexName");
   if (rmux) rmux.value = cfg.robloxMutexName || "ROBLOX_singletonEvent";
   const rwin = document.getElementById("cfgRobloxWindowPrefixes");
@@ -786,6 +792,12 @@ function collectConfigFromForm() {
     c.scheduledRecycleMinutes = Math.max(0, Math.min(10080, parseInt(srec.value, 10) || 0));
     c.scheduledRecycleHours = 0;
   }
+  const acc = document.getElementById("cfgAutoCleanCacheHours");
+  if (acc) c.autoCleanCacheHours = Math.max(0, Math.min(168, parseInt(acc.value, 10) || 0));
+  const acu = document.getElementById("cfgAutoCheckUpdate");
+  if (acu) c.autoCheckUpdate = !!acu.checked;
+  const aau = document.getElementById("cfgAutoApplyUpdate");
+  if (aau) c.autoApplyUpdate = !!aau.checked;
   const rmode = document.getElementById("cfgRelaunchDelayMode");
   if (rmode) c.relaunchDelayMode = rmode.value === "fixed" ? "fixed" : "random";
   const rmin = document.getElementById("cfgRelaunchDelayMinSec");
@@ -801,6 +813,42 @@ function collectConfigFromForm() {
   const tf = document.getElementById("cfgTelemetryFolder");
   if (tf) c.telemetryFolder = tf.value.trim();
   return c;
+}
+
+let latestUpdateInfo = null;
+function renderUpdateNotifyBanner(info) {
+  latestUpdateInfo = info || null;
+  const bar = document.getElementById("updateNotifyBanner");
+  if (!bar) return;
+  const dismissed = sessionStorage.getItem("hlm_dismissed_update_ver") || "";
+  if (!info || !info.available || !info.latestVersion || dismissed === info.latestVersion) {
+    bar.classList.add("hidden");
+    return;
+  }
+  const msgEl = document.getElementById("unbMessage");
+  const linkEl = document.getElementById("unbLinkRelease");
+  const btnEl = document.getElementById("unbBtnApply");
+  if (msgEl) {
+    msgEl.innerHTML = info.autoApplying
+      ? `Sedang menerapkan update otomatis <b>HLMANAGER v${escapeHtml(info.latestVersion)}</b>...`
+      : `Update terbaru <b>HLMANAGER v${escapeHtml(info.latestVersion)}</b> tersedia (saat ini v${escapeHtml(info.currentVersion || "")}) — tolong update untuk perbaikan &amp; fitur terbaru.`;
+  }
+  if (linkEl) {
+    linkEl.href = info.releaseUrl || "https://github.com/pernanplanc08/HLMANAGER/releases/latest";
+  }
+  if (btnEl) {
+    btnEl.disabled = !!info.autoApplying;
+    btnEl.classList.toggle("hidden", info.canAutoDownload === false);
+  }
+  bar.classList.remove("hidden");
+}
+
+function dismissUpdateBanner() {
+  if (latestUpdateInfo && latestUpdateInfo.latestVersion) {
+    sessionStorage.setItem("hlm_dismissed_update_ver", latestUpdateInfo.latestVersion);
+  }
+  const bar = document.getElementById("updateNotifyBanner");
+  if (bar) bar.classList.add("hidden");
 }
 
 async function pollStatus() {
@@ -840,6 +888,13 @@ async function pollStatus() {
   if (data.appVersion) {
     const vEl = document.getElementById("lblAppVersion");
     if (vEl) vEl.textContent = "v" + data.appVersion;
+    const bvEl = document.getElementById("lblBrandVersion");
+    if (bvEl) bvEl.textContent = data.appVersion;
+    const expectedTitle = "HLMANAGER Local — v" + data.appVersion;
+    if (document.title !== expectedTitle) document.title = expectedTitle;
+  }
+  if (data.updateInfo) {
+    renderUpdateNotifyBanner(data.updateInfo);
   }
 
   if (!configLoadedOnce && data.config) {
@@ -2505,11 +2560,14 @@ function waitAndReloadAfterUpdate() {
   setTimeout(check, 2400);
 }
 
-async function actionDownloadOnlineUpdate() {
-  if (!confirm("Unduh HLMANAGER.exe versi terbaru dari GitHub, verifikasi SHA-256, backup brankas otomatis, lalu restart mulus dengan auto-rollback tanpa menutup Roblox?")) return;
+async function actionDownloadOnlineUpdate(fromBanner) {
+  const verHint = latestUpdateInfo && latestUpdateInfo.latestVersion ? ` v${latestUpdateInfo.latestVersion}` : "";
+  if (!confirm(`Unduh HLMANAGER${verHint} dari GitHub, verifikasi SHA-256, backup brankas otomatis, lalu restart mulus dengan auto-rollback tanpa menutup Roblox?`)) return;
   const token = document.getElementById("cfgGhToken")?.value.trim() || "";
   const channel = document.getElementById("cfgUpdateChannel")?.value || "stable";
   const out = document.getElementById("lblUpdateResult");
+  const unbBtn = document.getElementById("unbBtnApply");
+  if (unbBtn) { unbBtn.disabled = true; unbBtn.textContent = "⏳ Mengunduh..."; }
   if (out) out.textContent = "⏳ Mengunduh binary & memverifikasi checksum SHA-256...";
   toast("Mengunduh update & memverifikasi SHA-256...");
   const r = await api("/api/system/download-update", { token, channel });
@@ -2517,8 +2575,10 @@ async function actionDownloadOnlineUpdate() {
     if (out) out.textContent = "✅ " + (r.message || "Update diterapkan, memuat ulang...");
     toast(r.message || "Update diterapkan! Memuat ulang halaman...");
     waitAndReloadAfterUpdate();
-  } else if (out) {
-    out.textContent = "❌ " + (r.error || "Gagal mengunduh update.");
+  } else {
+    if (unbBtn) { unbBtn.disabled = false; unbBtn.textContent = "⬆ Update Sekarang"; }
+    if (out) out.textContent = "❌ " + (r.error || "Gagal mengunduh update.");
+    if (fromBanner) toast(r.error || "Gagal mengunduh update.", true);
   }
 }
 

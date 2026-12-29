@@ -48,6 +48,12 @@ type AccountTelemetry struct {
 	SessionSec    int64   `json:"sessionSec,omitempty"`
 	ScriptVer     string  `json:"scriptVer,omitempty"`
 
+	// v3.9 Universal Multi-Game TrackStat & Client Health
+	Stats         map[string]string `json:"stats,omitempty"`
+	PingMs        int               `json:"pingMs,omitempty"`
+	ServerPlayers int               `json:"serverPlayers,omitempty"`
+	AfkStuck      bool              `json:"afkStuck,omitempty"`
+
 	// Official Roblox Presence & Log telemetry
 	PresenceType      int    `json:"presenceType,omitempty"` // 0=Offline, 1=Website, 2=InGame, 3=Studio
 	PresenceUpdatedAt string `json:"presenceUpdatedAt,omitempty"`
@@ -69,30 +75,46 @@ type AccountTelemetry struct {
 	lastLiveIngestAt time.Time
 	fpsSum           float64
 	fpsSamples       int
+	luaErrAt         time.Time
+	luaErrLabel      string
+	luaErrCode       string
+	luaErrKind       string
+	luaErrReason     string
+	luaErrSig        string
 }
 
 // IngestPayload is the flexible JSON payload accepted by POST /api/telemetry.
 type IngestPayload struct {
-	Username      string   `json:"username"`
-	UserID        int64    `json:"userId,omitempty"`
-	Description   string   `json:"description,omitempty"`
-	Currency      *float64 `json:"currency,omitempty"`
-	CurrencyLabel string   `json:"currencyLabel,omitempty"`
-	RatePerHour   *float64 `json:"ratePerHour,omitempty"`
-	Gained        *float64 `json:"gained,omitempty"`
-	Level         *int     `json:"level,omitempty"`
-	LevelPct      *float64 `json:"levelPct,omitempty"`
-	ETA           string   `json:"eta,omitempty"`
-	FPS           *float64 `json:"fps,omitempty"`
-	AvgFPS        *float64 `json:"avgFps,omitempty"`
-	Quest         string   `json:"quest,omitempty"`
-	Activity      string   `json:"activity,omitempty"`
-	ExpPerHour    *float64 `json:"expPerHour,omitempty"`
-	QuestsDone    *int     `json:"questsDone,omitempty"`
-	BoostTickets  string   `json:"boostTickets,omitempty"`
-	CapsulePoints string   `json:"capsulePoints,omitempty"`
-	SessionSec    *int64   `json:"sessionSec,omitempty"`
-	ScriptVer     string   `json:"scriptVer,omitempty"`
+	Username        string            `json:"username"`
+	UserID          int64             `json:"userId,omitempty"`
+	Description     string            `json:"description,omitempty"`
+	Currency        *float64          `json:"currency,omitempty"`
+	CurrencyLabel   string            `json:"currencyLabel,omitempty"`
+	RatePerHour     *float64          `json:"ratePerHour,omitempty"`
+	Gained          *float64          `json:"gained,omitempty"`
+	Level           *int              `json:"level,omitempty"`
+	LevelPct        *float64          `json:"levelPct,omitempty"`
+	ETA             string            `json:"eta,omitempty"`
+	FPS             *float64          `json:"fps,omitempty"`
+	AvgFPS          *float64          `json:"avgFps,omitempty"`
+	Quest           string            `json:"quest,omitempty"`
+	Activity        string            `json:"activity,omitempty"`
+	ExpPerHour      *float64          `json:"expPerHour,omitempty"`
+	QuestsDone      *int              `json:"questsDone,omitempty"`
+	BoostTickets    string            `json:"boostTickets,omitempty"`
+	CapsulePoints   string            `json:"capsulePoints,omitempty"`
+	SessionSec      *int64            `json:"sessionSec,omitempty"`
+	ScriptVer       string            `json:"scriptVer,omitempty"`
+	Stats           map[string]string `json:"stats,omitempty"`
+	PingMs          *int              `json:"pingMs,omitempty"`
+	ServerPlayers   *int              `json:"serverPlayers,omitempty"`
+	AfkStuck        *bool             `json:"afkStuck,omitempty"`
+	PlaceID         string            `json:"placeId,omitempty"`
+	ServerJobID     string            `json:"jobId,omitempty"`
+	EventType       string            `json:"eventType,omitempty"` // "heartbeat" | "error_prompt"
+	LuaErrorCode    string            `json:"luaErrorCode,omitempty"`
+	LuaErrorTitle   string            `json:"luaErrorTitle,omitempty"`
+	LuaErrorMessage string            `json:"luaErrorMessage,omitempty"`
 }
 
 type LogScanResult struct {
@@ -349,21 +371,111 @@ func isLegacyZombieNoise(p IngestPayload) bool {
 	return false
 }
 
+var reNumericErrCode = regexp.MustCompile(`\b(600|601|602|266|267|268|272|273|274|277|278|279|291|292|403|524|529|773)\b`)
+
+func sanitizeTrackStats(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if len(out) >= 12 {
+			break
+		}
+		ck := strings.TrimSpace(k)
+		if ck == "" {
+			continue
+		}
+		low := strings.ToLower(ck)
+		if strings.Contains(low, "cookie") || strings.Contains(low, "token") || strings.Contains(low, "secret") || strings.Contains(low, "password") {
+			continue
+		}
+		if len(ck) > 32 {
+			ck = ck[:32]
+		}
+		cv := strings.TrimSpace(optimizer.SanitizeLogMessage(in[k]))
+		if cv == "" {
+			continue
+		}
+		if len(cv) > 48 {
+			cv = cv[:48]
+		}
+		out[ck] = cv
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func classifyLuaErrorPrompt(codeRaw, titleRaw, msgRaw string) (code, kind, label, reason string) {
+	code = strings.TrimSpace(codeRaw)
+	title := strings.TrimSpace(optimizer.SanitizeLogMessage(titleRaw))
+	msg := strings.TrimSpace(optimizer.SanitizeLogMessage(msgRaw))
+	combined := strings.TrimSpace(strings.Join([]string{title, msg}, " — "))
+	if title == "" {
+		combined = msg
+	} else if msg == "" {
+		combined = title
+	}
+	if code == "" {
+		if m := reNumericErrCode.FindStringSubmatch(combined); len(m) >= 2 {
+			code = m[1]
+		}
+	}
+	// Check text phrases first so script-based bans via Player:Kick("You have been permanently banned...")
+	// are accurately classified as "banned" instead of generic "kicked" (267)!
+	txtCode, txtKind, txtLabel, txtReason := classifyDisconnectReasonText(combined)
+	if txtKind == "banned" {
+		if code == "" {
+			code = txtCode
+		}
+		if code == "600" || code == "601" || code == "602" {
+			return code, "banned", fmt.Sprintf("BANNED (%s)", code), txtReason
+		}
+		return code, "banned", fmt.Sprintf("BANNED (%s)", code), txtReason
+	}
+	if code != "" {
+		k, lbl, defReason := classifyErrorCode(code)
+		cleanReason := msg
+		if cleanReason == "" {
+			cleanReason = combined
+		}
+		if cleanReason == "" {
+			cleanReason = defReason
+		}
+		if len(cleanReason) > 120 {
+			cleanReason = cleanReason[:120]
+		}
+		return code, k, lbl, cleanReason
+	}
+	return txtCode, txtKind, txtLabel, txtReason
+}
+
 // Ingest merges a telemetry update and auto-computes Gained, RatePerHour, and AvgFPS when omitted.
 func (m *Manager) Ingest(p IngestPayload, source string) AccountTelemetry {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	var resolvePlaceID string
 
+	m.mu.Lock()
 	t := m.getOrCreateLocked(p.Username, p.UserID)
 
 	inVer := strings.TrimSpace(p.ScriptVer)
 	if source == "api" {
 		if isLegacyZombieNoise(p) {
-			return *t
+			cp := *t
+			m.mu.Unlock()
+			return cp
 		}
-		// Once an account reports from a versioned script (e.g. 3.4.2), ignore older/unversioned zombie loops.
+		// Once an account reports from a versioned script (e.g. 3.9.0), ignore older/unversioned zombie loops.
 		if t.ScriptVer != "" && (inVer == "" || inVer < t.ScriptVer) {
-			return *t
+			cp := *t
+			m.mu.Unlock()
+			return cp
 		}
 		if inVer != "" && inVer != t.ScriptVer {
 			t.ScriptVer = inVer
@@ -378,8 +490,77 @@ func (m *Manager) Ingest(p IngestPayload, source string) AccountTelemetry {
 
 	t.Source = source
 	t.UpdatedAt = time.Now().Format("15:04:05")
+
+	if pidStr := strings.TrimSpace(p.PlaceID); pidStr != "" && pidStr != "0" {
+		t.PlaceID = pidStr
+		if m.placeNameCache[pidStr] == "" {
+			resolvePlaceID = pidStr
+		}
+	}
+	if jidStr := strings.TrimSpace(p.ServerJobID); jidStr != "" {
+		t.ServerJobID = jidStr
+	}
+
+	// Real-time Lua ErrorPrompt hook (Ban / Kick / Disconnect detected immediately in-game)
+	isErrEvent := strings.EqualFold(strings.TrimSpace(p.EventType), "error_prompt") ||
+		strings.TrimSpace(p.LuaErrorCode) != "" ||
+		strings.TrimSpace(p.LuaErrorMessage) != ""
+	if isErrEvent {
+		code, kind, label, reason := classifyLuaErrorPrompt(p.LuaErrorCode, p.LuaErrorTitle, p.LuaErrorMessage)
+		t.luaErrAt = time.Now()
+		t.luaErrCode = code
+		t.luaErrKind = kind
+		t.luaErrLabel = label
+		t.luaErrReason = reason
+		t.luaErrSig = fmt.Sprintf("lua|%s|%d", code, t.luaErrAt.Unix()/30)
+		t.LogError = label
+		t.LogErrorCode = code
+		t.LogErrorKind = kind
+		t.LogErrorReason = reason
+		t.LogErrorSig = t.luaErrSig
+		t.lastLiveIngestAt = time.Time{}
+		t.LiveHealthy = false
+		cp := *t
+		m.mu.Unlock()
+		if resolvePlaceID != "" {
+			m.resolvePlaceNameAsync(resolvePlaceID)
+		}
+		return cp
+	}
+
 	if source == "api" {
 		t.lastLiveIngestAt = time.Now()
+		// Clear stale Lua ErrorPrompt state once a fresh healthy in-game heartbeat resumes
+		if p.FPS != nil && *p.FPS > 0 {
+			t.luaErrAt = time.Time{}
+			t.luaErrCode = ""
+			t.luaErrKind = ""
+			t.luaErrLabel = ""
+			t.luaErrReason = ""
+			t.luaErrSig = ""
+			if strings.HasPrefix(t.LogErrorSig, "lua|") {
+				t.LogError = ""
+				t.LogErrorCode = ""
+				t.LogErrorKind = ""
+				t.LogErrorReason = ""
+				t.LogErrorSig = ""
+			}
+		}
+	}
+
+	if len(p.Stats) > 0 {
+		if clean := sanitizeTrackStats(p.Stats); len(clean) > 0 {
+			t.Stats = clean
+		}
+	}
+	if p.PingMs != nil && *p.PingMs >= 0 && *p.PingMs < 60000 {
+		t.PingMs = *p.PingMs
+	}
+	if p.ServerPlayers != nil && *p.ServerPlayers >= 0 && *p.ServerPlayers < 1000 {
+		t.ServerPlayers = *p.ServerPlayers
+	}
+	if p.AfkStuck != nil {
+		t.AfkStuck = *p.AfkStuck
 	}
 
 	if strings.TrimSpace(p.Description) != "" {
@@ -465,7 +646,12 @@ func (m *Manager) Ingest(p IngestPayload, source string) AccountTelemetry {
 		t.AvgFPS = *p.AvgFPS
 	}
 
-	return *t
+	cp := *t
+	m.mu.Unlock()
+	if resolvePlaceID != "" {
+		m.resolvePlaceNameAsync(resolvePlaceID)
+	}
+	return cp
 }
 
 func isGenericLocation(loc string) bool {
@@ -516,11 +702,27 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 	var out AccountTelemetry
 	if base != nil {
 		out = *base
+		if len(base.Stats) > 0 {
+			cpStats := make(map[string]string, len(base.Stats))
+			for k, v := range base.Stats {
+				cpStats[k] = v
+			}
+			out.Stats = cpStats
+		}
 	}
 	liveIngestFresh := !out.lastLiveIngestAt.IsZero() && time.Since(out.lastLiveIngestAt) <= 45*time.Second && out.FPS > 0
 	out.LiveHealthy = liveIngestFresh
 
-	if logRes != nil {
+	luaErrFresh := !out.luaErrAt.IsZero() && time.Since(out.luaErrAt) <= 30*time.Minute && out.luaErrLabel != ""
+	if luaErrFresh && !liveIngestFresh {
+		// Authoritative real-time Lua ErrorPrompt hook overrides stale logs & delayed Presence API
+		out.LogError = out.luaErrLabel
+		out.LogErrorCode = out.luaErrCode
+		out.LogErrorKind = out.luaErrKind
+		out.LogErrorReason = out.luaErrReason
+		out.LogErrorSig = out.luaErrSig
+		out.LiveHealthy = false
+	} else if logRes != nil {
 		if logRes.PlaceID != "" && (out.PlaceID == "" || pid > 0) {
 			out.PlaceID = logRes.PlaceID
 		}
@@ -534,6 +736,14 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 			out.LogErrorKind = logRes.ErrorKind
 			out.LogErrorReason = logRes.ErrorReason
 			out.LogErrorSig = filepath.Base(logRes.LogPath) + "|" + logRes.ErrorCode
+		}
+	}
+	if logRes != nil {
+		if logRes.PlaceID != "" && out.PlaceID == "" {
+			out.PlaceID = logRes.PlaceID
+		}
+		if logRes.ServerJobID != "" && out.ServerJobID == "" {
+			out.ServerJobID = logRes.ServerJobID
 		}
 	}
 
@@ -560,7 +770,7 @@ func (m *Manager) Get(username string, userID int64, pid uint32) *AccountTelemet
 	return &out
 }
 
-// ClearAccountLogCache removes cached log error entries for an account (used on cookie replace or fresh relaunch).
+// ClearAccountLogCache removes cached log & Lua error entries for an account (used on cookie replace or fresh relaunch).
 func (m *Manager) ClearAccountLogCache(username string, userID int64, pid uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -569,9 +779,35 @@ func (m *Manager) ClearAccountLogCache(username string, userID int64, pid uint32
 	}
 	if userID > 0 {
 		delete(m.logByUserID, userID)
+		if t := m.byUserID[userID]; t != nil {
+			t.luaErrAt = time.Time{}
+			t.luaErrLabel = ""
+			t.luaErrCode = ""
+			t.luaErrKind = ""
+			t.luaErrReason = ""
+			t.luaErrSig = ""
+			t.LogError = ""
+			t.LogErrorCode = ""
+			t.LogErrorKind = ""
+			t.LogErrorReason = ""
+			t.LogErrorSig = ""
+		}
 	}
 	if key := strings.ToLower(strings.TrimSpace(username)); key != "" {
 		delete(m.logByUsername, key)
+		if t := m.byUser[key]; t != nil {
+			t.luaErrAt = time.Time{}
+			t.luaErrLabel = ""
+			t.luaErrCode = ""
+			t.luaErrKind = ""
+			t.luaErrReason = ""
+			t.luaErrSig = ""
+			t.LogError = ""
+			t.LogErrorCode = ""
+			t.LogErrorKind = ""
+			t.LogErrorReason = ""
+			t.LogErrorSig = ""
+		}
 	}
 }
 

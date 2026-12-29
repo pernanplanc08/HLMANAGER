@@ -186,6 +186,9 @@ type Vault struct {
 	lastGlobalRejoinAt    time.Time
 	nextGlobalRejoinAfter time.Time
 	lastScheduledCheck    time.Time
+	lastAutoCleanCache    time.Time
+	adaptive403ExtraSec   int
+	adaptive403Remaining  int
 	rejoinStopCh          chan struct{}
 
 	waveMu     sync.Mutex
@@ -2023,6 +2026,7 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 			newPID, hitErrDlg := v.waitForNewPIDOrErrorDialog(ctx, beforePIDs, 18*time.Second)
 			if hitErrDlg {
 				v.clearStaleRobloxCookies()
+				v.bumpAdaptive403Pacing()
 				if attempt+1 >= maxLaunchAttempts {
 					v.waveMu.Lock()
 					v.wave.Failed++
@@ -2040,6 +2044,7 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 				watchElapsed = time.Since(watchStart)
 				if postErrHit {
 					v.clearStaleRobloxCookies()
+					v.bumpAdaptive403Pacing()
 					if attempt+1 >= maxLaunchAttempts {
 						v.waveMu.Lock()
 						v.wave.Failed++
@@ -2107,6 +2112,11 @@ func (v *Vault) runDirectWave(ctx context.Context, req DirectWaveRequest) {
 		// Safe per-client delay before next account (subtracting authWatch elapsed so healthy launches stay snappy)
 		if idx < len(req.AccountIDs)-1 {
 			delay, label := PickRelaunchDelaySec(cfg)
+			extra := v.consumeAdaptive403ExtraSec()
+			if extra > 0 {
+				delay += extra
+				label = fmt.Sprintf("%s + %dd Anti-403", label, extra)
+			}
 			rem := time.Duration(delay)*time.Second - watchElapsed
 			if rem < 2*time.Second {
 				rem = 2 * time.Second
@@ -2275,12 +2285,58 @@ func (v *Vault) StopAutoRejoinLoop() {
 	}
 }
 
+func (v *Vault) bumpAdaptive403Pacing() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.adaptive403ExtraSec < 15 {
+		v.adaptive403ExtraSec += 5
+		if v.adaptive403ExtraSec > 15 {
+			v.adaptive403ExtraSec = 15
+		}
+	}
+	v.adaptive403Remaining = 5
+}
+
+func (v *Vault) consumeAdaptive403ExtraSec() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.adaptive403Remaining <= 0 || v.adaptive403ExtraSec <= 0 {
+		v.adaptive403ExtraSec = 0
+		v.adaptive403Remaining = 0
+		return 0
+	}
+	extra := v.adaptive403ExtraSec
+	v.adaptive403Remaining--
+	if v.adaptive403Remaining <= 0 {
+		v.adaptive403ExtraSec = 0
+	}
+	return extra
+}
+
 func (v *Vault) checkAutoRejoinTick() {
 	cfg := v.store.Get()
 
 	// 0) Auto-dismiss blocking native Windows Roblox error popups (Error Code 403, Crash, HttpError)
 	// so they never freeze an account slot or pile up on the VPS screen.
 	v.SweepRobloxErrorDialogs()
+
+	// 0b) Scheduled Safe Auto-Clean Roblox Cache (when enabled & idle)
+	if cfg.AutoCleanCacheHours > 0 && !v.GetWaveStatus().Running && v.engine != nil {
+		now := time.Now()
+		v.mu.Lock()
+		if v.lastAutoCleanCache.IsZero() {
+			v.lastAutoCleanCache = now
+		}
+		due := now.Sub(v.lastAutoCleanCache) >= time.Duration(cfg.AutoCleanCacheHours)*time.Hour
+		if due {
+			v.lastAutoCleanCache = now
+		}
+		v.mu.Unlock()
+		if due {
+			rep := v.engine.CleanRobloxCache()
+			v.engine.Log("info", "[Auto-Clean Cache %d jam] Selesai: %d file dibersihkan (%.1f MB dibebaskan).", cfg.AutoCleanCacheHours, rep.RemovedFiles, rep.FreedMB)
+		}
+	}
 
 	// 1) System Commit RAM High Alert (runs even if Auto-Rejoin is off)
 	if cfg.NotifyOnHighRam && v.notifier != nil {

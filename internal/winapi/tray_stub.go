@@ -5,6 +5,7 @@ package winapi
 // TrayCallbacks defines actions invoked from the Windows System Tray icon.
 type TrayCallbacks struct {
 	OnOpen        func()
+	OnOpenBrowser func()
 	OnTrimRAM     func()
 	OnToggleGhost func()
 	OnLockVault   func()

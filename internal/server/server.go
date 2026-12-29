@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"roscale64/internal/accounts"
@@ -31,6 +32,20 @@ import (
 //go:embed web/*
 var webFS embed.FS
 
+// UpdateInfo stores the latest cached GitHub release status for the app-style update banner.
+type UpdateInfo struct {
+	Available       bool   `json:"available"`
+	CurrentVersion  string `json:"currentVersion"`
+	LatestVersion   string `json:"latestVersion,omitempty"`
+	ReleaseURL      string `json:"releaseUrl,omitempty"`
+	ReleaseName     string `json:"releaseName,omitempty"`
+	Channel         string `json:"channel,omitempty"`
+	CanAutoDownload bool   `json:"canAutoDownload"`
+	HasSHA256       bool   `json:"hasSha256"`
+	CheckedAt       string `json:"checkedAt,omitempty"`
+	AutoApplying    bool   `json:"autoApplying,omitempty"`
+}
+
 type Server struct {
 	appDir       string
 	localURL     string
@@ -47,6 +62,25 @@ type Server struct {
 	mux          *http.ServeMux
 	onClose      func()
 	onHandoff    func()
+
+	updateMu   sync.RWMutex
+	updateInfo UpdateInfo
+}
+
+func (s *Server) getUpdateInfo() UpdateInfo {
+	s.updateMu.RLock()
+	defer s.updateMu.RUnlock()
+	info := s.updateInfo
+	if info.CurrentVersion == "" {
+		info.CurrentVersion = instance.AppVersion
+	}
+	return info
+}
+
+func (s *Server) setUpdateInfo(info UpdateInfo) {
+	s.updateMu.Lock()
+	s.updateInfo = info
+	s.updateMu.Unlock()
 }
 
 func New(appDir, localURL, handoffToken string, store *config.Store, engine *optimizer.Engine, holder *mutex.Holder, vault *accounts.Vault, tele *telemetry.Manager, bridge *rambridge.Bridge, clust *cluster.Manager, notifier *notify.Notifier, onClose, onHandoff func()) *Server {
@@ -66,6 +100,9 @@ func New(appDir, localURL, handoffToken string, store *config.Store, engine *opt
 		mux:          http.NewServeMux(),
 		onClose:      onClose,
 		onHandoff:    onHandoff,
+		updateInfo: UpdateInfo{
+			CurrentVersion: instance.AppVersion,
+		},
 	}
 	s.registerRoutes()
 	return s
@@ -1971,12 +2008,24 @@ func (s *Server) registerRoutes() {
 			}
 		}
 		updateAvail := instance.CompareVersion(rel.TagName, instance.AppVersion) > 0
+		latestClean := strings.TrimPrefix(rel.TagName, "v")
+		s.setUpdateInfo(UpdateInfo{
+			Available:       updateAvail,
+			CurrentVersion:  instance.AppVersion,
+			LatestVersion:   latestClean,
+			ReleaseURL:      rel.HTMLURL,
+			ReleaseName:     rel.Name,
+			Channel:         channel,
+			CanAutoDownload: hasExe,
+			HasSHA256:       hasSha,
+			CheckedAt:       time.Now().Format(time.RFC3339),
+		})
 		writeJSON(w, 200, map[string]any{
 			"ok":              true,
 			"channel":         channel,
 			"prerelease":      rel.Prerelease,
 			"currentVersion":  instance.AppVersion,
-			"latestVersion":   strings.TrimPrefix(rel.TagName, "v"),
+			"latestVersion":   latestClean,
 			"updateAvailable": updateAvail,
 			"canAutoDownload": hasExe,
 			"hasSha256":       hasSha,
@@ -2109,6 +2158,78 @@ func (s *Server) registerRoutes() {
 			return msg, err
 		})
 	}
+
+	// Background App-Style Update Checker (runs 8s after startup + every 6h)
+	go func() {
+		checkOnce := func() {
+			cfg := s.store.Get()
+			if !cfg.AutoCheckUpdate {
+				return
+			}
+			repo := strings.TrimSpace(cfg.UpdateGitHubRepo)
+			if repo == "" {
+				repo = "pernanplanc08/HLMANAGER"
+			}
+			channel := strings.ToLower(strings.TrimSpace(cfg.UpdateChannel))
+			if channel != "beta" {
+				channel = "stable"
+			}
+			rel, err := fetchLatestRelease(repo, strings.TrimSpace(cfg.UpdateGitHubToken), channel)
+			if err != nil || rel.TagName == "" {
+				return
+			}
+			hasExe, hasSha := false, false
+			for _, a := range rel.Assets {
+				if strings.EqualFold(a.Name, "HLMANAGER.exe") || strings.EqualFold(a.Name, "RoScale64.exe") {
+					hasExe = true
+				}
+				if strings.EqualFold(a.Name, "SHA256SUMS.txt") {
+					hasSha = true
+				}
+			}
+			avail := instance.CompareVersion(rel.TagName, instance.AppVersion) > 0
+			latestClean := strings.TrimPrefix(rel.TagName, "v")
+			info := UpdateInfo{
+				Available:       avail,
+				CurrentVersion:  instance.AppVersion,
+				LatestVersion:   latestClean,
+				ReleaseURL:      rel.HTMLURL,
+				ReleaseName:     rel.Name,
+				Channel:         channel,
+				CanAutoDownload: hasExe,
+				HasSHA256:       hasSha,
+				CheckedAt:       time.Now().Format(time.RFC3339),
+			}
+			s.setUpdateInfo(info)
+			if avail && s.engine != nil {
+				s.engine.Log("info", "[Auto-Update] Versi terbaru HLMANAGER v%s tersedia (sekarang v%s).", latestClean, instance.AppVersion)
+			}
+			if avail && hasExe && cfg.AutoApplyUpdate && winapi.IsWindows() && s.vault != nil && !s.vault.GetWaveStatus().Running {
+				info.AutoApplying = true
+				s.setUpdateInfo(info)
+				if s.engine != nil {
+					s.engine.Log("info", "[Auto-Update] Auto-Apply aktif — mengunduh & menerapkan HLMANAGER v%s otomatis...", latestClean)
+				}
+				if _, msg, uerr := runGitHubSelfUpdate("", "", "", true); uerr != nil {
+					info.AutoApplying = false
+					s.setUpdateInfo(info)
+					if s.engine != nil {
+						s.engine.Log("warn", "[Auto-Update] Gagal auto-apply v%s: %v", latestClean, uerr)
+					}
+				} else if s.engine != nil {
+					s.engine.Log("info", "[Auto-Update] %s", msg)
+				}
+			}
+		}
+
+		time.Sleep(8 * time.Second)
+		checkOnce()
+		tk := time.NewTicker(6 * time.Hour)
+		defer tk.Stop()
+		for range tk.C {
+			checkOnce()
+		}
+	}()
 
 	s.mux.HandleFunc("/api/system/download-update", func(w http.ResponseWriter, r *http.Request) {
 		if !s.requireUnlocked(w) {
