@@ -1141,6 +1141,11 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, 200, map[string]any{"ok": true, "count": n, "savedMB": saved})
 	})
 
+	s.mux.HandleFunc("/api/system/clean-cache", func(w http.ResponseWriter, r *http.Request) {
+		rep := s.engine.CleanRobloxCache()
+		writeJSON(w, 200, map[string]any{"ok": true, "report": rep})
+	})
+
 	s.mux.HandleFunc("/api/optimizer/kernel-sweep", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			PurgeStandby bool `json:"purgeStandby"`

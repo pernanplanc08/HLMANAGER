@@ -1702,6 +1702,15 @@ async function actionTrimRam() {
   pollStatus();
 }
 
+async function actionCleanRobloxCache() {
+  const r = await api("/api/system/clean-cache", {});
+  if (r.ok && r.report) {
+    const rep = r.report;
+    toast(`Cache Roblox dibersihkan: ${rep.removedFiles || 0} file (~${(rep.freedMB || 0).toFixed(1)} MB lega).`);
+  }
+  pollStatus();
+}
+
 async function trimPid(pid) {
   const r = await api("/api/optimizer/trim-ram", { pid });
   if (r.ok) toast(`Trim RAM PID ${pid} berhasil.`);

@@ -784,6 +784,8 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 		}
 	case "trim_ram":
 		m.engine.TrimAllRAM()
+	case "clean_roblox_cache":
+		go m.engine.CleanRobloxCache()
 	case "ghost_on":
 		m.engine.SetGhostMode(true)
 	case "ghost_off":
