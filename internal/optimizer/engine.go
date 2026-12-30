@@ -267,6 +267,9 @@ func (e *Engine) backgroundTick() {
 	}
 	e.mu.Unlock()
 
+	// v6.0.1: Autonomous Disk Watchdog runs even when 0 Roblox clients are open (and cleans asynchronously)
+	e.runDiskWatchdogIfDue()
+
 	if len(clients) == 0 {
 		return
 	}
@@ -425,28 +428,34 @@ func (e *Engine) backgroundTick() {
 		}
 	}
 
-	// v6.0: Autonomous Disk Watchdog & Scheduled Roblox Cache Cleaner
+}
+
+func (e *Engine) runDiskWatchdogIfDue() {
+	// v6.0.1: Autonomous Disk Watchdog & Scheduled Roblox Cache Cleaner
 	// Runs every 6h automatically, OR immediately (30m cooldown) if free C:\ disk drops below 10 GB.
 	e.mu.Lock()
 	sinceClean := time.Since(e.lastAutoClean)
 	neverCleaned := e.lastAutoClean.IsZero()
 	e.mu.Unlock()
-	if neverCleaned || sinceClean >= 30*time.Minute {
-		freeGB, totalGB := winapi.GetDiskSpaceGB(`C:\`)
-		lowDisk := totalGB > 0 && freeGB < 10.0
-		if lowDisk || (!neverCleaned && sinceClean >= 6*time.Hour) {
-			e.mu.Lock()
-			e.lastAutoClean = time.Now()
-			e.mu.Unlock()
-			if lowDisk {
-				e.Log("warn", "Disk Watchdog: sisa ruang disk C:\\ rendah (%.1f/%.0f GB) -> membersihkan cache & log lama Roblox...", freeGB, totalGB)
-			}
-			_ = e.CleanRobloxCache()
-		} else if neverCleaned {
-			e.mu.Lock()
-			e.lastAutoClean = time.Now()
-			e.mu.Unlock()
+	if !neverCleaned && sinceClean < 30*time.Minute {
+		return
+	}
+	freeGB, totalGB := winapi.GetDiskSpaceGB(`C:\`)
+	lowDisk := totalGB > 0 && freeGB < 10.0
+	if lowDisk || (!neverCleaned && sinceClean >= 6*time.Hour) {
+		e.mu.Lock()
+		e.lastAutoClean = time.Now()
+		e.mu.Unlock()
+		if lowDisk {
+			e.Log("warn", "Disk Watchdog: sisa ruang disk C:\\ rendah (%.1f/%.0f GB) -> membersihkan cache & log lama Roblox...", freeGB, totalGB)
 		}
+		go func() {
+			_ = e.CleanRobloxCache()
+		}()
+	} else if neverCleaned {
+		e.mu.Lock()
+		e.lastAutoClean = time.Now()
+		e.mu.Unlock()
 	}
 }
 

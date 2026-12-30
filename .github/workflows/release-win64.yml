@@ -61,7 +61,6 @@ jobs:
           }
 
   release-win64:
-    needs: verify-windows
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

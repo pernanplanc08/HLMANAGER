@@ -360,11 +360,12 @@ func NormalizeCookie(raw string) (cookie string, hintUser string) {
 }
 
 type ImportResult struct {
-	Added     int      `json:"added"`
-	Updated   int      `json:"updated"`
-	Skipped   int      `json:"skipped"`
-	Invalid   int      `json:"invalid"`
-	Messages  []string `json:"messages,omitempty"`
+	Added      int      `json:"added"`
+	Updated    int      `json:"updated"`
+	Skipped    int      `json:"skipped"`
+	Invalid    int      `json:"invalid"`
+	AccountIDs []string `json:"accountIds,omitempty"`
+	Messages   []string `json:"messages,omitempty"`
 }
 
 // ImportCookies imports one or many cookies (newline separated), validates them if verify=true, and stores encrypted via DPAPI.
@@ -418,6 +419,7 @@ func (v *Vault) ImportCookies(rawText string, defaultNote string, defaultGroup s
 			dirty = true
 			v.mu.Unlock()
 			res.Updated++
+			res.AccountIDs = append(res.AccountIDs, id)
 			toVerify = append(toVerify, id)
 			continue
 		}
@@ -440,6 +442,7 @@ func (v *Vault) ImportCookies(rawText string, defaultNote string, defaultGroup s
 		dirty = true
 		v.mu.Unlock()
 		res.Added++
+		res.AccountIDs = append(res.AccountIDs, rec.ID)
 		toVerify = append(toVerify, rec.ID)
 	}
 

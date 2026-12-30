@@ -923,8 +923,43 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 			m.engine.Log("error", "Remote Tambah Cookie ditolak: %v", err)
 			return
 		}
-		res := m.vault.ImportCookies(plain, cmd.Note, cmd.Group, cmd.Verify)
-		m.engine.Log("info", "Remote Tambah Cookie selesai: +%d akun ditambahkan, %d diperbarui, %d tidak valid (grup=%q).", res.Added, res.Updated, res.Invalid, cmd.Group)
+		go func(c RemoteCommand, cookiePlain string) {
+			res := m.vault.ImportCookies(cookiePlain, c.Note, c.Group, c.Verify)
+			m.engine.Log("info", "Remote Tambah Cookie selesai: +%d akun ditambahkan, %d diperbarui, %d tidak valid (grup=%q).", res.Added, res.Updated, res.Invalid, c.Group)
+			if !c.AutoLaunch || len(res.AccountIDs) == 0 {
+				return
+			}
+			targetPlace := strings.TrimSpace(c.PlaceID)
+			if targetPlace == "" {
+				targetPlace = strings.TrimSpace(m.store.Get().DefaultPlaceID)
+			}
+			if targetPlace == "" {
+				m.engine.Log("warn", "Smart Deploy Auto-Launch dilewati (%d akun): Place ID game belum diisi.", len(res.AccountIDs))
+				return
+			}
+			delaySec := c.LaunchDelaySec
+			if delaySec < 0 {
+				delaySec = 0
+			}
+			if delaySec > 300 {
+				delaySec = 300
+			}
+			if delaySec > 0 {
+				time.Sleep(time.Duration(delaySec) * time.Second)
+			}
+			deadline := time.Now().Add(90 * time.Second)
+			for m.vault.GetWaveStatus().Running && time.Now().Before(deadline) {
+				time.Sleep(2 * time.Second)
+			}
+			if err := m.vault.StartDirectWave(accounts.DirectWaveRequest{
+				AccountIDs:  res.AccountIDs,
+				PlaceID:     targetPlace,
+				JobID:       c.JobID,
+				PrivateCode: c.PrivateCode,
+			}); err != nil {
+				m.engine.Log("warn", "Smart Deploy Auto-Launch gagal (%d akun): %v", len(res.AccountIDs), err)
+			}
+		}(cmd, plain)
 	case "replace_cookie":
 		if !m.vault.IsUnlocked() {
 			m.engine.Log("warn", "Remote Ganti Cookie diabaikan: brankas di node ini masih terkunci.")
