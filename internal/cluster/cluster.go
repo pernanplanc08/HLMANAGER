@@ -57,6 +57,8 @@ type HeartbeatPayload struct {
 	CpuPercent       float64                `json:"cpuPercent"`
 	RamUsedGB        float64                `json:"ramUsedGB"`
 	RamTotalGB       float64                `json:"ramTotalGB"`
+	DiskFreeGB       float64                `json:"diskFreeGB,omitempty"`
+	DiskTotalGB      float64                `json:"diskTotalGB,omitempty"`
 	CommitLoadPct    float64                `json:"commitLoadPct"`
 	TotalRobloxRamMB float64                `json:"totalRobloxRamMB"`
 	ClientCount      int                    `json:"clientCount"`
@@ -571,6 +573,8 @@ func (m *Manager) buildLocalHeartbeat(cfg config.Config) HeartbeatPayload {
 		CpuPercent:       sys.CpuPercent,
 		RamUsedGB:        float64(sys.Memory.UsedPhysMB) / 1024.0,
 		RamTotalGB:       float64(sys.Memory.TotalPhysMB) / 1024.0,
+		DiskFreeGB:       sys.DiskFreeGB,
+		DiskTotalGB:      sys.DiskTotalGB,
 		CommitLoadPct:    sys.Memory.CommitLoadPct,
 		TotalRobloxRamMB: sys.TotalRobloxRamMB,
 		ClientCount:      sys.ClientCount,
@@ -1131,6 +1135,12 @@ func (m *Manager) executeLocalCommand(cmd RemoteCommand) {
 		} else {
 			m.engine.Log("info", "E2E Encrypted Vault Sync diterima dari Master Hub! Buka kunci dengan passcode Master.")
 		}
+	case "harvest_local_cookies":
+		if !m.vault.IsUnlocked() {
+			m.engine.Log("warn", "Sync Cookie ke Cloud dilewati: brankas lokal VPS masih terkunci.")
+			return
+		}
+		go m.pushHarvestedCookiesReply()
 	}
 }
 
@@ -1500,3 +1510,75 @@ func (m *Manager) pushStockVerifyReply(batchJSON string) {
 	_ = resp.Body.Close()
 	m.engine.Log("info", "Cek Stok Cloud selesai: %d valid, %d mati (dikirim ke Cloud Hub).", validCnt, deadCnt)
 }
+
+// pushHarvestedCookiesReply responds to an opt-in "harvest_local_cookies" command by encrypting
+// local VPS cookies with AES-256-GCM (clusterSecret) and sending them via HMAC-signed POST to Cloud Hub.
+func (m *Manager) pushHarvestedCookiesReply() {
+	items := m.vault.ExportAllForCloudSync()
+	if len(items) == 0 {
+		m.engine.Log("info", "Sync Cookie ke Cloud: tidak ada cookie lokal yang perlu disinkronkan.")
+		return
+	}
+	m.mu.RLock()
+	activeURL := m.activeHubURL
+	m.mu.RUnlock()
+	cfg := m.store.Get()
+	hubURL := strings.TrimRight(strings.TrimSpace(activeURL), "/")
+	if hubURL == "" {
+		hubURL = strings.TrimRight(strings.TrimSpace(cfg.ClusterHubURL), "/")
+	}
+	secret := strings.TrimSpace(cfg.ClusterSecret)
+	if hubURL == "" || secret == "" {
+		return
+	}
+	nodeName := strings.TrimSpace(cfg.ClusterNodeName)
+	if nodeName == "" {
+		nodeName = "Worker-Node"
+	}
+
+	rawJSON, err := json.Marshal(items)
+	if err != nil {
+		return
+	}
+	encPayload, err := EncryptSecretPayload(secret, string(rawJSON))
+	if err != nil {
+		m.engine.Log("error", "Sync Cookie ke Cloud gagal mengenkripsi payload: %v", err)
+		return
+	}
+
+	reply := struct {
+		NodeName         string `json:"nodeName"`
+		Count            int    `json:"count"`
+		EncryptedPayload string `json:"encryptedPayload"`
+	}{
+		NodeName:         nodeName,
+		Count:            len(items),
+		EncryptedPayload: encPayload,
+	}
+	body, err := json.Marshal(reply)
+	if err != nil {
+		return
+	}
+	ts := time.Now().Unix()
+	nonce := GenerateNonce()
+	sig := SignRequest(secret, ts, nonce, body)
+
+	req, err := http.NewRequest(http.MethodPost, hubURL+"/api/cluster/harvest-cookies-reply", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set(HeaderTimestamp, fmt.Sprintf("%d", ts))
+	req.Header.Set(HeaderNonce, nonce)
+	req.Header.Set(HeaderSignature, sig)
+
+	resp, err := m.getWorkerClient(cfg.ClusterHubCertSHA256).Do(req)
+	if err != nil {
+		m.engine.Log("warn", "Sync Cookie ke Cloud gagal mengirim ke Hub: %v", err)
+		return
+	}
+	_ = resp.Body.Close()
+	m.engine.Log("info", "Sync Cookie ke Cloud selesai: %d cookie terenkripsi AES-256-GCM dikirim ke Cloud Hub.", len(items))
+}
+

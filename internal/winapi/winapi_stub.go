@@ -13,6 +13,7 @@ func IsWindows() bool                                               { return fal
 func IsAdmin() bool                                                 { return false }
 func RelaunchAsAdmin(extraArgs string) error                        { return fmt.Errorf("hanya tersedia di Windows") }
 func GetSystemMemory() (SystemMemory, error)                        { return SystemMemory{TotalPhysMB: 16384, AvailPhysMB: 8192, UsedPhysMB: 8192, MemoryLoadPct: 50, TotalCommitMB: 32768, AvailCommitMB: 20480, UsedCommitMB: 12288, CommitLoadPct: 37.5, PagefileSizeMB: 16384}, nil }
+func GetDiskSpaceGB(path string) (float64, float64)                 { return 64.0, 128.0 }
 func GetSystemCPUPercent() float64                                  { return 12.5 }
 func ListProcessesByNames(names []string) ([]ProcessEntry, error)   { return nil, nil }
 func GetProcessMemory(pid uint32) (uint64, uint64)                  { return 0, 0 }

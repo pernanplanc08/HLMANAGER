@@ -32,19 +32,32 @@ import (
 const robloxUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 type AccountRecord struct {
-	ID          string `json:"id"`
-	Username    string `json:"username"`
-	DisplayName string `json:"displayName,omitempty"`
-	UserID      int64  `json:"userId,omitempty"`
-	Group       string `json:"group,omitempty"`
-	Note        string `json:"note,omitempty"`
-	CookiePlain string `json:"cookiePlain,omitempty"` // Stored ONLY inside AES-256-GCM encrypted vault.enc.json
-	CookieEnc   string `json:"cookieEnc,omitempty"`   // Legacy v2.4 DPAPI field (migrated on first setup)
-	CookieHash  string `json:"cookieHash"`
-	BaseStatus  string `json:"baseStatus"` // "active", "warning", "dead", "unchecked"
-	LastChecked string `json:"lastChecked,omitempty"`
-	LastError   string `json:"lastError,omitempty"`
-	AddedAt     string `json:"addedAt"`
+	ID                string `json:"id"`
+	Username          string `json:"username"`
+	DisplayName       string `json:"displayName,omitempty"`
+	UserID            int64  `json:"userId,omitempty"`
+	Group             string `json:"group,omitempty"`
+	Note              string `json:"note,omitempty"`
+	CookiePlain       string `json:"cookiePlain,omitempty"` // Stored ONLY inside AES-256-GCM encrypted vault.enc.json
+	CookieEnc         string `json:"cookieEnc,omitempty"`   // Legacy v2.4 DPAPI field (migrated on first setup)
+	CookieHash        string `json:"cookieHash"`
+	BaseStatus        string `json:"baseStatus"` // "active", "warning", "dead", "unchecked"
+	LastKnownGameName string `json:"lastKnownGameName,omitempty"`
+	LastKnownPlaceID  string `json:"lastKnownPlaceId,omitempty"`
+	LastChecked       string `json:"lastChecked,omitempty"`
+	LastError         string `json:"lastError,omitempty"`
+	AddedAt           string `json:"addedAt"`
+}
+
+// CloudSyncAccount carries decrypted cookie strictly in RAM for immediate AES-256-GCM encryption on opt-in VPS -> Cloud sync.
+type CloudSyncAccount struct {
+	Username   string `json:"username"`
+	UserID     int64  `json:"userId,omitempty"`
+	Cookie     string `json:"cookie"`
+	GameName   string `json:"gameName,omitempty"`
+	PlaceID    string `json:"placeId,omitempty"`
+	Source     string `json:"source"` // "active" | "quarantine"
+	Reason     string `json:"reason,omitempty"`
 }
 
 // QuarantineRecord preserves replaced/banned/dead accounts inside the encrypted local vault so they are never permanently lost.
@@ -79,6 +92,8 @@ type banStrikeState struct {
 	LastErrorLabel string
 	LastErrorCode  string
 	LastPlaceID    string
+	BanScope       string // "game" | "roblox" (verified via Roblox users API + auth check on 3/3)
+	ScopeChecked   bool
 	NextVerifyAt   time.Time
 	VerifiedCount  int
 	UpdatedAt      time.Time
@@ -97,6 +112,7 @@ type AccountView struct {
 	LaunchSource string                      `json:"launchSource,omitempty"` // "HLM" or "Volt"
 	BanStrikes   int                         `json:"banStrikes,omitempty"`   // 1..3 consecutive ban detections across distinct sessions
 	BanConfirmed bool                        `json:"banConfirmed,omitempty"` // true once Strikes >= 3 (Confirmed Banned 3/3)
+	BanScope     string                      `json:"banScope,omitempty"`     // "game" | "roblox" (v6.0 API-verified)
 	LastChecked  string                      `json:"lastChecked,omitempty"`
 	LastError    string                      `json:"lastError,omitempty"`
 	PID          uint32                      `json:"pid,omitempty"`
@@ -776,6 +792,75 @@ func (v *Vault) CheckRawCookie(rawCookie string) (valid bool, username string, u
 	}
 }
 
+// CheckUserPlatformBanned verifies whether a 3/3 confirmed-banned account is banned across the
+// Roblox platform ("roblox") or only banned in a specific experience ("game").
+func (v *Vault) CheckUserPlatformBanned(userID int64, cookie string) string {
+	if userID > 0 {
+		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://users.roblox.com/v1/users/%d", userID), nil)
+		if err == nil {
+			req.Header.Set("User-Agent", robloxUserAgent)
+			req.Header.Set("Accept", "application/json")
+			if resp, rerr := v.http.Do(req); rerr == nil {
+				var u struct {
+					IsBanned bool `json:"isBanned"`
+				}
+				_ = json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&u)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK && u.IsBanned {
+					return "roblox"
+				}
+			}
+		}
+	}
+	if ck := strings.TrimSpace(cookie); ck != "" {
+		valid, _, _, errMsg := v.CheckRawCookie(ck)
+		if !valid && strings.Contains(errMsg, "401") {
+			return "roblox"
+		}
+	}
+	return "game"
+}
+
+// ExportAllForCloudSync collects active and local-quarantined accounts with their cookies strictly
+// in RAM so cluster.go can immediately AES-256-GCM encrypt them for opt-in VPS -> Cloud Vault sync.
+func (v *Vault) ExportAllForCloudSync() []CloudSyncAccount {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.cryptoSess == nil {
+		return nil
+	}
+	out := make([]CloudSyncAccount, 0, len(v.records)+len(v.quarantine))
+	for _, r := range v.records {
+		ck := strings.TrimSpace(r.CookiePlain)
+		if ck == "" {
+			continue
+		}
+		out = append(out, CloudSyncAccount{
+			Username: r.Username,
+			UserID:   r.UserID,
+			Cookie:   ck,
+			GameName: r.LastKnownGameName,
+			PlaceID:  r.LastKnownPlaceID,
+			Source:   "active",
+		})
+	}
+	for _, q := range v.quarantine {
+		ck := strings.TrimSpace(q.CookiePlain)
+		if ck == "" {
+			continue
+		}
+		out = append(out, CloudSyncAccount{
+			Username: q.Username,
+			UserID:   q.UserID,
+			Cookie:   ck,
+			PlaceID:  q.PlaceID,
+			Source:   "quarantine",
+			Reason:   q.Reason,
+		})
+	}
+	return out
+}
+
 // ResetBanStrike clears the suspect/confirmed ban strike state for an account (e.g. on manual retest launch).
 func (v *Vault) ResetBanStrike(id string) {
 	v.mu.Lock()
@@ -1200,7 +1285,7 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 	views := make([]AccountView, 0, len(v.records))
 	counts := SummaryCounts{Total: len(v.records)}
 
-	for _, r := range v.records {
+	for idxRec, r := range v.records {
 		av := AccountView{
 			ID:          r.ID,
 			Username:    r.Username,
@@ -1250,6 +1335,29 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 						av.Telemetry.GameName = gName
 					}
 				}
+			}
+		}
+
+		// v6.0: Persist LastKnownGameName/PlaceID per account so loading-screen bans never become "Belum Dilabeli"
+		if av.Telemetry != nil {
+			if av.Telemetry.GameName != "" && av.Telemetry.GameName != r.LastKnownGameName {
+				v.records[idxRec].LastKnownGameName = av.Telemetry.GameName
+			}
+			if av.Telemetry.PlaceID != "" && av.Telemetry.PlaceID != r.LastKnownPlaceID {
+				v.records[idxRec].LastKnownPlaceID = av.Telemetry.PlaceID
+			}
+			if av.Telemetry.GameName == "" && r.LastKnownGameName != "" {
+				av.Telemetry.GameName = r.LastKnownGameName
+			}
+			if av.Telemetry.PlaceID == "" && r.LastKnownPlaceID != "" {
+				av.Telemetry.PlaceID = r.LastKnownPlaceID
+			}
+		} else if r.LastKnownGameName != "" || r.LastKnownPlaceID != "" {
+			av.Telemetry = &telemetry.AccountTelemetry{
+				Username: r.Username,
+				UserID:   r.UserID,
+				GameName: r.LastKnownGameName,
+				PlaceID:  r.LastKnownPlaceID,
 			}
 		}
 
@@ -1321,6 +1429,22 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 		if activeStrike != nil {
 			av.BanStrikes = activeStrike.Strikes
 			av.BanConfirmed = activeStrike.Strikes >= 3
+			av.BanScope = activeStrike.BanScope
+			// v6.0: Verify true Game-Ban vs Banned Roblox once on strike 3/3 via Roblox Users API + auth check
+			if activeStrike.Strikes >= 3 && !activeStrike.ScopeChecked {
+				activeStrike.ScopeChecked = true
+				recID := r.ID
+				recUID := r.UserID
+				recCk := r.CookiePlain
+				go func() {
+					scope := v.CheckUserPlatformBanned(recUID, recCk)
+					v.mu.Lock()
+					if st := v.banStrikes[recID]; st != nil {
+						st.BanScope = scope
+					}
+					v.mu.Unlock()
+				}()
+			}
 		}
 
 		// Determine accurate real-time status (OFFLINE means genuinely off, never misleading "ACTIVE")

@@ -67,6 +67,8 @@ type SystemSnapshot struct {
 	IsAdmin          bool                  `json:"isAdmin"`
 	CpuPercent       float64               `json:"cpuPercent"`
 	Memory           winapi.SystemMemory   `json:"memory"`
+	DiskFreeGB       float64               `json:"diskFreeGB"`
+	DiskTotalGB      float64               `json:"diskTotalGB"`
 	CpuTopology      winapi.CpuTopology    `json:"cpuTopology"`
 	CoolMode         winapi.CoolModeBackup `json:"coolMode"`
 	GhostModeActive  bool                  `json:"ghostModeActive"`
@@ -100,6 +102,7 @@ type Engine struct {
 	lastTrimAt      time.Time
 	lastKernelSweep time.Time
 	lastAutoTrim    time.Time
+	lastAutoClean   time.Time
 	leakRecycles    int
 	logs            []LogEntry
 	logFilePath     string
@@ -421,6 +424,30 @@ func (e *Engine) backgroundTick() {
 			}
 		}
 	}
+
+	// v6.0: Autonomous Disk Watchdog & Scheduled Roblox Cache Cleaner
+	// Runs every 6h automatically, OR immediately (30m cooldown) if free C:\ disk drops below 10 GB.
+	e.mu.Lock()
+	sinceClean := time.Since(e.lastAutoClean)
+	neverCleaned := e.lastAutoClean.IsZero()
+	e.mu.Unlock()
+	if neverCleaned || sinceClean >= 30*time.Minute {
+		freeGB, totalGB := winapi.GetDiskSpaceGB(`C:\`)
+		lowDisk := totalGB > 0 && freeGB < 10.0
+		if lowDisk || (!neverCleaned && sinceClean >= 6*time.Hour) {
+			e.mu.Lock()
+			e.lastAutoClean = time.Now()
+			e.mu.Unlock()
+			if lowDisk {
+				e.Log("warn", "Disk Watchdog: sisa ruang disk C:\\ rendah (%.1f/%.0f GB) -> membersihkan cache & log lama Roblox...", freeGB, totalGB)
+			}
+			_ = e.CleanRobloxCache()
+		} else if neverCleaned {
+			e.mu.Lock()
+			e.lastAutoClean = time.Now()
+			e.mu.Unlock()
+		}
+	}
 }
 
 func (e *Engine) ListClients() []ClientInstance {
@@ -478,6 +505,7 @@ func (e *Engine) ListClients() []ClientInstance {
 
 func (e *Engine) Snapshot() SystemSnapshot {
 	mem, _ := winapi.GetSystemMemory()
+	freeGB, totalGB := winapi.GetDiskSpaceGB(`C:\`)
 	cpu := winapi.GetSystemCPUPercent()
 	clients := e.ListClients()
 	totalRam := 0.0
@@ -490,6 +518,8 @@ func (e *Engine) Snapshot() SystemSnapshot {
 		IsAdmin:          winapi.IsAdmin(),
 		CpuPercent:       cpu,
 		Memory:           mem,
+		DiskFreeGB:       freeGB,
+		DiskTotalGB:      totalGB,
 		CpuTopology:      e.topo,
 		CoolMode:         e.coolBackup,
 		GhostModeActive:  e.ghostModeActive,

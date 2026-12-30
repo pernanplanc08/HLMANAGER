@@ -39,6 +39,7 @@ var (
 	procCreateMutexW             = modKernel32.NewProc("CreateMutexW")
 	procReleaseMutex             = modKernel32.NewProc("ReleaseMutex")
 	procLocalFree                = modKernel32.NewProc("LocalFree")
+	procGetDiskFreeSpaceExW      = modKernel32.NewProc("GetDiskFreeSpaceExW")
 
 	procEnumWindows              = modUser32.NewProc("EnumWindows")
 	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
@@ -961,6 +962,29 @@ func InitDPIAwareness() {
 	if procSetProcessDPIAware.Find() == nil {
 		procSetProcessDPIAware.Call()
 	}
+}
+
+func GetDiskSpaceGB(path string) (float64, float64) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		p = `C:\`
+	}
+	ptr, err := syscall.UTF16PtrFromString(p)
+	if err != nil {
+		return 0, 0
+	}
+	var freeAvail, totalBytes, totalFree uint64
+	r1, _, _ := procGetDiskFreeSpaceExW.Call(
+		uintptr(unsafe.Pointer(ptr)),
+		uintptr(unsafe.Pointer(&freeAvail)),
+		uintptr(unsafe.Pointer(&totalBytes)),
+		uintptr(unsafe.Pointer(&totalFree)),
+	)
+	if r1 == 0 || totalBytes == 0 {
+		return 0, 0
+	}
+	const gb = 1024.0 * 1024.0 * 1024.0
+	return float64(freeAvail) / gb, float64(totalBytes) / gb
 }
 
 func GetWorkArea() Rect {
