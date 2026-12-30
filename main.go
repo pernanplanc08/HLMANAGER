@@ -56,6 +56,9 @@ func main() {
 	replaceFlag := flag.Bool("replace", false, "Gantikan instance HLMANAGER yang sedang berjalan secara halus (tanpa menutup Roblox)")
 	flag.Parse()
 
+	// Ensure physical-pixel coordinates on high-DPI Windows PCs (125%/150%/175% scaling) so Window Grid tiles accurately.
+	winapi.InitDPIAwareness()
+
 	appDir, isPortable := resolveAppDir()
 	_ = os.MkdirAll(appDir, 0o755)
 

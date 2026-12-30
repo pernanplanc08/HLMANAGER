@@ -1,6 +1,11 @@
 package winapi
 
+import "errors"
+
 // Shared OS-agnostic data structures used by winapi implementations and stubs.
+
+// ErrWindowAccessDenied is returned when Windows UIPI blocks modifying an elevated window (e.g. Roblox/Volt running as Admin).
+var ErrWindowAccessDenied = errors.New("akses ditolak Windows (UIPI): Roblox/Volt berjalan sebagai Administrator — jalankan HLMANAGER dengan Run as Administrator")
 
 type SystemMemory struct {
 	MemoryLoadPct  uint32  `json:"memoryLoadPct"`

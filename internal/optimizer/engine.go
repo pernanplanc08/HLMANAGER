@@ -319,16 +319,48 @@ func (e *Engine) backgroundTick() {
 				}
 			}
 		}
-		if newlyOptimized > 0 {
-			if cfg.WasapiMuteEnabled {
-				_, _ = e.SetAudioMuteAll(true)
+		if newlyOptimized > 0 && cfg.WasapiMuteEnabled {
+			_, _ = e.SetAudioMuteAll(true)
+		}
+	}
+
+	// Independent Auto-Arrange / Auto-Grid for newly visible Roblox windows:
+	// works even when AutoOptimize is OFF, and waits until c.HWND != 0 instead of firing before Roblox creates its window!
+	if cfg.AutoArrangeOnNew && cfg.WindowMode != "" && cfg.WindowMode != "keep" {
+		needArrangePIDs := make([]uint32, 0)
+		for _, c := range clients {
+			if c.HWND == 0 || c.Hung {
+				continue
 			}
-			if cfg.AutoArrangeOnNew && cfg.WindowMode != "" && cfg.WindowMode != "keep" {
-				if cfg.WindowMode == "ghost" {
-					_ = e.SetGhostMode(true)
-				} else {
-					_, _ = e.ArrangeWindows(cfg.WindowMode)
+			e.mu.Lock()
+			st, exists := e.pidStates[c.PID]
+			if !exists {
+				st = &pidState{firstSeen: time.Now()}
+				e.pidStates[c.PID] = st
+			}
+			age := time.Since(st.firstSeen)
+			alreadyArr := st.arranged
+			e.mu.Unlock()
+			if !alreadyArr && age >= 3*time.Second {
+				needArrangePIDs = append(needArrangePIDs, c.PID)
+			}
+		}
+		if len(needArrangePIDs) > 0 {
+			var arrangedOK bool
+			if cfg.WindowMode == "ghost" {
+				arrangedOK = e.SetGhostMode(true) > 0
+			} else {
+				n, err := e.ArrangeWindows(cfg.WindowMode)
+				arrangedOK = err == nil && n > 0
+			}
+			if arrangedOK {
+				e.mu.Lock()
+				for _, pid := range needArrangePIDs {
+					if st := e.pidStates[pid]; st != nil {
+						st.arranged = true
+					}
 				}
+				e.mu.Unlock()
 			}
 		}
 	}
@@ -403,8 +435,9 @@ func (e *Engine) ListClients() []ClientInstance {
 	wins := winapi.EnumWindowsForPIDs(pidMap)
 	winByPID := make(map[uint32]winapi.WindowInfo, len(wins))
 	for _, w := range wins {
-		// Prefer visible or titled main window
-		if existing, ok := winByPID[w.PID]; !ok || (w.Visible && !existing.Visible) || (w.Width > existing.Width) {
+		// Prefer visible main window; NEVER let an invisible helper window overwrite a visible window!
+		existing, ok := winByPID[w.PID]
+		if !ok || (w.Visible && !existing.Visible) || (w.Visible == existing.Visible && w.Width > existing.Width) {
 			winByPID[w.PID] = w
 		}
 	}

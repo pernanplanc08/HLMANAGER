@@ -62,6 +62,8 @@ func (e *Engine) ArrangeWindows(mode string) (int, error) {
 		cols = 1
 	}
 
+	succeeded := 0
+	denied := 0
 	for i, c := range wins {
 		col := int32(i) % cols
 		row := int32(i) / cols
@@ -71,14 +73,29 @@ func (e *Engine) ArrangeWindows(mode string) (int, error) {
 		if y+cellH > wa.Bottom && workH > cellH {
 			y = wa.Top + (y-wa.Top)%(workH-cellH+1)
 		}
-		winapi.MoveResizeWindow(c.HWND, x, y, cellW, cellH)
+		if err := winapi.MoveResizeWindow(c.HWND, x, y, cellW, cellH); err != nil {
+			if err == winapi.ErrWindowAccessDenied {
+				denied++
+			}
+			continue
+		}
+		succeeded++
+	}
+
+	if succeeded == 0 && denied > 0 {
+		e.Log("warn", "Window Grid (%s) ditolak Windows (UIPI/Admin) pada %d jendela — jalankan HLMANAGER dengan Run as Administrator!", mode, denied)
+		return 0, winapi.ErrWindowAccessDenied
 	}
 
 	e.mu.Lock()
 	e.ghostModeActive = false
 	e.mu.Unlock()
-	e.Log("info", "Window Grid (%s: %dx%d) diterapkan ke %d jendela Roblox.", mode, cellW, cellH, len(wins))
-	return len(wins), nil
+	if denied > 0 {
+		e.Log("warn", "Window Grid (%s: %dx%d) diterapkan ke %d/%d jendela (%d ditolak UIPI — jalankan sebagai Administrator).", mode, cellW, cellH, succeeded, len(wins), denied)
+	} else {
+		e.Log("info", "Window Grid (%s: %dx%d) diterapkan ke %d jendela Roblox.", mode, cellW, cellH, succeeded)
+	}
+	return succeeded, nil
 }
 
 // SetGhostMode minimizes all Roblox windows so Windows DWM 3D occlusion drops GPU usage to ~0-5%.

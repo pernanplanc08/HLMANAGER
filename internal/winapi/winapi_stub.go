@@ -30,9 +30,10 @@ func EnablePrivilege(name string) error                             { return nil
 func KernelPurgeStandby(lowPriorityOnly bool) error                 { return fmt.Errorf("hanya tersedia di Windows") }
 func KernelPageCombining() (float64, error)                         { return 0, fmt.Errorf("hanya tersedia di Windows") }
 func SetCoolMode(enable bool, maxCpuPct uint32, backup *CoolModeBackup) error { return fmt.Errorf("hanya tersedia di Windows") }
+func InitDPIAwareness()                                             {}
 func EnumWindowsForPIDs(pids map[uint32]bool) []WindowInfo          { return nil }
 func GetWorkArea() Rect                                             { return Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1040} }
-func MoveResizeWindow(hwnd uintptr, x, y, w, h int32)               {}
+func MoveResizeWindow(hwnd uintptr, x, y, w, h int32) error         { return nil }
 func ShowWindowCmd(hwnd uintptr, cmd int32)                         {}
 func SetWindowTitle(hwnd uintptr, title string)                     {}
 func FocusWindow(hwnd uintptr)                                      {}

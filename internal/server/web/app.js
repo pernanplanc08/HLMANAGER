@@ -1811,6 +1811,7 @@ async function actionWasapiMute(mute) {
 async function actionArrange(mode) {
   const r = await api("/api/windows/arrange", { mode });
   if (r.ok) toast(`Grid ${mode} diterapkan ke ${r.count} jendela.`);
+  else if (r.error) toast(r.error, true);
   pollStatus();
 }
 

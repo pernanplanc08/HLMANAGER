@@ -45,19 +45,22 @@ var (
 	procGetWindowTextW           = modUser32.NewProc("GetWindowTextW")
 	procGetWindowTextLengthW     = modUser32.NewProc("GetWindowTextLengthW")
 	procSetWindowTextW           = modUser32.NewProc("SetWindowTextW")
-	procIsWindowVisible          = modUser32.NewProc("IsWindowVisible")
-	procIsIconic                 = modUser32.NewProc("IsIconic")
-	procIsHungAppWindow          = modUser32.NewProc("IsHungAppWindow")
-	procGetWindowRect            = modUser32.NewProc("GetWindowRect")
-	procSetWindowPos             = modUser32.NewProc("SetWindowPos")
-	procShowWindow               = modUser32.NewProc("ShowWindow")
-	procShowWindowAsync          = modUser32.NewProc("ShowWindowAsync")
-	procSendMessageTimeoutW      = modUser32.NewProc("SendMessageTimeoutW")
-	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
-	procSystemParametersInfoW    = modUser32.NewProc("SystemParametersInfoW")
-	procGetWindow                = modUser32.NewProc("GetWindow")
-	procGetClassNameW            = modUser32.NewProc("GetClassNameW")
-	procEnumChildWindows         = modUser32.NewProc("EnumChildWindows")
+	procIsWindowVisible             = modUser32.NewProc("IsWindowVisible")
+	procIsIconic                    = modUser32.NewProc("IsIconic")
+	procIsZoomed                    = modUser32.NewProc("IsZoomed")
+	procIsHungAppWindow             = modUser32.NewProc("IsHungAppWindow")
+	procGetWindowRect               = modUser32.NewProc("GetWindowRect")
+	procSetWindowPos                = modUser32.NewProc("SetWindowPos")
+	procShowWindow                  = modUser32.NewProc("ShowWindow")
+	procShowWindowAsync             = modUser32.NewProc("ShowWindowAsync")
+	procSendMessageTimeoutW         = modUser32.NewProc("SendMessageTimeoutW")
+	procSetForegroundWindow         = modUser32.NewProc("SetForegroundWindow")
+	procSystemParametersInfoW       = modUser32.NewProc("SystemParametersInfoW")
+	procGetWindow                   = modUser32.NewProc("GetWindow")
+	procGetClassNameW               = modUser32.NewProc("GetClassNameW")
+	procEnumChildWindows            = modUser32.NewProc("EnumChildWindows")
+	procSetProcessDpiAwarenessContext = modUser32.NewProc("SetProcessDpiAwarenessContext")
+	procSetProcessDPIAware          = modUser32.NewProc("SetProcessDPIAware")
 
 	procOpenProcessToken      = modAdvapi32.NewProc("OpenProcessToken")
 	procGetTokenInformation   = modAdvapi32.NewProc("GetTokenInformation")
@@ -946,6 +949,20 @@ func DismissAndTerminateDialog(d RobloxErrorDialog) error {
 	return nil
 }
 
+func InitDPIAwareness() {
+	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4
+	if procSetProcessDpiAwarenessContext.Find() == nil {
+		const dpiCtxPerMonitorV2 = ^uintptr(3)
+		r1, _, _ := procSetProcessDpiAwarenessContext.Call(dpiCtxPerMonitorV2)
+		if r1 != 0 {
+			return
+		}
+	}
+	if procSetProcessDPIAware.Find() == nil {
+		procSetProcessDPIAware.Call()
+	}
+}
+
 func GetWorkArea() Rect {
 	var rc Rect
 	const spiGetWorkArea = 0x0030
@@ -956,19 +973,41 @@ func GetWorkArea() Rect {
 	return rc
 }
 
-func MoveResizeWindow(hwnd uintptr, x, y, w, h int32) {
+func MoveResizeWindow(hwnd uintptr, x, y, w, h int32) error {
 	hung, _, _ := procIsHungAppWindow.Call(hwnd)
 	if hung != 0 {
-		return
+		return fmt.Errorf("jendela sedang Not Responding")
 	}
 	mini, _, _ := procIsIconic.Call(hwnd)
-	if mini != 0 {
+	maxed, _, _ := procIsZoomed.Call(hwnd)
+	if mini != 0 || maxed != 0 {
+		// Restore minimized/maximized windows first and give Windows DWM a brief settle pause
 		procShowWindowAsync.Call(hwnd, uintptr(SWRestore))
+		time.Sleep(40 * time.Millisecond)
 	}
+	// SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOSENDCHANGING:
+	// SWP_NOSENDCHANGING (0x0400) bypasses Roblox's WM_WINDOWPOSCHANGING min-size clamp (~800x600)
+	// so Micro (320x200), Ultra-Micro (240x150), and Auto-Grid resize reliably on Windows 10/11!
 	const swpNoZOrder = 0x0004
 	const swpNoActivate = 0x0010
-	const swpAsyncWindowPos = 0x4000
-	procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpNoZOrder|swpNoActivate|swpAsyncWindowPos)
+	const swpFrameChanged = 0x0020
+	const swpNoSendChanging = 0x0400
+	r1, _, lastErr := procSetWindowPos.Call(
+		hwnd,
+		0,
+		uintptr(int64(x)),
+		uintptr(int64(y)),
+		uintptr(int64(w)),
+		uintptr(int64(h)),
+		swpNoZOrder|swpNoActivate|swpFrameChanged|swpNoSendChanging,
+	)
+	if r1 == 0 {
+		if errno, ok := lastErr.(syscall.Errno); ok && errno == 5 {
+			return ErrWindowAccessDenied
+		}
+		return fmt.Errorf("SetWindowPos gagal: %v", lastErr)
+	}
+	return nil
 }
 
 func ShowWindowCmd(hwnd uintptr, cmd int32) {
