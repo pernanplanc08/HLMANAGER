@@ -95,6 +95,8 @@ type banStrikeState struct {
 	LastPlaceID    string
 	BanScope       string // "game" | "roblox" (verified via Roblox users API + auth check on 3/3)
 	ScopeChecked   bool
+	ScopeRetries   int
+	ScopeNextRetry time.Time
 	NextVerifyAt   time.Time
 	VerifiedCount  int
 	UpdatedAt      time.Time
@@ -801,31 +803,48 @@ func (v *Vault) CheckRawCookie(rawCookie string) (valid bool, username string, u
 
 // CheckUserPlatformBanned verifies whether a 3/3 confirmed-banned account is banned across the
 // Roblox platform ("roblox") or only banned in a specific experience ("game").
+// Returns "" if Roblox API checks failed transiently (HTTP 429 / 5xx / timeout) so caller can retry.
 func (v *Vault) CheckUserPlatformBanned(userID int64, cookie string) string {
+	confirmedNotPlatformBanned := false
 	if userID > 0 {
-		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://users.roblox.com/v1/users/%d", userID), nil)
-		if err == nil {
-			req.Header.Set("User-Agent", robloxUserAgent)
-			req.Header.Set("Accept", "application/json")
-			if resp, rerr := v.http.Do(req); rerr == nil {
-				var u struct {
-					IsBanned bool `json:"isBanned"`
-				}
-				_ = json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&u)
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK && u.IsBanned {
-					return "roblox"
+		usersURL := fmt.Sprintf("https://users.roblox.com/v1/users/%d", userID)
+		if strings.HasPrefix(v.authCheckURL, "http://127.0.0.1") || strings.HasPrefix(v.authCheckURL, "http://localhost") {
+			// Allow unit tests using local httptest server to exercise CheckRawCookie without real network calls
+			usersURL = ""
+		}
+		if usersURL != "" {
+			req, err := http.NewRequest(http.MethodGet, usersURL, nil)
+			if err == nil {
+				req.Header.Set("User-Agent", robloxUserAgent)
+				req.Header.Set("Accept", "application/json")
+				if resp, rerr := v.http.Do(req); rerr == nil {
+					var u struct {
+						IsBanned bool `json:"isBanned"`
+					}
+					decErr := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&u)
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK && decErr == nil {
+						if u.IsBanned {
+							return "roblox"
+						}
+						confirmedNotPlatformBanned = true
+					}
 				}
 			}
 		}
 	}
 	if ck := strings.TrimSpace(cookie); ck != "" {
 		valid, _, _, errMsg := v.CheckRawCookie(ck)
-		if !valid && strings.Contains(errMsg, "401") {
+		if valid {
+			confirmedNotPlatformBanned = true
+		} else if strings.Contains(errMsg, "401") {
 			return "roblox"
 		}
 	}
-	return "game"
+	if confirmedNotPlatformBanned {
+		return "game"
+	}
+	return ""
 }
 
 // ExportAllForCloudSync collects active and local-quarantined accounts with their cookies strictly
@@ -1440,8 +1459,9 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			av.BanStrikes = activeStrike.Strikes
 			av.BanConfirmed = activeStrike.Strikes >= 3
 			av.BanScope = activeStrike.BanScope
-			// v6.0: Verify true Game-Ban vs Banned Roblox once on strike 3/3 via Roblox Users API + auth check
-			if activeStrike.Strikes >= 3 && !activeStrike.ScopeChecked {
+			// v6.1.1: Verify true Game-Ban vs Banned Roblox on strike 3/3 with retry on transient 429/timeout
+			canCheckScope := !activeStrike.ScopeChecked && (activeStrike.ScopeNextRetry.IsZero() || !nowEval.Before(activeStrike.ScopeNextRetry))
+			if activeStrike.Strikes >= 3 && canCheckScope {
 				activeStrike.ScopeChecked = true
 				recID := r.ID
 				recUID := r.UserID
@@ -1450,7 +1470,13 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 					scope := v.CheckUserPlatformBanned(recUID, recCk)
 					v.mu.Lock()
 					if st := v.banStrikes[recID]; st != nil {
-						st.BanScope = scope
+						if scope != "" {
+							st.BanScope = scope
+						} else if st.ScopeRetries < 2 {
+							st.ScopeRetries++
+							st.ScopeChecked = false
+							st.ScopeNextRetry = time.Now().Add(60 * time.Second)
+						}
 					}
 					v.mu.Unlock()
 				}()
@@ -2474,8 +2500,14 @@ func (v *Vault) checkAutoRejoinTick() {
 		}
 		v.mu.Unlock()
 		if due {
-			rep := v.engine.CleanRobloxCache()
-			v.engine.Log("info", "[Auto-Clean Cache %d jam] Selesai: %d file dibersihkan (%.1f MB dibebaskan).", cfg.AutoCleanCacheHours, rep.RemovedFiles, rep.FreedMB)
+			eng := v.engine
+			hrs := cfg.AutoCleanCacheHours
+			go func() {
+				rep := eng.CleanRobloxCache()
+				if rep.RemovedFiles > 0 {
+					eng.Log("info", "[Auto-Clean Cache %d jam] Selesai: %d file dibersihkan (%.1f MB dibebaskan).", hrs, rep.RemovedFiles, rep.FreedMB)
+				}
+			}()
 		}
 	}
 

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"roscale64/internal/config"
@@ -103,6 +104,7 @@ type Engine struct {
 	lastKernelSweep time.Time
 	lastAutoTrim    time.Time
 	lastAutoClean   time.Time
+	cleanInFlight   atomic.Bool
 	leakRecycles    int
 	logs            []LogEntry
 	logFilePath     string

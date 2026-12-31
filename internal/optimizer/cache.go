@@ -106,7 +106,13 @@ func CleanRobloxCache(localAppData, tempDir string, maxLogAge time.Duration) Cac
 }
 
 // CleanRobloxCache runs CleanRobloxCache using standard Windows LOCALAPPDATA & TEMP directories and logs the result.
+// Guarded by an atomic single-flight lock so watchdog, auto-rejoin, and remote triggers never collide.
 func (e *Engine) CleanRobloxCache() CacheCleanReport {
+	if !e.cleanInFlight.CompareAndSwap(false, true) {
+		return CacheCleanReport{}
+	}
+	defer e.cleanInFlight.Store(false)
+
 	localApp := os.Getenv("LOCALAPPDATA")
 	tempDir := os.TempDir()
 	rep := CleanRobloxCache(localApp, tempDir, 24*time.Hour)

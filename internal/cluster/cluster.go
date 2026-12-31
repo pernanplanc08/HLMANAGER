@@ -167,9 +167,11 @@ type Manager struct {
 	vault       *accounts.Vault
 	notifier    *notify.Notifier
 	tele        *telemetry.Manager
-	http        *http.Client
-	httpPin     string
-	replayCache *ReplayCache
+	http         *http.Client
+	httpPin      string
+	replyHTTP    *http.Client
+	replyHTTPPin string
+	replayCache  *ReplayCache
 
 	mu                sync.RWMutex
 	nodes             map[string]*nodeEntry // lowercase nodeName -> entry
@@ -617,6 +619,55 @@ func (m *Manager) getWorkerClient(pin string) *http.Client {
 		m.httpPin = normPin
 	}
 	return m.http
+}
+
+// getReplyClient returns a 30s-timeout HTTP client for heavier worker reply payloads
+// (Cookie Sync, Multi-VPS Verify, Screenshots) so Cloud Run cold starts or Firestore bucket writes never timeout at 6s.
+func (m *Manager) getReplyClient(pin string) *http.Client {
+	normPin := NormalizeFingerprint(pin)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.replyHTTP == nil || m.replyHTTPPin != normPin {
+		m.replyHTTP = NewWorkerHTTPClient(normPin, 30*time.Second)
+		m.replyHTTPPin = normPin
+	}
+	return m.replyHTTP
+}
+
+// postSignedReplyWithRetry posts an HMAC-SHA256 signed reply to Cloud Hub with 30s timeout and 1 automatic retry on network/5xx failure.
+func (m *Manager) postSignedReplyWithRetry(hubURL, endpointPath, secret, pin string, body []byte) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(2 * time.Second)
+		}
+		ts := time.Now().Unix()
+		nonce := GenerateNonce()
+		sig := SignRequest(secret, ts, nonce, body)
+
+		req, err := http.NewRequest(http.MethodPost, hubURL+endpointPath, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set(HeaderTimestamp, fmt.Sprintf("%d", ts))
+		req.Header.Set(HeaderNonce, nonce)
+		req.Header.Set(HeaderSignature, sig)
+
+		resp, err := m.getReplyClient(pin).Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode >= 500 && attempt == 0 {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d dari Cloud Hub", resp.StatusCode)
+			continue
+		}
+		return resp, nil
+	}
+	return nil, lastErr
 }
 
 func (m *Manager) sendHeartbeatToURL(hubURL, secret, pin string, body []byte) (HeartbeatResponse, error) {
@@ -1523,21 +1574,7 @@ func (m *Manager) pushStockVerifyReply(batchJSON string) {
 	if err != nil {
 		return
 	}
-	ts := time.Now().Unix()
-	nonce := GenerateNonce()
-	sig := SignRequest(secret, ts, nonce, body)
-
-	req, err := http.NewRequest(http.MethodPost, hubURL+"/api/cluster/stock-verify-reply", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+secret)
-	req.Header.Set(HeaderTimestamp, fmt.Sprintf("%d", ts))
-	req.Header.Set(HeaderNonce, nonce)
-	req.Header.Set(HeaderSignature, sig)
-
-	resp, err := m.getWorkerClient(cfg.ClusterHubCertSHA256).Do(req)
+	resp, err := m.postSignedReplyWithRetry(hubURL, "/api/cluster/stock-verify-reply", secret, cfg.ClusterHubCertSHA256, body)
 	if err != nil {
 		m.engine.Log("warn", "Cek Stok Cloud gagal mengirim hasil ke Hub: %v", err)
 		return
@@ -1594,21 +1631,8 @@ func (m *Manager) pushHarvestedCookiesReply() {
 	if err != nil {
 		return
 	}
-	ts := time.Now().Unix()
-	nonce := GenerateNonce()
-	sig := SignRequest(secret, ts, nonce, body)
 
-	req, err := http.NewRequest(http.MethodPost, hubURL+"/api/cluster/harvest-cookies-reply", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+secret)
-	req.Header.Set(HeaderTimestamp, fmt.Sprintf("%d", ts))
-	req.Header.Set(HeaderNonce, nonce)
-	req.Header.Set(HeaderSignature, sig)
-
-	resp, err := m.getWorkerClient(cfg.ClusterHubCertSHA256).Do(req)
+	resp, err := m.postSignedReplyWithRetry(hubURL, "/api/cluster/harvest-cookies-reply", secret, cfg.ClusterHubCertSHA256, body)
 	if err != nil {
 		m.engine.Log("warn", "Sync Cookie ke Cloud gagal mengirim ke Hub: %v", err)
 		return

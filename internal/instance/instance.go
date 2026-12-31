@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const AppVersion = "6.1.0"
+const AppVersion = "6.1.1"
 
 // globalLockDir holds port-scoped cross-mode active locks (e.g. %TEMP%/hlmanager-active-17964.lock)
 // so migrating from AppData RoScale64.exe to Portable HLMANAGER.exe on the same port hands off cleanly
