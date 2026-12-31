@@ -71,6 +71,7 @@ type QuarantineRecord struct {
 	Note          string `json:"note,omitempty"`
 	CookiePlain   string `json:"cookiePlain,omitempty"`
 	Reason        string `json:"reason,omitempty"`
+	GameName      string `json:"gameName,omitempty"`
 	PlaceID       string `json:"placeId,omitempty"`
 	QuarantinedAt string `json:"quarantinedAt"`
 }
@@ -203,6 +204,8 @@ type Vault struct {
 	nextGlobalRejoinAfter time.Time
 	lastScheduledCheck    time.Time
 	lastAutoCleanCache    time.Time
+	gameMetaDirty         bool
+	lastGameMetaSave      time.Time
 	adaptive403ExtraSec   int
 	adaptive403Remaining  int
 	rejoinStopCh          chan struct{}
@@ -709,6 +712,7 @@ func (v *Vault) ReplaceCookieWithOptions(id, rawCookie string, verify bool, reas
 			Note:          old.Note,
 			CookiePlain:   oldCookie,
 			Reason:        reason,
+			GameName:      old.LastKnownGameName,
 			PlaceID:       res.OldPlaceID,
 			QuarantinedAt: time.Now().Format(time.RFC3339),
 		})
@@ -856,6 +860,7 @@ func (v *Vault) ExportAllForCloudSync() []CloudSyncAccount {
 			Username: q.Username,
 			UserID:   q.UserID,
 			Cookie:   ck,
+			GameName: q.GameName,
 			PlaceID:  q.PlaceID,
 			Source:   "quarantine",
 			Reason:   q.Reason,
@@ -1341,13 +1346,15 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			}
 		}
 
-		// v6.0: Persist LastKnownGameName/PlaceID per account so loading-screen bans never become "Belum Dilabeli"
+		// v6.1: Persist LastKnownGameName/PlaceID per account (flushed every 5m so it survives VPS reboots)
 		if av.Telemetry != nil {
 			if av.Telemetry.GameName != "" && av.Telemetry.GameName != r.LastKnownGameName {
 				v.records[idxRec].LastKnownGameName = av.Telemetry.GameName
+				v.gameMetaDirty = true
 			}
 			if av.Telemetry.PlaceID != "" && av.Telemetry.PlaceID != r.LastKnownPlaceID {
 				v.records[idxRec].LastKnownPlaceID = av.Telemetry.PlaceID
+				v.gameMetaDirty = true
 			}
 			if av.Telemetry.GameName == "" && r.LastKnownGameName != "" {
 				av.Telemetry.GameName = r.LastKnownGameName
@@ -1527,6 +1534,13 @@ func (v *Vault) ListWithLiveState() ([]AccountView, SummaryCounts) {
 			counts.Active++
 		}
 		views = append(views, av)
+	}
+
+	if v.gameMetaDirty && v.cryptoSess != nil && (v.lastGameMetaSave.IsZero() || time.Since(v.lastGameMetaSave) >= 5*time.Minute) {
+		if err := v.saveLocked(); err == nil {
+			v.gameMetaDirty = false
+			v.lastGameMetaSave = time.Now()
+		}
 	}
 
 	sort.SliceStable(views, func(i, j int) bool {
